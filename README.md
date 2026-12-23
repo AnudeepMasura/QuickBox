@@ -1,0 +1,143 @@
+# RescueFlow AI
+
+**Intelligent Last-Mile Delivery Recovery.** When a delivery attempt fails, RescueFlow AI
+contacts the customer in a WhatsApp-style chat, understands the problem in their language,
+fixes it (reschedule, address correction, prepaid conversion, return-to-origin, opt-out,
+or hand-off to a human) and updates the Transport Management System (TMS). An
+operations dashboard lets staff watch and take over.
+
+> **Status:** Phase 0 (project foundation). See [PROGRESS.md](PROGRESS.md).
+> Conventions and rules: [CLAUDE.md](CLAUDE.md).
+
+## Stack
+
+Next.js 16 · TypeScript · Tailwind v4 · shadcn/ui ┃ FastAPI · Pydantic v2 · SQLAlchemy 2 (async)
+┃ PostgreSQL 16 · Redis 7 ┃ Docker Compose ┃ pytest · Vitest
+
+## URLs (local)
+
+| Service | URL |
+|---|---|
+| Frontend | http://localhost:3000 |
+| Backend liveness | http://localhost:8000/health |
+| Backend readiness (checks Postgres + Redis) | http://localhost:8000/api/v1/health |
+| API docs (non-production only) | http://localhost:8000/docs |
+
+## Prerequisites
+
+- Node.js 22+ and npm
+- Python 3.11+ and [uv](https://docs.astral.sh/uv/)
+- **Either** Docker (Docker Desktop on Windows/macOS) **or** a local PostgreSQL 16 + Redis 7
+
+## Quick start: Docker
+
+```bash
+cp .env.example .env
+# Edit .env: set POSTGRES_PASSWORD (and the same value inside DATABASE_URL) and SECRET_KEY.
+# Use URL-safe characters for the password, e.g.:
+#   python -c "import secrets; print(secrets.token_urlsafe(24))"
+docker compose up --build
+```
+
+Compose starts Postgres → Redis → backend → frontend in dependency order, each gated
+on a health check. Postgres and Redis are published only on `127.0.0.1:5433` /
+`127.0.0.1:6380` (for DB tools), so they don't clash with a native install.
+
+## Quick start: native (no Docker)
+
+**1. Environment**
+
+```bash
+cp .env.example .env                       # backend + shared settings
+cp frontend/.env.example frontend/.env.local
+```
+
+Set `SECRET_KEY`, and the password in `DATABASE_URL`, in `.env`.
+
+**2. PostgreSQL and Redis.** On Windows, install both inside WSL Ubuntu:
+
+```bash
+# inside WSL
+sudo apt install postgresql redis-server
+sudo -u postgres psql   # or: psql -U postgres -h 127.0.0.1  (if postgres uses password auth)
+```
+
+```sql
+CREATE ROLE rescueflow LOGIN PASSWORD '<same password as in DATABASE_URL>';
+CREATE DATABASE rescueflow OWNER rescueflow;
+```
+
+WSL2 forwards `localhost:5432` and `localhost:6379` to Windows, **but shuts the VM
+down when no WSL session is open**, which stops Postgres and Redis. Keep a terminal
+running `wsl -d Ubuntu` open while you develop.
+
+**3. Backend**
+
+```bash
+cd backend
+uv sync
+uv run uvicorn app.main:create_app --factory --reload --port 8000
+```
+
+**4. Frontend**
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open http://localhost:3000. The status cards show whether the backend, database and
+Redis are reachable.
+
+**Port 8000 already taken?** (e.g. another service inside WSL binds it). Run the
+backend on another port and point the frontend at it in your local, git-ignored
+`frontend/.env.local`:
+
+```bash
+uv run uvicorn app.main:create_app --factory --reload --port 8001
+# frontend/.env.local → BACKEND_URL=http://localhost:8001
+```
+
+For Docker, set `BACKEND_HOST_PORT=8001` in `.env`.
+
+## Environment variables
+
+Documented in [`.env.example`](.env.example) (root) and
+[`frontend/.env.example`](frontend/.env.example).
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `APP_ENV` | no (`development`) | `development` / `test` / `staging` / `production` |
+| `LOG_LEVEL` | no (`INFO`) | Backend log level |
+| `SECRET_KEY` | **yes** | Signing key; ≥ 32 random chars enforced in staging/production |
+| `DATABASE_URL` | **yes** | `postgresql+asyncpg://user:pass@host:5432/db` |
+| `REDIS_URL` | **yes** | `redis://host:6379/0` |
+| `FRONTEND_URL` | **yes** | Frontend origin; the only origin CORS allows |
+| `BACKEND_URL` | **yes** (frontend) | Where the Next.js server calls the API |
+| `TMS_BASE_URL` | **yes** | TMS sandbox base URL |
+| `TMS_API_KEY` | from Phase 3 | TMS sandbox key |
+| `LLM_PROVIDER` | no (`gemini`) | LLM provider behind the abstraction |
+| `GEMINI_API_KEY` | from Phase 5 | Gemini API key |
+| `LLM_MODEL` | from Phase 5 | Gemini Flash model id |
+| `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes evaluator endpoints (Phase 10) |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
+| `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |
+
+## Tests
+
+```bash
+cd backend  && uv run pytest                 # unit + integration (needs Postgres/Redis)
+cd backend  && uv run pytest -m "not integration"
+cd frontend && npm test && npm run lint && npm run typecheck
+bash scripts/check-sensitive-files.sh       # from repo root
+```
+
+On Windows, run the frontend tests from PowerShell or cmd. Launched from Git Bash,
+Vitest fails with "failed to find the current suite".
+
+## Data and security
+
+The Dellivery pilot pack contains customer PII. It lives in `data/raw/` and is
+**never committed**: `.gitignore` excludes it and CI fails if any data, archive,
+log or `.env` file is tracked. See [CLAUDE.md → Security requirements](CLAUDE.md#security-requirements).

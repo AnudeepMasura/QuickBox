@@ -1,0 +1,94 @@
+"""Typed application settings, loaded from environment variables / `.env`.
+
+Settings are validated once at startup so a missing or malformed value stops
+the app immediately instead of failing on the first request that needs it.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import AnyHttpUrl, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _BACKEND_DIR.parent
+
+ASYNC_POSTGRES_SCHEME = "postgresql+asyncpg://"
+
+# A signing key shorter than 32 chars (256 bits of ASCII) is brute-forceable.
+MIN_SECRET_KEY_LENGTH = 32
+# .env.example placeholders contain this marker; they must never reach a deployment.
+PLACEHOLDER_MARKER = "change-me"
+DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
+
+AppEnv = Literal["development", "test", "staging", "production"]
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        # Repo-root .env is shared with Docker Compose; backend/.env can override
+        # it for native development. Missing files are ignored.
+        env_file=(_REPO_ROOT / ".env", _BACKEND_DIR / ".env"),
+        env_file_encoding="utf-8",
+        # `KEY=` in .env means "not configured": fall back to the default (or
+        # fail if required) instead of silently becoming an empty secret.
+        env_ignore_empty=True,
+        # The shared .env also holds frontend/compose-only keys.
+        extra="ignore",
+    )
+
+    app_env: AppEnv = "development"
+    log_level: LogLevel = "INFO"
+
+    database_url: SecretStr
+    redis_url: SecretStr
+
+    tms_base_url: AnyHttpUrl
+    tms_api_key: SecretStr | None = None
+
+    llm_provider: Literal["gemini"] = "gemini"
+    gemini_api_key: SecretStr | None = None
+    llm_model: str | None = None
+
+    # Evaluator endpoints expose internal state; opt-in only (Phase 10).
+    enable_eval_endpoints: bool = False
+
+    secret_key: SecretStr
+    frontend_url: AnyHttpUrl
+
+    @field_validator("database_url")
+    @classmethod
+    def _require_async_driver(cls, value: SecretStr) -> SecretStr:
+        # A bare postgresql:// URL makes SQLAlchemy load psycopg2, which is not
+        # installed, and the failure only shows up on the first DB query.
+        if not value.get_secret_value().startswith(ASYNC_POSTGRES_SCHEME):
+            raise ValueError(f"DATABASE_URL must start with {ASYNC_POSTGRES_SCHEME}")
+        return value
+
+    @model_validator(mode="after")
+    def _require_strong_secret_in_deployments(self) -> "Settings":
+        if self.app_env not in DEPLOYED_ENVIRONMENTS:
+            return self
+        key = self.secret_key.get_secret_value()
+        if len(key) < MIN_SECRET_KEY_LENGTH or PLACEHOLDER_MARKER in key:
+            raise ValueError(
+                f"SECRET_KEY must be a random value of at least {MIN_SECRET_KEY_LENGTH} "
+                f"characters in {self.app_env}"
+            )
+        return self
+
+    @property
+    def cors_origins(self) -> list[str]:
+        # Browsers send Origin without a trailing slash; AnyHttpUrl adds one.
+        return [str(self.frontend_url).rstrip("/")]
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

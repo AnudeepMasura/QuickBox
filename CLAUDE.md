@@ -1,0 +1,160 @@
+# RescueFlow AI: project instructions
+
+## Project overview
+
+RescueFlow AI rescues failed last-mile deliveries (NDR: Non-Delivery Reports) for
+Dellivery. After a failed attempt it contacts the customer through a WhatsApp-style
+web chat, understands the problem with a multilingual AI agent (English, Hindi,
+Hinglish, Tamil), resolves it (reschedule, address correction, prepaid conversion,
+return-to-origin, opt-out, human takeover), writes the outcome back to the
+external Transport Management System (TMS), and gives operations staff a dashboard.
+
+Built for the Dellivery NDR Rescue challenge (India AI Open, Round 2, FDE build).
+Requirements come from the pilot pack in `data/raw/dellivery_pack_v1.1/`
+(git-ignored) and the TMS sandbox docs at `TMS_BASE_URL/`.
+
+## Technology stack
+
+| Layer | Choice |
+|---|---|
+| Frontend | Next.js 16 (App Router, Cache Components), TypeScript strict, Tailwind CSS v4, shadcn/ui (Base UI), lucide-react |
+| Backend | Python 3.11, FastAPI, Pydantic v2 + pydantic-settings, SQLAlchemy 2 (async, asyncpg), redis-py (asyncio). Alembic arrives in Phase 2, HTTP client in Phase 3 |
+| AI (Phase 5+) | LangGraph, Gemini Flash, behind a provider abstraction (`LLM_PROVIDER`) |
+| Data | PostgreSQL 16, Redis 7 |
+| Tooling | uv (Python deps), npm (Node deps), ruff, ESLint, Docker Compose, GitHub Actions |
+| Tests | pytest, Vitest; Playwright for E2E later |
+
+## Repository structure
+
+```text
+rescueflow-ai/
+├── backend/                 FastAPI service (uv project)
+│   ├── app/
+│   │   ├── main.py          create_app() factory (run with --factory)
+│   │   ├── api/             routers + dependencies; api/v1/ is the versioned API
+│   │   ├── core/            config, logging, errors, middleware, DB/Redis clients
+│   │   ├── schemas/         Pydantic request/response models
+│   │   ├── services/        business logic
+│   │   ├── models/          SQLAlchemy models (Phase 2)
+│   │   ├── repositories/    data access (Phase 2)
+│   │   ├── integrations/    TMS + LLM clients (Phase 3+)
+│   │   ├── agents/          LangGraph agents (Phase 5)
+│   │   ├── workflows/       conversation workflows (Phase 6)
+│   │   ├── security/        auth, PII redaction, rule guards (Phase 7)
+│   │   └── workers/         background workers (Phase 4)
+│   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
+├── frontend/                Next.js app (src/app, src/components, src/lib)
+├── data/                    local-only datasets (raw/ is git-ignored)
+├── docs/                    long-lived documentation
+├── evals/                   evaluation harness (Phase 11)
+├── scripts/                 helper scripts (check-sensitive-files.sh)
+├── tests/                   cross-service E2E (Playwright, later)
+├── .github/workflows/ci.yml
+├── docker-compose.yml
+├── .env.example             documented env template (root, shared with Compose)
+├── PROGRESS.md              phase tracker: update after every phase
+└── README.md
+```
+
+## Development commands
+
+```bash
+# Backend (from backend/)
+uv sync                                                    # install deps
+uv run uvicorn app.main:create_app --factory --reload --port 8000
+
+# Frontend (from frontend/)
+npm install
+npm run dev                                                # http://localhost:3000
+
+# Full stack in Docker (from repo root)
+docker compose up --build
+```
+
+Native Postgres/Redis on this machine run inside **WSL Ubuntu**, and WSL2 shuts down
+when idle, taking them with it. Keep a WSL session open (`wsl -d Ubuntu`) while developing.
+
+## Testing commands
+
+```bash
+# Backend (from backend/)
+uv run pytest -m "not integration"     # fast unit tests, no services needed
+uv run pytest                          # + integration tests (needs Postgres + Redis from .env)
+uv run ruff check . && uv run ruff format --check .
+
+# Frontend (from frontend/), run from PowerShell/cmd on Windows, NOT Git Bash
+npm test                               # Vitest
+npm run lint
+npm run typecheck
+npm run build
+
+# Repo hygiene (from repo root)
+bash scripts/check-sensitive-files.sh
+```
+
+## Coding standards
+
+**General**
+- Test-first (red → green → refactor) for anything with a branch or edge case.
+  Watch the test fail before writing the code. Bugfix = failing reproduction test first.
+- Comments explain *why*, not *what*. Named constants instead of magic numbers.
+- No `any`, no `@ts-ignore`, no `# type: ignore`, no lint disables, no weakened or
+  skipped tests to get green. If a check is wrong, raise it, don't silence it.
+
+**Backend**
+- Layering: `api` (HTTP only) → `services` (logic) → `repositories` (data) → `models`.
+- Config only via `Settings` (`app/core/config.py`). Never `os.getenv` in app code.
+  Secrets are `SecretStr`; call `.get_secret_value()` only where the value is used.
+- Pydantic models for everything that crosses a boundary (HTTP, TMS, LLM output, files).
+  Pydantic v2 APIs (`model_validate`, `model_dump`).
+- Errors: raise `HTTPException` (or domain exceptions mapped in `core/errors.py`).
+  The API always answers with the envelope `{"error": {"code", "message", "request_id"}}`.
+- Shared clients (DB engine, Redis) are created in the lifespan and injected with
+  `Depends`. Never construct them inside a request handler.
+- Async all the way; no blocking I/O in request handlers.
+
+**Frontend**
+- Server Components by default; `"use client"` only for interactivity.
+- Cache Components is on: uncached/request-time data must sit under `<Suspense>`;
+  call `await connection()` before reading runtime env vars. `export const dynamic`
+  is not available.
+- Server-only config via `src/lib/config.ts`. Only `NEXT_PUBLIC_*` reaches the
+  browser, so never prefix a secret with it.
+- All backend calls go through `src/lib/api/client.ts`; validate response shapes
+  before trusting them.
+- Next.js 16 differs from older versions: check `frontend/node_modules/next/dist/docs/`
+  before using an API you're unsure about.
+
+## Security requirements
+
+- Secrets live only in `.env` / `frontend/.env.local` (git-ignored) or the deploy
+  platform's secret store. `.env.example` holds placeholders only.
+- Customer PII (names, phones, addresses, AWBs tied to people) never goes into Git,
+  logs, error responses, test fixtures or LLM prompts beyond what the task needs.
+  Use synthetic data in tests.
+- Logs: never log request bodies, query strings, secrets or PII. The access log
+  records method, path, status and duration only.
+- Health and error responses carry no hostnames, connection strings or exception text.
+- CORS allows only `FRONTEND_URL`. API docs are disabled in production.
+- `ENABLE_EVAL_ENDPOINTS` stays `false` unless the evaluation harness is running.
+- Docker publishes ports on `127.0.0.1` only; containers run as non-root users.
+- `scripts/check-sensitive-files.sh` must pass before every commit (CI enforces it).
+
+## Phase-based development rules
+
+Work proceeds in the phases listed in `PROGRESS.md`. Each phase ends with a
+verification report (commands run + real output) and a PROGRESS.md update, then
+stops for approval.
+
+### Permanent rules
+
+1. Never invent TMS endpoints or schemas.
+2. Treat verified source materials as the primary requirements.
+3. Never expose API keys or customer PII.
+4. Never fabricate test results.
+5. Never replace working implementations with mock data silently.
+6. Run relevant tests after every change.
+7. Preserve functionality from completed phases.
+8. Update PROGRESS.md after every phase.
+9. Keep implementation simple and maintainable.
+10. Do not proceed to another phase without approval.

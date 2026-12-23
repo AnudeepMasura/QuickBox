@@ -1,0 +1,41 @@
+[project]
+name = "rescueflow-backend"
+version = "0.1.0"
+description = "RescueFlow AI backend: FastAPI service for NDR rescue workflows"
+requires-python = ">=3.11"
+dependencies = [
+    "asyncpg>=0.32.0",
+    "fastapi>=0.168.4",
+    "pydantic-settings>=2.16.4",
+    "redis>=8.2.1",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: needs a live PostgreSQL and Redis (deselect with -m 'not integration')",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# E/F: pyflakes+pycodestyle, I: import order, B: bugbear, UP: modern syntax,
+# S: bandit security checks, ASYNC: async pitfalls, RUF: ruff-specific.
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Plain `assert` is how pytest works; bandit's S101 doesn't apply to tests.
+"tests/**" = ["S101"]

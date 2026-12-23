@@ -1,0 +1,63 @@
+"""Shared test fixtures.
+
+Unit tests must never read the developer's real `.env` or shell variables,
+otherwise a local setting (e.g. ENABLE_EVAL_ENDPOINTS=true) silently changes
+what the tests assert. Every Settings object here is built from explicit values.
+"""
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from app.core.config import Settings
+
+# Fake but well-formed values. Nothing here is a real credential.
+VALID_SETTINGS: dict[str, str] = {
+    "app_env": "test",
+    "database_url": "postgresql+asyncpg://tester:db-password-123@localhost:5432/rescueflow_test",
+    "redis_url": "redis://localhost:6379/15",
+    "tms_base_url": "https://tms.example.test",
+    "secret_key": "test-secret-key-that-is-long-enough-0123456789",
+    "frontend_url": "http://localhost:3000",
+}
+
+SETTINGS_ENV_VARS = (
+    "APP_ENV",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "TMS_BASE_URL",
+    "TMS_API_KEY",
+    "LLM_PROVIDER",
+    "GEMINI_API_KEY",
+    "LLM_MODEL",
+    "ENABLE_EVAL_ENDPOINTS",
+    "SECRET_KEY",
+    "FRONTEND_URL",
+    "BACKEND_URL",
+    "LOG_LEVEL",
+)
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    # The app runs on asyncio (uvicorn); don't also run every async test on trio.
+    return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_settings_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Integration tests deliberately use the real environment (CI injects it as env vars).
+    if request.node.get_closest_marker("integration"):
+        return
+    for name in SETTINGS_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def make_settings() -> Callable[..., Settings]:
+    def _make(**overrides: Any) -> Settings:
+        values: dict[str, Any] = {**VALID_SETTINGS, **overrides}
+        return Settings(_env_file=None, **values)
+
+    return _make
