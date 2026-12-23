@@ -122,3 +122,46 @@ def test_cors_origins_come_from_frontend_url_without_trailing_slash(
     settings = make_settings(frontend_url="http://localhost:3000/")
 
     assert settings.cors_origins == ["http://localhost:3000"]
+
+
+def test_tms_client_defaults_stay_inside_the_observed_limit(
+    make_settings: Callable[..., Settings],
+) -> None:
+    settings = make_settings()
+
+    # OBS: 30 requests per window. Two spare for latency jitter between clocks.
+    assert settings.tms_requests_per_minute == 28
+    assert settings.tms_low_priority_requests_per_minute == 20
+    assert settings.tms_max_attempts == 3
+    assert settings.tms_timeout_seconds == 10.0
+    assert settings.tms_max_wait_seconds == 15.0
+
+
+def test_tms_rate_above_the_documented_limit_is_rejected(
+    make_settings: Callable[..., Settings],
+) -> None:
+    with pytest.raises(ValidationError, match="tms_requests_per_minute"):
+        make_settings(tms_requests_per_minute=31)
+
+
+def test_tms_low_priority_share_cannot_exceed_the_total(
+    make_settings: Callable[..., Settings],
+) -> None:
+    with pytest.raises(ValidationError, match="TMS_LOW_PRIORITY_REQUESTS_PER_MINUTE"):
+        make_settings(tms_requests_per_minute=20, tms_low_priority_requests_per_minute=21)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"tms_max_attempts": 0},
+        {"tms_timeout_seconds": 0},
+        {"tms_max_wait_seconds": -1},
+        {"tms_low_priority_requests_per_minute": 0},
+    ],
+)
+def test_tms_client_settings_reject_nonsense(
+    make_settings: Callable[..., Settings], override: dict[str, float]
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**override)

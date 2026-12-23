@@ -1,12 +1,15 @@
 import json
 import logging
 import sys
+from collections.abc import Iterator
 
+import httpx2
 import pytest
 from asyncpg.exceptions import CheckViolationError
 from sqlalchemy.exc import IntegrityError
 
-from app.core.logging import ConsoleFormatter, JsonFormatter, request_id_var
+from app.core.logging import ConsoleFormatter, JsonFormatter, configure_logging, request_id_var
+from app.integrations.tms.errors import TmsTransientError
 
 SYNTHETIC_NAME = "Synthetic Person Zeta"
 
@@ -141,3 +144,62 @@ def test_drops_uvicorns_ansi_coloured_duplicate_message() -> None:
 
     assert "color_message" not in json.loads(JsonFormatter().format(record))
     assert ConsoleFormatter("%(message)s").format(record) == "Started server"
+
+
+# ---------- HTTP client (TMS) ----------
+
+SYNTHETIC_AWB = "TST0A00000099"
+SYNTHETIC_URL = f"https://tms.example.test/v1/shipments/{SYNTHETIC_AWB}"
+
+
+@pytest.mark.parametrize(
+    "http_error",
+    [httpx2.ConnectError(f"failed to reach {SYNTHETIC_URL}"), httpx2.InvalidURL(SYNTHETIC_URL)],
+    ids=["connect-error", "invalid-url"],
+)
+def test_http_client_error_text_is_redacted_but_the_chain_stays(http_error: Exception) -> None:
+    # httpx2 exception messages may quote the request URL: AWBs and pincodes.
+    try:
+        try:
+            raise http_error
+        except Exception as error:
+            raise TmsTransientError("TMS unreachable (ConnectError)") from error
+    except TmsTransientError:
+        record = _record("TMS write failed")
+        record.exc_info = sys.exc_info()
+
+    rendered = json.loads(JsonFormatter().format(record))["exception"]
+
+    assert SYNTHETIC_AWB not in rendered
+    assert f"httpx2.{type(http_error).__name__}" in rendered
+    assert "TmsTransientError: TMS unreachable (ConnectError)" in rendered
+
+
+@pytest.fixture
+def restore_global_logging() -> Iterator[None]:
+    """configure_logging() changes process-wide state; put it back for later tests."""
+    names = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "httpx2", "httpcore2")
+    saved = [
+        (logger, logger.handlers[:], logger.level, logger.propagate, logger.disabled)
+        for logger in (logging.getLogger(name) for name in names)
+    ]
+    yield
+    for logger, handlers, level, propagate, disabled in saved:
+        logger.handlers = handlers
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logger.disabled = disabled
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("restore_global_logging")
+async def test_http_client_request_lines_never_reach_the_logs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # httpx2 logs "HTTP Request: GET <full url>" at INFO for every call.
+    configure_logging("DEBUG", json_logs=True)
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json={}))
+    async with httpx2.AsyncClient(transport=transport) as client:
+        await client.get(SYNTHETIC_URL)
+
+    assert SYNTHETIC_AWB not in capsys.readouterr().out

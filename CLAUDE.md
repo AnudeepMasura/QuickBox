@@ -18,7 +18,7 @@ Requirements come from the pilot pack in `data/raw/dellivery_pack_v1.1/`
 | Layer | Choice |
 |---|---|
 | Frontend | Next.js 16 (App Router, Cache Components), TypeScript strict, Tailwind CSS v4, shadcn/ui (Base UI), lucide-react |
-| Backend | Python 3.11, FastAPI, Pydantic v2 + pydantic-settings, SQLAlchemy 2 (async, asyncpg), Alembic, redis-py (asyncio). HTTP client arrives in Phase 3 |
+| Backend | Python 3.11, FastAPI, Pydantic v2 + pydantic-settings, SQLAlchemy 2 (async, asyncpg), Alembic, redis-py (asyncio), httpx2 (HTTP client for the TMS) |
 | AI (Phase 5+) | LangGraph, Gemini Flash, behind a provider abstraction (`LLM_PROVIDER`) |
 | Data | PostgreSQL 16, Redis 7 |
 | Tooling | uv (Python deps), npm (Node deps), ruff, ESLint, Docker Compose, GitHub Actions |
@@ -34,10 +34,10 @@ rescueflow-ai/
 │   │   ├── api/             routers + dependencies; api/v1/ is the versioned API
 │   │   ├── core/            config, logging, errors, middleware, DB/Redis clients
 │   │   ├── schemas/         Pydantic request/response models
-│   │   ├── services/        business logic
+│   │   ├── services/        business logic (tms_writes.py: the TMS write executor)
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
-│   │   ├── integrations/    TMS + LLM clients (Phase 3+)
+│   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window); LLM later
 │   │   ├── agents/          LangGraph agents (Phase 5)
 │   │   ├── workflows/       conversation workflows (Phase 6)
 │   │   ├── security/        pii.py (phone HMAC); auth, redaction, rule guards later
@@ -85,6 +85,7 @@ uv run pytest -m "not integration"     # fast unit tests, no services needed
 uv run pytest                          # + integration tests (needs Postgres + Redis from .env)
 uv run ruff check . && uv run ruff format --check .
 uv run alembic check                   # models and migrations agree (dev DB at head)
+uv run pytest --run-tms-live -m tms_live   # real TMS sandbox smoke test (opt-in, ~8 requests)
 
 # Frontend (from frontend/), run from PowerShell/cmd on Windows, NOT Git Bash
 npm test                               # Vitest
@@ -125,7 +126,15 @@ bash scripts/check-sensitive-files.sh
   (`PII_HASH_KEY`, never rotated); addresses are not stored on cases. Pydantic
   models that carry PII use `hide_input_in_errors=True` and `repr=False` fields.
 - Integration tests run in a throwaway schema (`tests/integration/conftest.py`):
-  use the `db_session` fixture, never the dev tables.
+  use the `db_session` fixture (or `db_sessions` for code that commits several
+  times), never the dev tables.
+- **TMS calls** go only through `TmsClient` (`app/integrations/tms/client.py`): it
+  owns the shared Redis rate limiter, retries and error mapping. **Writes** go only
+  through `TmsWriteService.execute()` (outbox row first, guards, same key on retry);
+  never call `TmsClient.write()` directly from a feature. Never `raise_for_status()`
+  and never log a TMS URL, body or error message: URLs carry AWBs and pincodes.
+  Test against the fake TMS in `tests/tms_fakes.py` with synthetic bodies from
+  `tests/tms_payloads.py`; never paste a real TMS response into a test.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
@@ -143,8 +152,13 @@ bash scripts/check-sensitive-files.sh
 
 Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.md`.
 
-- **TMS:** 30 requests/min per key, shared by every caller (429 + `Retry-After`); retry 5xx.
-  Every write carries a deterministic `Idempotency-Key`. **Never double-book a re-attempt.**
+- **TMS:** 30 requests per window per key, 5xx included, shared by every caller
+  (429 + `Retry-After`); 5xx are random (~4 %), so retry them.
+  Every write carries a deterministic `Idempotency-Key`. Keys are **global per tenant**
+  and a reused key silently replays the old answer, so keys come from
+  `derive_idempotency_key()` only. **Never double-book a re-attempt**: the TMS itself
+  double-books and reverses RTOs (OBS), so the guards in `TmsWriteService` are ours.
+  Re-attempt and RTO close the NDR; address, prepaid and opt-out do not.
   Only use fields marked DOC or OBS in `docs/03-tms-api.md`; observe UNVERIFIED ones first.
 - **Re-attempts:** today to +3 days in **IST**, never Sunday, slots `morning|afternoon|evening`.
 - **Confirm before any TMS write**: read the change back, wait for an explicit yes.

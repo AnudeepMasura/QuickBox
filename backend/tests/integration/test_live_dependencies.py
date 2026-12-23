@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import Settings
 from app.core.database import create_db_engine, ping_database
-from app.core.redis_client import create_redis_client, ping_redis
+from app.core.redis_client import ping_redis
 from app.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -24,13 +24,6 @@ async def engine(live_settings: Settings) -> AsyncIterator[AsyncEngine]:
     db_engine = create_db_engine(live_settings)
     yield db_engine
     await db_engine.dispose()
-
-
-@pytest.fixture
-async def redis(live_settings: Settings) -> AsyncIterator[Redis]:
-    client = create_redis_client(live_settings)
-    yield client
-    await client.aclose()
 
 
 @pytest.mark.anyio

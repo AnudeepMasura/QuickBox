@@ -125,7 +125,10 @@ Documented in [`.env.example`](.env.example) (root) and
 | `FRONTEND_URL` | **yes** | Frontend origin; the only origin CORS allows |
 | `BACKEND_URL` | **yes** (frontend) | Where the Next.js server calls the API |
 | `TMS_BASE_URL` | **yes** | TMS sandbox base URL |
-| `TMS_API_KEY` | from Phase 3 | TMS sandbox key |
+| `TMS_API_KEY` | for TMS calls | TMS sandbox key (`POST /v1/sandbox/tenants`) |
+| `TMS_REQUESTS_PER_MINUTE` | no (`28`) | Shared request budget per TMS key, all processes together (max 30, the TMS limit) |
+| `TMS_LOW_PRIORITY_REQUESTS_PER_MINUTE` | no (`20`) | Share background polling may use; the rest is kept for customer-facing calls |
+| `TMS_MAX_ATTEMPTS` / `TMS_TIMEOUT_SECONDS` / `TMS_MAX_WAIT_SECONDS` | no (`3` / `10` / `15`) | Retries per call, per-request timeout, longest wait for a rate-limit slot |
 | `LLM_PROVIDER` | no (`gemini`) | LLM provider behind the abstraction |
 | `GEMINI_API_KEY` | from Phase 5 | Gemini API key |
 | `LLM_MODEL` | from Phase 5 | Gemini Flash model id |
@@ -138,6 +141,7 @@ Documented in [`.env.example`](.env.example) (root) and
 ```bash
 cd backend  && uv run pytest                 # unit + integration (needs Postgres/Redis)
 cd backend  && uv run pytest -m "not integration"
+cd backend  && uv run pytest --run-tms-live -m tms_live   # real TMS sandbox, opt-in (see below)
 cd backend  && uv run alembic check          # models and migrations agree
 cd frontend && npm test && npm run lint && npm run typecheck
 bash scripts/check-sensitive-files.sh       # from repo root
@@ -145,6 +149,10 @@ bash scripts/check-sensitive-files.sh       # from repo root
 
 Integration tests never touch your development tables: each run migrates a
 throwaway schema (`rf_test_<random>`) and drops it at the end.
+
+The TMS smoke test (`tests/integration/test_tms_live.py`) calls the real sandbox over
+the internet, so it is skipped unless you pass `--run-tms-live`. Each run creates a
+throwaway sandbox tenant (about 8 requests), so your development tenant is never written to.
 
 On Windows, run the frontend tests from PowerShell or cmd. Launched from Git Bash,
 Vitest fails with "failed to find the current suite".

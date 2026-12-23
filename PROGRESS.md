@@ -8,7 +8,7 @@ verified. Never record a result that was not observed.
 | 0 | Project initialization | **Done, 1 open item** (Docker runtime). PostgreSQL role resolved 2026-12-23. See below |
 | 1 | Discovery and pilot pack analysis | **Done**: 5 questions for the user open (see below) |
 | 2 | Database and backend foundation | **Done**: Docker run of the new `migrate` service unverified (no Docker) |
-| 3 | TMS integration | Not started |
+| 3 | TMS integration | **Done**: write endpoints observed live; client, shared rate limiter and write executor built test-first |
 | 4 | NDR ingestion and workers | Not started |
 | 5 | AI agent foundation | Not started |
 | 6 | Conversation workflows | Not started |
@@ -304,7 +304,104 @@ formatter redacting database text, the chained cause is safe and keeps the debug
 
 **Result:** 115 passed (81 unit + 34 integration), ruff clean, `alembic check` clean.
 
+## Phase 3: TMS integration
+
+**Date:** 2026-12-23. Scope: everything needed to talk to the TMS safely. No new HTTP
+endpoints and no background workers yet (ingestion is Phase 4, conversations Phase 6).
+
+### Step 1: observe before coding (rule 1)
+
+The TMS docs show no response formats for writes, so each write was called for real on a
+separate throwaway **probe tenant** (the dev tenant was not touched). About 95 calls,
+spaced under the limit except for one deliberate burst; only masked shapes were printed.
+Everything is recorded as **OBS** in [`docs/03-tms-api.md`](docs/03-tms-api.md). What
+changed our design:
+
+| Finding (OBS) | Consequence |
+|---|---|
+| Idempotency keys are **global per tenant**: a key reused on another shipment, or with another body, returns the first answer and **writes nothing** | Keys derived from (NDR id, action, exact payload); the client rejects an answer for a different AWB |
+| The TMS **double-books** a re-attempt with a new key, and **books one after an RTO** | Our own guards: shipment re-read before the first send, plus the Phase 2 DB constraint |
+| 30 requests per window, **5xx count too**; 429 body `RATE_LIMITED`, `Retry-After: 50` (integer s) | Shared Redis limiter; every retry spends a slot; a 429 pauses every caller |
+| Random fast `500 INTERNAL "Upstream timeout"` (~4 % of calls) | Retry 5xx with backoff + jitter |
+| Re-attempt and RTO **close** the NDR; address, prepaid and opt-out do not | Recorded for Phase 4/6 (feed polling, case closing) |
+| Opt-out is **per AWB**; the same phone appears on several NDRs | Our per-customer suppression list is required (Phase 7) |
+| New sandbox NDRs are **appended at the tail** of the open feed | Phase 4 polls the last page(s) for new NDRs |
+| Validation codes: `BAD_DATE`, `BAD_SLOT`, `BAD_PINCODE`, `NOT_SERVICEABLE`, `BAD_ADDRESS`, `BAD_MODE`, `OPTED_OUT` (409) | Mapped to `TmsRejectedError.code`; we still validate locally first |
+
+### Completed
+
+- `app/integrations/tms/` (new):
+  - `schemas.py`: Pydantic models for every DOC/OBS shape (NDR page, shipment, write
+    answer, pincode check) and the five write bodies. Unknown response fields ignored,
+    unknown request fields refused, ASCII-only 6-digit pincode, PII hidden from reprs
+    **and** validation errors.
+  - `client.py`: `TmsClient` (`list_ndrs`, `get_shipment`, `check_pincode`, `write`) and
+    `create_tms_client()`. Retries 5xx/timeouts/network errors; 429 pauses the shared limiter;
+    other 4xx → `TmsRejectedError` (well-formed error code only); unexpected answers →
+    `TmsProtocolError`. AWB/pincode validated before they enter a URL path. No
+    `raise_for_status()`; errors never contain URLs, bodies or TMS message text.
+  - `rate_limiter.py`: Redis sliding-window log (Lua, Redis clock), shared by all
+    processes; LOW priority (polling) capped below the budget; `pause()` after a 429.
+  - `idempotency.py`, `reattempt_window.py` (IST, today…+3, never Sunday), `errors.py`.
+- `app/services/tms_writes.py`: `TmsWriteService.execute()`: outbox row committed before
+  the call; finished rows never re-sent; IST date check without a TMS call; shipment
+  re-read and refusal (already booked / RTO / opted out) before the first send; a resend
+  proceeds only if the TMS shows exactly our booking; transient failures leave the row
+  pending for a same-key retry.
+- `TmsActionRepository`: `start_attempt` (counted before the send), `finish` (pending →
+  succeeded|failed only), `record_transient_failure`.
+- Settings: `TMS_REQUESTS_PER_MINUTE` (28, max 30), `TMS_LOW_PRIORITY_REQUESTS_PER_MINUTE`
+  (20), `TMS_MAX_ATTEMPTS` (3), `TMS_TIMEOUT_SECONDS` (10), `TMS_MAX_WAIT_SECONDS` (15).
+- Logging: `httpx2`/`httpcore2` request lines (full URLs) silenced; their exception text
+  redacted in tracebacks like database errors.
+- `httpx2` moved from dev to runtime dependencies. Opt-in live smoke test
+  (`--run-tms-live`, own throwaway tenant each run).
+- Docs: `docs/03-tms-api.md` rewritten with all observations + a code map;
+  `docs/05-data-model.md` (outbox state rules); README; CLAUDE.md; `.env.example`.
+
+### Verification (all observed 2026-12-23)
+
+| Check | Result |
+|---|---|
+| TDD: every new test seen failing first | ✅ ImportError / AssertionError before each module; exception: the factory's missing-key check was written before its test, so it was **mutation-checked** instead (fails with the check removed) |
+| Leak tests are meaningful | ✅ mutation checks: without `hide_input_in_errors` / `repr=False` the tests fail. This caught a **weak test**: Pydantic truncates long inputs (`'Synthetic Custo...'`), so "full name not in error" passed while part of it leaked; the test now asserts no `input_value` at all |
+| Write-executor rules are meaningful | ✅ mutation checks: skipping the guard fails 7 tests; re-sending finished rows fails 2; counting the attempt after the send fails 2 |
+| Backend tests (`uv run pytest`) | ✅ **264 passed** (196 unit + 68 integration), 1 skipped (the opt-in live test) |
+| Unit tests alone (`-m "not integration"`) | ✅ 196 passed (an order-dependent failure was found and fixed, see below) |
+| Rate-limiter timing tests | ✅ 5 consecutive runs, all 11 passed |
+| Live TMS smoke test (`--run-tms-live`) | ✅ passed against the real sandbox: list, shipment, pincode, re-attempt, identical replay, wrong-AWB replay → `TmsProtocolError`, out-of-window → 422 `BAD_DATE` |
+| ruff check / format | ✅ clean (76 files) |
+| `alembic check` | ✅ no new operations (no schema change this phase) |
+| Leftovers | ✅ 0 `rf_test_*` schemas, 0 `rf:tms:*` Redis keys; dev DB still at `0001` |
+| Secrets | ✅ guard script OK (116 tracked files); dev and probe TMS keys found in **0** non-ignored files |
+| Frontend regression | ✅ 25 tests, typecheck 0, lint 0 (frontend unchanged) |
+
+Bug found during verification: the unit-only run failed one caplog test that passed in the
+full run. Root cause: a new logging test called `configure_logging("DEBUG")` and left the
+root logger at DEBUG for later tests, so asyncio's startup line was captured too. Fixed
+both sides: the logging test restores global logging state, and the caplog test only
+counts its own logger's records.
+
+### Decisions
+
+| Decision | Why |
+|---|---|
+| `httpx2` is the runtime HTTP client | Already installed for Starlette's TestClient; Pydantic-maintained successor of HTTPX with `AsyncClient` + `MockTransport`; one HTTP stack instead of two |
+| Sliding-window limiter at 28/30 | A sliding window is never looser than the TMS's window (one sample suggests a fixed, minute-aligned one); 2 spare for latency jitter |
+| Re-attempt guard only (not on address/prepaid/RTO) | Only re-attempt has a proven TMS hazard (double booking, undoing RTO). Business rules for other writes are Phase 7 |
+| Idempotency key from content, not from the row id | Two concurrent "yes" clicks map to one row and one TMS write. Known limit: address A → B → A in one case would replay A's first answer; Phase 6 allows one address change per case, then hand-off |
+| Live test opt-in, own tenant per run | A normal run must not need the internet or spend the TMS budget, and must not write to the dev tenant |
+| Webhooks not used | Need a public URL; the brief says they drop events. Polling the tail is the plan (Phase 4) |
+
+### Open items
+
+- UNVERIFIED (cannot be provoked): whether a write that returned 500 was applied, and how
+  long the TMS remembers keys. Same-key retries are correct either way.
+- The Sunday rule could not be observed this week (no Sunday inside today…+3); enforced from DOC.
+- 3 extra sandbox tenants exist (1 probe, 2 live-test runs); the sandbox offers no delete.
+  Raw probe responses and the probe key were in the scratchpad (outside the repo) and are deleted.
+- Carried over: Docker runtime unverified; `python:3.11-slim` CVEs (Phase 13/14); Q1–Q5.
+
 ### Next phase
 
-Phase 3: TMS integration (starts by observing the real write-endpoint responses on our
-own sandbox tenant). **Waiting for approval.**
+Phase 4: NDR ingestion and workers. **Waiting for approval.**

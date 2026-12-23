@@ -164,3 +164,87 @@ async def test_second_live_reattempt_raises_and_leaves_the_session_usable(
         select(func.count()).select_from(TmsAction).where(TmsAction.case_id == case.id)
     )
     assert count == 1
+
+
+# ---------- TmsActionRepository: state transitions ----------
+
+
+async def _pending_action(session: AsyncSession) -> TmsAction:
+    case = await _case(session)
+    action, _ = await TmsActionRepository(session).create_pending(
+        case_id=case.id,
+        action_type=TmsActionType.OPT_OUT,
+        idempotency_key=f"key-{case.id}",
+        payload={},
+    )
+    return action
+
+
+async def _reload(session: AsyncSession, action: TmsAction) -> TmsAction:
+    await session.refresh(action)
+    return action
+
+
+async def test_start_attempt_counts_each_send(db_session: AsyncSession) -> None:
+    action = await _pending_action(db_session)
+    repo = TmsActionRepository(db_session)
+
+    assert await repo.start_attempt(action.id) == 1
+    assert await repo.start_attempt(action.id) == 2
+
+
+async def test_finish_records_the_outcome_once(db_session: AsyncSession) -> None:
+    action = await _pending_action(db_session)
+    repo = TmsActionRepository(db_session)
+
+    finished = await repo.finish(
+        action.id, status=TmsActionStatus.FAILED, http_status=422, error_code="NOT_SERVICEABLE"
+    )
+
+    action = await _reload(db_session, action)
+    assert finished is True
+    assert (action.status, action.last_http_status, action.last_error_code) == (
+        TmsActionStatus.FAILED,
+        422,
+        "NOT_SERVICEABLE",
+    )
+    assert action.completed_at is not None
+
+
+async def test_a_finished_action_never_changes_outcome(db_session: AsyncSession) -> None:
+    # pending → succeeded|failed only: a late, conflicting result must not flip it.
+    action = await _pending_action(db_session)
+    repo = TmsActionRepository(db_session)
+    await repo.finish(action.id, status=TmsActionStatus.SUCCEEDED, http_status=200, error_code=None)
+
+    finished = await repo.finish(
+        action.id, status=TmsActionStatus.FAILED, http_status=None, error_code="PROTOCOL_ERROR"
+    )
+
+    action = await _reload(db_session, action)
+    assert finished is False
+    assert (action.status, action.last_error_code) == (TmsActionStatus.SUCCEEDED, None)
+
+
+async def test_a_transient_failure_keeps_the_action_pending(db_session: AsyncSession) -> None:
+    action = await _pending_action(db_session)
+    repo = TmsActionRepository(db_session)
+
+    await repo.record_transient_failure(action.id, http_status=503, error_code="TRANSIENT")
+
+    action = await _reload(db_session, action)
+    assert (action.status, action.last_http_status, action.last_error_code) == (
+        TmsActionStatus.PENDING,
+        503,
+        "TRANSIENT",
+    )
+    assert action.completed_at is None
+
+
+async def test_finish_rejects_pending_as_an_outcome(db_session: AsyncSession) -> None:
+    action = await _pending_action(db_session)
+
+    with pytest.raises(ValueError, match="succeeded or failed"):
+        await TmsActionRepository(db_session).finish(
+            action.id, status=TmsActionStatus.PENDING, http_status=None, error_code=None
+        )

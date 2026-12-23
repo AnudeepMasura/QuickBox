@@ -5,7 +5,7 @@ readable key=value lines in development. Every line carries the request id
 of the request that produced it, so one request can be traced end to end.
 
 Never pass request bodies, phone numbers, addresses or secrets as log fields.
-Tracebacks are rendered with database error text redacted (see below).
+Tracebacks are rendered with database and HTTP-client error text redacted (see below).
 """
 
 import json
@@ -22,12 +22,14 @@ request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 ExcInfo = tuple[type[BaseException], BaseException, TracebackType | None] | tuple[None, None, None]
 
-# Database exceptions quote row values: Postgres' DETAIL text ("Failing row
-# contains (...)", "Key (x)=(...) already exists") travels in the chained driver
-# exception, and SQLAlchemy adds "[parameters: ...]". Those values are customer
-# names, chat text and addresses. For these exceptions only the class and the
-# driver's schema-level diagnostic fields are logged; frames are kept.
-_DATABASE_EXCEPTION_PACKAGES = frozenset({"sqlalchemy", "asyncpg"})
+# Exceptions from these packages can quote customer data in their message:
+# - database: Postgres' DETAIL text ("Failing row contains (...)", "Key (x)=(...)
+#   already exists") in the chained driver error, and SQLAlchemy's
+#   "[parameters: ...]": customer names, chat text, addresses;
+# - HTTP client (TMS calls): the request URL, which carries AWBs and pincodes.
+# For these only the class and the driver's schema-level diagnostic fields are
+# logged; frames are kept.
+_REDACTED_EXCEPTION_PACKAGES = frozenset({"sqlalchemy", "asyncpg", "httpx2", "httpcore2"})
 _SAFE_DIAGNOSTIC_FIELDS = (
     "sqlstate",
     "schema_name",
@@ -60,12 +62,12 @@ def _extra_fields(record: logging.LogRecord) -> dict[str, Any]:
     }
 
 
-def _is_database_exception(error: BaseException) -> bool:
-    return type(error).__module__.partition(".")[0] in _DATABASE_EXCEPTION_PACKAGES
+def _message_may_hold_customer_data(error: BaseException) -> bool:
+    return type(error).__module__.partition(".")[0] in _REDACTED_EXCEPTION_PACKAGES
 
 
 def _exception_summary(error: BaseException) -> str:
-    if not _is_database_exception(error):
+    if not _message_may_hold_customer_data(error):
         return "".join(traceback.format_exception_only(error))
     error_type = f"{type(error).__module__}.{type(error).__qualname__}"
     fields = " ".join(
@@ -86,7 +88,7 @@ def _older_exception(error: BaseException) -> tuple[BaseException | None, str]:
 
 
 def format_exception_safely(error: BaseException) -> str:
-    """Like traceback.format_exception, but database error text is redacted.
+    """Like traceback.format_exception, but database and HTTP-client error text is redacted.
 
     Keeps chained causes/contexts (oldest first) and exception-group members.
     """
@@ -181,3 +183,9 @@ def configure_logging(level: str, *, json_logs: bool) -> None:
     access_logger.handlers = []
     access_logger.propagate = False
     access_logger.disabled = True
+
+    # The HTTP client logs "HTTP Request: <method> <full url>" at INFO for every
+    # TMS call; the URL carries AWBs and pincodes. TmsClient logs its retries
+    # with the path template ("/v1/shipments/{awb}") instead.
+    for name in ("httpx2", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)

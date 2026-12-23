@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AnyHttpUrl, SecretStr, field_validator, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -21,6 +21,8 @@ MIN_SECRET_KEY_LENGTH = 32
 # .env.example placeholders contain this marker; they must never reach a deployment.
 PLACEHOLDER_MARKER = "change-me"
 DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
+# DOC: "30 requests per minute per key (429 + Retry-After)".
+TMS_DOCUMENTED_REQUESTS_PER_MINUTE = 30
 
 AppEnv = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -47,6 +49,17 @@ class Settings(BaseSettings):
 
     tms_base_url: AnyHttpUrl
     tms_api_key: SecretStr | None = None
+    # OBS (docs/03-tms-api.md): 30 requests per window per key, 5xx included.
+    # Default 28 leaves two spare for latency jitter between our clock and theirs.
+    tms_requests_per_minute: int = Field(default=28, ge=1, le=TMS_DOCUMENTED_REQUESTS_PER_MINUTE)
+    # Background polling may use only this share; the rest stays free for
+    # customer-facing writes and pincode checks.
+    tms_low_priority_requests_per_minute: int = Field(default=20, ge=1)
+    tms_max_attempts: int = Field(default=3, ge=1)
+    tms_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Longest a caller queues for a rate-limit slot before giving up (a
+    # customer is usually waiting on the other end).
+    tms_max_wait_seconds: float = Field(default=15.0, ge=0)
 
     llm_provider: Literal["gemini"] = "gemini"
     gemini_api_key: SecretStr | None = None
@@ -70,6 +83,14 @@ class Settings(BaseSettings):
         if not value.get_secret_value().startswith(ASYNC_POSTGRES_SCHEME):
             raise ValueError(f"DATABASE_URL must start with {ASYNC_POSTGRES_SCHEME}")
         return value
+
+    @model_validator(mode="after")
+    def _low_priority_share_fits_the_budget(self) -> "Settings":
+        if self.tms_low_priority_requests_per_minute > self.tms_requests_per_minute:
+            raise ValueError(
+                "TMS_LOW_PRIORITY_REQUESTS_PER_MINUTE cannot exceed TMS_REQUESTS_PER_MINUTE"
+            )
+        return self
 
     @model_validator(mode="after")
     def _require_strong_keys_in_deployments(self) -> "Settings":

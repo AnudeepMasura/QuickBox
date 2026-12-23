@@ -29,6 +29,11 @@ SETTINGS_ENV_VARS = (
     "REDIS_URL",
     "TMS_BASE_URL",
     "TMS_API_KEY",
+    "TMS_REQUESTS_PER_MINUTE",
+    "TMS_LOW_PRIORITY_REQUESTS_PER_MINUTE",
+    "TMS_MAX_ATTEMPTS",
+    "TMS_TIMEOUT_SECONDS",
+    "TMS_MAX_WAIT_SECONDS",
     "LLM_PROVIDER",
     "GEMINI_API_KEY",
     "LLM_MODEL",
@@ -39,6 +44,26 @@ SETTINGS_ENV_VARS = (
     "BACKEND_URL",
     "LOG_LEVEL",
 )
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-tms-live",
+        action="store_true",
+        default=False,
+        help="also run tests that call the real TMS sandbox (each run creates a throwaway tenant)",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    # Opt-in, not just a marker: `-m "not integration"` must never reach the internet,
+    # and a normal run must not spend the TMS's rate budget.
+    if config.getoption("--run-tms-live"):
+        return
+    skip = pytest.mark.skip(reason="calls the real TMS sandbox; run with --run-tms-live")
+    for item in items:
+        if "tms_live" in item.keywords:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")

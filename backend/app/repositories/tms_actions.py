@@ -3,7 +3,7 @@
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -79,3 +79,50 @@ class TmsActionRepository:
         ):
             raise IdempotencyKeyReuseError("idempotency key already used for a different request")
         return existing, False
+
+    async def start_attempt(self, action_id: uuid.UUID) -> int:
+        """Count a send *before* it is made, so a crash mid-call still shows it may
+        have reached the TMS. Returns the new count."""
+        statement = (
+            update(TmsAction)
+            .where(TmsAction.id == action_id)
+            .values(attempts=TmsAction.attempts + 1)
+            .returning(TmsAction.attempts)
+        )
+        return (await self._session.execute(statement)).scalar_one()
+
+    async def finish(
+        self,
+        action_id: uuid.UUID,
+        *,
+        status: TmsActionStatus,
+        http_status: int | None,
+        error_code: str | None,
+    ) -> bool:
+        """Record the final outcome. Returns False if the action was already finished:
+        outcomes only ever move pending → succeeded|failed, never back or across."""
+        if status is TmsActionStatus.PENDING:
+            raise ValueError("an outcome is succeeded or failed, not pending")
+        statement = (
+            update(TmsAction)
+            .where(TmsAction.id == action_id, TmsAction.status == TmsActionStatus.PENDING)
+            .values(
+                status=status,
+                last_http_status=http_status,
+                last_error_code=error_code,
+                completed_at=func.now(),
+            )
+            .returning(TmsAction.id)
+        )
+        return (await self._session.execute(statement)).scalar_one_or_none() is not None
+
+    async def record_transient_failure(
+        self, action_id: uuid.UUID, *, http_status: int | None, error_code: str
+    ) -> None:
+        """The send may be retried later with the same key: stays pending."""
+        statement = (
+            update(TmsAction)
+            .where(TmsAction.id == action_id, TmsAction.status == TmsActionStatus.PENDING)
+            .values(last_http_status=http_status, last_error_code=error_code)
+        )
+        await self._session.execute(statement)

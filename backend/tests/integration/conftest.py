@@ -14,13 +14,20 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
+from redis.asyncio import Redis
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.core.config import Settings
 from app.core.database import DB_CONNECT_TIMEOUT_SECONDS, ENGINE_OPTIONS
+from app.core.redis_client import create_redis_client
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
@@ -128,3 +135,28 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
         finally:
             await session.close()
             await transaction.rollback()
+
+
+@pytest.fixture
+async def db_sessions(db_engine: AsyncEngine) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """A session factory for code that runs several transactions of its own.
+
+    Every session joins one outer transaction (commits become SAVEPOINT
+    releases), rolled back at the end like db_session. Sessions must be used
+    one after another, not concurrently: they share one connection.
+    """
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        try:
+            yield async_sessionmaker(
+                bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+            )
+        finally:
+            await transaction.rollback()
+
+
+@pytest.fixture
+async def redis(live_settings: Settings) -> AsyncIterator[Redis]:
+    client = create_redis_client(live_settings)
+    yield client
+    await client.aclose()

@@ -82,6 +82,8 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | One conversation per case | `uq_conversations_case_id` | R-30/31 |
 | Only known enum values | `ck_<table>_<column>` on every enum column | data integrity |
 | `attempt_no ≥ 1`, `cod_amount_inr ≥ 0`, `attempts ≥ 0`, non-empty message body | `ck_…` | data integrity |
+| An outbox row only moves `pending → succeeded` or `pending → failed`, never back | `UPDATE … WHERE status = 'pending'` in `TmsActionRepository.finish()` (Phase 3) | a late or conflicting result cannot rewrite history |
+| `attempts` is counted **before** each send | `TmsActionRepository.start_attempt()`, committed before the HTTP call (Phase 3) | after a crash, `attempts > 0` tells the retry the TMS may already have it |
 
 Not enforceable in the schema (code must do it, later phases): "exactly one reminder"
 (R-04) is a timestamp the workflow checks; "confirm before writing" (R-15) is workflow logic.
