@@ -779,7 +779,30 @@ that swallows brackets, the name counted as a sign, `normalize()` without `@`/`+
 clean; `alembic check` clean; rules eval unchanged on all 28 metrics (the `normalize()`
 change touches every rule).
 
-### Next phase
+### Follow-up: eighth security review (of `9fb4918`, 2026-12-23)
 
-Phase 6: Conversation workflows. **Waiting for approval.**
+Three findings, all **reproduced first**:
+1. The address net ignored every *part* of the customer's name, so for a customer
+   "Ravi Nagar", "Deliver to Lotus Park, Champak Nagar" had no address sign and went to the
+   LLM as `Deliver to Lotus Park, Champak [NAME]`. Now only the full name of two or more
+   words is ignored; a part, or a one-word name, still counts (fail closed).
+2. A known id inside a handle ended it: "ravi.DLV12345@okaxis" became `ravi.[ID]@okaxis`.
+3. A zero-width space or a Hindi vowel sign *inside* a handle let the precise pattern take
+   only the tail: "राजेश@okaxis" became `राजे[UPI_ID]`.
+
+**Fix for 2 and 3:** one handle pattern instead of two. It matches a whole run without
+spaces or brackets, where `[PHONE]` and `[ID]` count as run text, so it can never take
+only part of a handle. Address placeholders still end the run.
+
+Mutation checks: 5 of 5 caught (no `[ID]` start guard, no placeholder start guards, `[ID]`
+not run text, a match starting mid-run, name parts ignored again). The mid-run mutation
+first went **uncaught**: it is a speed bug, not a leak (0.01 s vs 20 s on 20,000 vowel
+signs), so a new timing case now covers it.
+
+**Result:** 713 passed (609 unit + 104 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
+
+## Phase 6: Conversation workflows
+
+**Status: in progress** (approved 2026-12-23).
 

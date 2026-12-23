@@ -189,6 +189,9 @@ def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
         "1-" * 10000 + "x",
         # Customers may type our exact placeholders; a run of them is one handle run.
         "[PHONE]" * 10000,
+        "[ID]" * 10000,
+        # A run of characters outside \w (Hindi vowel signs) with no @ in it.
+        "\u093e" * 20000,
     ],
     ids=[
         "whitespace-run",
@@ -201,6 +204,8 @@ def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
         "spaced-digits-then-at",
         "hyphenated-digits",
         "placeholder-run",
+        "identifier-run",
+        "vowel-sign-run",
     ],
 )
 def test_hostile_input_stays_fast(text: str) -> None:
@@ -295,6 +300,9 @@ def test_a_handle_never_swallows_an_address_sign(text: str) -> None:
         # Characters the handle pattern does not know still leave no handle behind.
         ("Pay ravi\u200b@okaxis", "ravi"),
         ("Pay \u0930\u093e\u092e\u0942@okaxis", "\u0930\u093e\u092e"),
+        # ... also inside the handle: no pattern may take only the part after it.
+        ("Pay ravi\u200bk@okaxis", "ravi"),
+        ("Pay \u0930\u093e\u091c\u0947\u0936@okaxis", "\u0930\u093e\u091c"),
     ],
 )
 def test_a_handle_the_pattern_cannot_read_is_still_redacted(text: str, private: str) -> None:
@@ -323,3 +331,34 @@ def test_the_handle_backstop_never_swallows_a_placeholder() -> None:
 
     assert "[ADDRESS]" in redacted
     assert "ravi" not in redacted
+
+
+# ---------- security review 8 (2026-12-23) ----------
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        # A part of the name ("Nagar") next to another word is a locality, not the name.
+        ("Deliver to Lotus Park, Champak Nagar", "Ravi Nagar"),
+        ("Lotus Park, Nagar Road", "Ravi Nagar"),
+    ],
+)
+def test_only_the_customers_full_name_is_no_address_sign(text: str, name: str) -> None:
+    # The [ADDRESS] is what makes the agent withhold the whole message ("Lotus Park"
+    # alone looks like nothing, so only the withholding keeps it from the LLM).
+    assert "[ADDRESS]" in redact(text, names=[name])
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A known id glued to a handle, before or after the @: the handle goes whole.
+        ("Pay ravi.DLV12345@okaxis", "Pay [UPI_ID]"),
+        ("Pay DLV12345.ravi@okaxis", "Pay [UPI_ID]"),
+        ("Mail tarun@DLV12345.com", "Mail [EMAIL]"),
+        ("Pay tarun@DLV12345", "Pay [UPI_ID]"),
+    ],
+)
+def test_a_handle_holding_an_identifier_is_redacted_whole(text: str, expected: str) -> None:
+    assert redact(text, identifiers=["DLV12345"]) == expected

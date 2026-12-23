@@ -72,18 +72,19 @@ Everything the LLM sees has been through `redact()`, in this order:
      "B-14", "#42" or "12/4"; a landmark cue (near, opp., ke paas, के पास …) anywhere; a
      structure word next to a digit (flat 9, house 12). An abbreviation's full stop ("Opp.
      City Mall") does not end a clause; "@" and "+" separate words, so a word glued to a
-     handle ("ravi@okaxis+Flat 9") is still seen. The customer's own name does not count
-     ("Nagar" is also a surname), nor do our placeholders;
+     handle ("ravi@okaxis+Flat 9") is still seen. The customer's full name does not count
+     ("Ravi Nagar": "Nagar" is also a surname), nor do our placeholders. A part of the name
+     does ("Champak Nagar" is a locality), and so does a one-word name (fail closed);
    - pincode-sized numbers → `[PINCODE]`: 5 to 7 digits (a pincode, or one mistyped by a
      digit), even glued to letters, a hyphen or a handle ("Nashik-411038", "pincode4110388").
-4. E-mails and UPI ids, whole: handle characters (letters, digits, `. + -`) on both sides of
-   an `@`, where an already redacted `[PHONE]` counts as handle text ("rk-98765 43210@ybl" is
-   `rk-[PHONE]@ybl` by then). `[EMAIL]` when the provider has a dot, else `[UPI_ID]`. Then a
-   backstop for handles the pattern cannot read (a zero-width space, a Hindi vowel sign
-   next to the `@`): any run without spaces or brackets that holds an `@` between two
-   characters. Brackets end that run, so **no handle step ever removes a placeholder**:
-   a handle rule that reads too much can swallow words, never the address sign that
-   makes the agent withhold the message.
+4. E-mails and UPI ids, whole: any run without spaces or brackets that holds an `@`
+   between two characters, where an already redacted `[PHONE]` or `[ID]` counts as run
+   text ("rk-98765 43210@ybl" is `rk-[PHONE]@ybl` by then). `[EMAIL]` when the provider has
+   a dot, else `[UPI_ID]`. The match is always the **whole run**, never its tail, so a
+   character no rule knows (a zero-width space, a Hindi vowel sign) cannot leave the start
+   of a handle behind. Every other placeholder ends the run, so **the handle step never
+   removes an address sign**: it can swallow words, never the `[ADDRESS]` that makes the
+   agent withhold the message.
 5. The customer's name (whole and each part of 3+ letters, in any Unicode form) → `[NAME]`.
    After handles, since a handle may hold the name ("rk.sharma@okaxis").
 6. Any other run of 3+ digits → `[NUMBER]`.
@@ -145,5 +146,6 @@ Phase 11's harness scores the whole agent.
   asked for an address, never send the reply to the LLM.
 - Fail closed costs a little accuracy: "near the gate, pay online" is withheld as an
   address change, and so is a date written "12/4" or a "24/7" (they look like house
-  numbers), or a 5- to 7-digit OTP, amount or order number (it looks like a pincode). None occur in
-  the pilot. The read-back lets the customer correct it.
+  numbers), or a 5- to 7-digit OTP, amount or order number (it looks like a pincode), or a
+  customer "Ravi Nagar" who signs only "Nagar". None occur in the pilot. The read-back lets
+  the customer correct it.

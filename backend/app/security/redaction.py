@@ -8,8 +8,8 @@ lost word costs a little accuracy, a leaked address breaks the law.
 Order matters: phone numbers go first (their digit groups look like pincodes),
 then every address sign (the parsed address, wider nets for what the parser
 could not see, pincode-sized numbers), then e-mails and UPI ids (whole, even
-with a phone number or the name inside), then names. No step removes a
-placeholder an earlier step wrote.
+with a phone number, a known id or the name inside), then names. No step removes
+an address placeholder an earlier step wrote.
 """
 
 import re
@@ -43,18 +43,20 @@ _PLACEHOLDER = re.compile("|".join(re.escape(p) for p in _OUR_PLACEHOLDERS))
 _PLACEHOLDER_OR_BRACKET = re.compile(rf"{_PLACEHOLDER.pattern}|[\[\]]")
 _ROUND_BRACKET = {"[": "(", "]": ")"}
 
-# An e-mail or a UPI id: handle characters on both sides of an @, where a phone
-# number already redacted counts as handle text ("rk-98765 43210@ybl" is
-# "rk-[PHONE]@ybl" by then: a spaced phone number spans words, a handle never does).
-# Nothing else: a comma, a slash or a quote ends the handle, so it can never swallow
-# the next clause and an address sign in it ("ravi@okaxis,Flat 9"). Linear: a match
-# starts only where a run of handle text starts ("]" ends a [PHONE]).
-_HANDLE_UNIT = rf"(?:{re.escape(PHONE)}|[\w.+-])"
-_HANDLE = re.compile(rf"(?<![\w.+\-\]]){_HANDLE_UNIT}+@{_HANDLE_UNIT}+")
-# Backstop for a handle the pattern above cannot read (a zero-width space, a Hindi
-# vowel sign next to the @): any run without spaces or brackets holding an @ between
-# two characters. Brackets end the run, so it never swallows one of our placeholders.
-_ANY_HANDLE = re.compile(r"(?<![^\s\[\]])[^\s\[\]]*[^\s@\[\]]@[^\s@\[\]][^\s\[\]]*")
+# An e-mail or a UPI id: a whole run without spaces or brackets that holds an @
+# between two characters. The match is always the whole run, never its tail, so a
+# character no pattern knows (a zero-width space, a Hindi vowel sign) cannot leave
+# the start of a handle behind. Phone numbers and known ids were replaced before this
+# and count as run text ("rk-98765 43210@ybl" is "rk-[PHONE]@ybl" by then: a spaced
+# phone number spans words, a handle never does). Every other placeholder ends the
+# run, so an address sign glued to a handle survives it ("ravi@okaxis,[ADDRESS]").
+# Linear: a match starts only where a run starts, never after a [PHONE] or an [ID].
+_RUN_PLACEHOLDERS = (PHONE, IDENTIFIER)
+_RUN_PLACEHOLDER = "|".join(re.escape(p) for p in _RUN_PLACEHOLDERS)
+_RUN_START = r"(?<![^\s\[\]])" + "".join(rf"(?<!{re.escape(p)})" for p in _RUN_PLACEHOLDERS)
+_HANDLE_UNIT = rf"(?:{_RUN_PLACEHOLDER}|[^\s\[\]])"
+_HANDLE_EDGE = rf"(?:{_RUN_PLACEHOLDER}|[^\s@\[\]])"
+_HANDLE = re.compile(rf"{_RUN_START}{_HANDLE_UNIT}*{_HANDLE_EDGE}@{_HANDLE_EDGE}{_HANDLE_UNIT}*")
 # Sentence punctuation after a handle is not part of its provider ("ravi@okaxis.").
 _TRAILING_PUNCTUATION = ".,;:!?)\"'"
 # House numbers: "B-14", "#42", "12/4". A date written 12/4 also matches; it is
@@ -160,7 +162,12 @@ _STRUCTURE_WORDS = (
 
 def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] = ()) -> str:
     """`names`: the customer's name as the TMS has it. `identifiers`: AWB, NDR id."""
-    name_variants = _name_variants(names)
+    customer_names = tuple(names)
+    name_variants = _name_variants(customer_names)
+    # Only a full name of two or more words is no address sign ("Ravi Nagar": "Nagar"
+    # is also a surname). A part of it may be a locality ("Champak Nagar"), so a part
+    # alone still counts, and a single-word name too (fail closed).
+    full_names = [name for name in customer_names if len(name.split()) > 1]
     text = _PLACEHOLDER_OR_BRACKET.sub(_round_bracket, tidy(text))
     text = PHONE_NUMBER.sub(PHONE, text)
     text = _replace_whole(text, identifiers, IDENTIFIER)
@@ -174,12 +181,11 @@ def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] =
             text = _replace_whole(text, [parsed.landmark], LANDMARK)
         if parsed.line1:
             text = _replace_whole(text, parsed.line1.split(LINE1_SEPARATOR), ADDRESS)
-    text = _redact_address_clauses(text, ignore=name_variants)
+    text = _redact_address_clauses(text, ignore=full_names)
     text = _PINCODE_LIKE.sub(PINCODE, text)
 
     # Handles before names: a handle may hold the name ("rk.sharma@okaxis").
     text = _HANDLE.sub(_handle_placeholder, text)
-    text = _ANY_HANDLE.sub(_handle_placeholder, text)
     text = _replace_whole(text, name_variants, NAME)
     return _LONG_NUMBER.sub(NUMBER, text)
 
@@ -215,7 +221,6 @@ def _replace_whole(text: str, values: Iterable[str], placeholder: str) -> str:
 def _redact_address_clauses(text: str, *, ignore: Sequence[str] = ()) -> str:
     pieces = _CLAUSE_BREAK.split(text)
     for index in range(0, len(pieces), 2):  # odd indexes are the delimiters
-        # The customer's own name is no address sign ("Nagar" is also a surname).
         probe = _replace_whole(pieces[index], ignore, " ") if ignore else pieces[index]
         if looks_like_address(probe):
             lead = pieces[index][: len(pieces[index]) - len(pieces[index].lstrip())]

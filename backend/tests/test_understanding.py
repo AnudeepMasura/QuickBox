@@ -194,6 +194,19 @@ async def test_a_message_holding_an_address_never_reaches_the_llm(message: str) 
     )
 
 
+async def test_a_locality_holding_a_part_of_the_customers_name_is_still_withheld() -> None:
+    # The customer is "Ravi Nagar"; "Champak Nagar" is a locality, not their name.
+    llm = FakeLlm()
+    context = MessageContext(customer_name="Ravi Nagar", identifiers=())
+
+    understanding = await UnderstandingAgent(llm).understand(
+        "Deliver to Lotus Park, Champak Nagar", context=context
+    )
+
+    assert llm.calls == []
+    assert understanding.source is Source.WITHHELD
+
+
 async def test_an_address_past_the_llm_length_limit_still_withholds_the_message() -> None:
     # The LLM gets only the first LLM_MESSAGE_MAX_CHARS of the redacted text. The
     # address check must see all of it, or the words before a late address go out.
