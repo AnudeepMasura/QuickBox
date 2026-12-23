@@ -194,6 +194,39 @@ async def test_a_message_holding_an_address_never_reaches_the_llm(message: str) 
     )
 
 
+async def test_a_weekday_and_a_slot_are_settled_by_the_rules() -> None:
+    # Our day question offers days by name; the answer must not need the LLM,
+    # which does not know what day it is today.
+    llm = FakeLlm()
+
+    understanding = await UnderstandingAgent(llm).understand("Friday evening please")
+
+    assert llm.calls == []
+    assert (understanding.intent, understanding.weekday, understanding.slot) == (
+        Intent.RESCHEDULE,
+        4,
+        Slot.EVENING,
+    )
+
+
+async def test_a_negated_weekday_is_not_read() -> None:
+    understanding = await UnderstandingAgent(FakeLlm({"intent": "reschedule"})).understand(
+        "not friday evening"
+    )
+
+    assert understanding.weekday is None
+
+
+async def test_the_llm_day_never_overrides_a_weekday_the_rules_read() -> None:
+    # The LLM does not know today's date, so its day offset for "Friday" is a guess.
+    llm = FakeLlm({"intent": "reschedule", "day_offset": 1})
+
+    understanding = await UnderstandingAgent(llm).understand("Friday works for me")
+
+    assert understanding.weekday == 4
+    assert understanding.day_offset is None
+
+
 async def test_a_locality_holding_a_part_of_the_customers_name_is_still_withheld() -> None:
     # The customer is "Ravi Nagar"; "Champak Nagar" is a locality, not their name.
     llm = FakeLlm()
@@ -348,3 +381,52 @@ def test_without_a_clause_break_the_cut_is_at_a_space() -> None:
 
 def test_one_endless_word_is_cut_hard() -> None:
     assert bounded_message("a" * 5000) == "a" * MESSAGE_MAX_CHARS
+
+
+# ---------- while an address is in play (Phase 6) ----------
+
+EXPECTING_ADDRESS = MessageContext(expecting_address=True)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Lotus Park, Mysore",  # an address with no sign the rules know
+        "it is the blue building",
+        "pay online instead",  # the LLM would read this; it is not asked here
+    ],
+)
+async def test_a_reply_to_our_address_question_never_reaches_the_llm(message: str) -> None:
+    llm = FakeLlm({"intent": "pay_online"})
+
+    understanding = await UnderstandingAgent(llm).understand(message, context=EXPECTING_ADDRESS)
+
+    assert (understanding.intent, understanding.source) == (Intent.UNCLEAR, Source.WITHHELD)
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    ("message", "intent"),
+    [
+        ("STOP", Intent.OPT_OUT),
+        ("Haan sahi hai", Intent.CONFIRM),
+        ("799034", Intent.ADDRESS_CHANGE),
+    ],
+)
+async def test_the_rules_still_settle_while_an_address_is_in_play(
+    message: str, intent: Intent
+) -> None:
+    understanding = await UnderstandingAgent(FakeLlm()).understand(
+        message, context=EXPECTING_ADDRESS
+    )
+
+    assert understanding.intent is intent
+
+
+async def test_without_an_address_in_play_the_llm_is_still_asked() -> None:
+    llm = FakeLlm({"intent": "pay_online"})
+
+    understanding = await UnderstandingAgent(llm).understand("pay online instead")
+
+    assert understanding.intent is Intent.PAY_ONLINE
+    assert len(llm.calls) == 1

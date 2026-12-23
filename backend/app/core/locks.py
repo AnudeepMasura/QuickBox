@@ -27,6 +27,7 @@ class LockNamespace(IntEnum):
 
     TMS_WRITE = 1  # one TMS write flow per case at a time
     WORKER_JOB = 2  # one running instance of each background job
+    CONVERSATION = 3  # one process handles a conversation's messages at a time
 
 
 def _int4(key: str) -> int:

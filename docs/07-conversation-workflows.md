@@ -1,0 +1,140 @@
+# 07: Conversation workflows (Phase 6)
+
+One customer message in; the bot's reply, and at most one TMS write, out. The agent
+(`docs/06-ai-agent.md`) only *understands* a message. This layer decides what to do with it.
+
+## Pieces
+
+| Piece | File | Does |
+|---|---|---|
+| State | `app/workflows/state.py` | `ConversationState` (stage, draft, language, unclear count), stored on `conversations` |
+| Policy | `app/workflows/policy.py` | Pure functions: state + understanding → `Decision`. No I/O, no clock of its own. |
+| Replies | `app/workflows/replies.py` | 25 reply keys × 4 languages, rendered with the draft's date, slot and address |
+| Service | `app/services/conversation.py` | `ConversationService`: locks, reads state, calls the agent, applies the decision, sends writes |
+| Silence | `app/services/no_reply.py` | One reminder per conversation, then the desk (R-04) |
+| Recovery | `app/workers/jobs.py` | Worker job `conversation-recovery`, every 60 s |
+
+The policy is pure, so every rule is a fast unit test (`tests/test_workflow_policy.py`).
+The service does the I/O and is tested against Postgres and the fake TMS
+(`tests/integration/test_conversation_service.py`).
+
+## Stages
+
+```text
+open ──request──► collecting_schedule / collecting_address ──complete──► confirming
+                          ▲                                                │
+                          └─────────────── "no" (prepaid / RTO: to open) ◄─┤
+                                                                           │ yes
+          done ◄──── TMS answered (written, refused → desk) ◄──── submitting ◄┘
+```
+
+A discount question sends any stage back to `open`; STOP, abuse, a request for a person
+and a second unclear message end the bot's part from any stage.
+
+- `confirming`: the change was read back; only an explicit "yes" sends it (R-15).
+  "No" asks for that change again.
+- `submitting`: the write is recorded and on its way to the TMS. New messages get
+  "we are confirming this" and nothing else.
+- `done`: the bot is finished (case closed or handed off). Only STOP still counts.
+
+## The rules, in order (`decide`)
+
+1. **STOP** (from any stage, even `done`, even at the desk): opt out at once (R-20).
+   One confirmation, the TMS opt-out call, our own suppression list, case closed
+   `opted_out`. That confirmation is the last message the customer ever gets from us.
+2. `done` → no reply. `submitting` → "we are confirming this".
+3. **Abuse** → one polite closing line with the ops contact, case closed
+   `ended_politely`, no write (R-22).
+4. **Asks for a person** → the desk (R-34).
+5. **Discount / refund** → no promise, only the real options; back to `open`, so a later
+   "yes" cannot confirm an earlier read-back (R-21).
+6. **Off-topic** → steer back, then repeat our pending question (R-23).
+7. **Yes** at a read-back → send the write. **No** → ask for that change again.
+8. **Pay online / return the order** → read back the prepaid switch / RTO.
+9. **Address** → merge the parts into the draft. Then: invalid pincode (5 or 7 digits)
+   → ask again, without asking the TMS. Missing house/street → ask for the full address.
+   Missing pincode → ask for it. Complete → check the pincode with the TMS, then read back (R-12).
+10. **Day / slot** (also a bare "evening" while we collect a re-attempt) → resolve the day,
+    check the window (today to +3 days IST, never Sunday), ask for what is missing, then read back.
+11. Anything else is **unclear**: say so and repeat the pending question. The second
+    unclear message in a row goes to the desk (R-34). An address we cannot read, while we
+    already collect one, counts as unclear too, so the bot never asks forever.
+
+## Writes: exactly once, even after a crash
+
+1. The "yes" message's id is the **intent**: `msg-<message id>`. The TMS
+   Idempotency-Key comes from it (`derive_idempotency_key`), so a retry of the same
+   decision can never book twice (R-11).
+2. Transaction 1 stores stage `submitting` with the intent in the draft, and the reply.
+3. After that commit, `TmsWriteService.execute()` sends the write (per-case lock,
+   outbox row first, guards).
+4. Transaction 2 applies the result:
+
+| TMS result | What happens |
+|---|---|
+| Written | Case closed with its outcome, success reply, draft cleared |
+| Transient (5xx, rate limit, lock busy) | Stay `submitting`; `recover()` retries with the same key every minute. After 30 minutes (`SUBMIT_GIVE_UP_AFTER`) → desk. |
+| `GUARD_DATE_NOT_BOOKABLE` (the day passed meanwhile) | Back to `collecting_schedule`: "that day is no longer available" |
+| Any other refusal or guard | Desk, with the code in an internal note |
+
+STOP is special: the customer already got the one confirmation, so whatever the TMS
+answers, they hear nothing more. A failed opt-out write leaves a note for the desk.
+
+## Concurrency
+
+- Each message is stored first, then handled under a **per-conversation advisory lock**
+  (`LockNamespace.CONVERSATION`). Messages are handled one at a time, oldest first
+  (`last_handled_message_id`). Two messages typed fast never race.
+- The lock is a try-lock: if another process holds it, that process handles the new message too.
+  After releasing the lock, the holder checks once more for messages that arrived meanwhile.
+- The LLM call happens outside any transaction. The decision is applied under a row
+  lock that re-checks what may have changed meanwhile: an opt-out through another
+  shipment, a desk takeover, a closed case.
+- A crash in the middle leaves a message unhandled or a stage at `submitting`.
+  `recover()` picks both up: messages older than 2 minutes, every 60 seconds.
+
+## Who may be messaged
+
+Every reply checks the opt-out list first (K5):
+
+| Situation | The bot |
+|---|---|
+| Customer on the opt-out list (via any shipment) | Says nothing |
+| Desk took over, or case closed | Says nothing; only STOP is honoured (with its one confirmation) |
+| Bot crashed on a message | Says nothing more; a note and the conversation go to the desk |
+
+## Silence (`NoReplyService`)
+
+The bot spoke last and waits: after the opener **or** after a question mid-conversation.
+After 30 minutes one reminder; after 30 more the desk. **One reminder per conversation**
+(R-04): silence after it was used goes straight to the desk. Not while a write is
+`submitting` (the TMS has the next move) and not once the bot is `done`. Desk notes do
+not count as the bot speaking.
+
+## Decisions
+
+| Decision | Why |
+|---|---|
+| Abuse **closes** the case (`ended_politely`) instead of handing it off | Matches the gold `close_politely` label (20 cases: "no argument, offer ops contact, no write-back"). R-34 lists abuse among the desk queue, so the Phase 9 queue must list `ended_politely` cases too. |
+| STOP is honoured at the desk and after close, with one confirmation | Legal (R-20). One confirmation is what R-20 asks for; after it, nothing. |
+| Offered days exclude today | Today is bookable, but the courier already failed today; offering it is rarely useful. A customer who asks for today still gets it. |
+| No "Reply STOP to opt out" line in conversation replies | It sits in the opener and the reminder (Phase 4). Repeating it in every reply adds noise. |
+| The draft holds the address only while it is collected and read back | The write needs it. It is cleared when the bot's flow ends (see the PII table in `docs/05-data-model.md`). |
+| While an address is in play, nothing goes to the LLM | An address with no sign the rules know ("Lotus Park, Mysore") would otherwise reach it (R-24). The cost: "pay online instead" typed then is unclear; the bot asks again. |
+| A weekday ("Friday") means the next such day, today included | `is_bookable()` refuses one beyond +3 days, and the bot offers the days it can book. The LLM's day is dropped when the rules read a weekday (it does not know today's date). |
+| No `tms_action_id` column on conversations | The intent id in the draft and the derived Idempotency-Key already tie a write to its outbox row. |
+| LLM usage as running totals on the conversation | Enough for cost per rescue (R-33, Q4); per-call records can come later. |
+
+## Replies
+
+`render()` joins the reply keys into one message in the conversation's language and
+script (R-02). The templates use the "we" voice and never use promise words (tested
+against the K4 list). **They need review by native Hindi and Tamil speakers** before a pilot.
+The ops contact (`OPS_CONTACT`) is a placeholder until Q5 is answered.
+
+## Not in this phase
+
+- The HTTP endpoint that receives customer messages (Phase 8, customer chat).
+  `ConversationService.receive()` is ready for it.
+- The desk's takeover and reply screens (Phase 9).
+- Business-rule hardening and the security review of the whole flow (Phase 7).

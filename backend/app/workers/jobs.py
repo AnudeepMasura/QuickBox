@@ -2,14 +2,18 @@
 
 from datetime import timedelta
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.agents.understanding import UnderstandingAgent
 from app.core.config import Settings
+from app.integrations.llm import LlmClient
 from app.integrations.tms.client import TmsClient
+from app.services.conversation import ConversationService
 from app.services.ndr_feed import NdrFeedPoller
 from app.services.ndr_ingestion import NdrIngestionService
 from app.services.no_reply import NoReplyService
 from app.services.outreach import OutreachService
+from app.services.tms_writes import TmsWriteService
 from app.workers.runner import PeriodicJob
 
 SECONDS_PER_MINUTE = 60
@@ -18,11 +22,20 @@ SECONDS_PER_MINUTE = 60
 OUTREACH_INTERVAL_SECONDS = 15.0
 # The no-reply timings are in minutes; a minute's lateness does not matter.
 NO_REPLY_INTERVAL_SECONDS = 60.0
+# Picks up what a crash left behind: a write at `submitting`, or a message
+# nobody handled. Such a message waits at most STALE_MESSAGE_AFTER plus this.
+CONVERSATION_RECOVERY_INTERVAL_SECONDS = 60.0
 
 
 def build_jobs(
-    settings: Settings, *, sessions: async_sessionmaker[AsyncSession], tms: TmsClient
+    settings: Settings,
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    engine: AsyncEngine,
+    tms: TmsClient,
+    llm: LlmClient | None,
 ) -> list[PeriodicJob]:
+    """`llm` None: the agent decides on its rules alone (no GEMINI_API_KEY)."""
     feed = NdrFeedPoller(
         tms,
         NdrIngestionService(sessions, pii_hash_key=settings.pii_hash_key),
@@ -33,10 +46,21 @@ def build_jobs(
         remind_after=timedelta(minutes=settings.no_reply_reminder_after_minutes),
         hand_off_after=timedelta(minutes=settings.no_reply_hand_off_after_minutes),
     )
+    conversations = ConversationService(
+        sessions,
+        agent=UnderstandingAgent(llm),
+        tms=tms,
+        writes=TmsWriteService(sessions, tms, lock_engine=engine),
+        lock_engine=engine,
+        ops_contact=settings.ops_contact,
+    )
     return [
         PeriodicJob("ndr-feed", settings.ndr_poll_interval_seconds, feed.tick),
         PeriodicJob(
             "outreach", OUTREACH_INTERVAL_SECONDS, OutreachService(sessions).open_conversations
         ),
         PeriodicJob("no-reply", NO_REPLY_INTERVAL_SECONDS, no_reply.sweep),
+        PeriodicJob(
+            "conversation-recovery", CONVERSATION_RECOVERY_INTERVAL_SECONDS, conversations.recover
+        ),
     ]

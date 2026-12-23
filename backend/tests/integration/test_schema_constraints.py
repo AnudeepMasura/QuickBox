@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -152,6 +152,60 @@ async def test_case_has_at_most_one_conversation(db_session: AsyncSession) -> No
     await _add(db_session, Conversation(case_id=case.id))
 
     await _expect_violation(db_session, "uq_conversations_case_id", Conversation(case_id=case.id))
+
+
+async def test_database_rejects_an_unknown_conversation_stage(db_session: AsyncSession) -> None:
+    case = await _saved_case(db_session)
+    conversation = Conversation(case_id=case.id)
+    await _add(db_session, conversation)
+
+    with pytest.raises(IntegrityError, match="ck_conversations_stage"):
+        await db_session.execute(
+            text("UPDATE conversations SET stage = 'made_up' WHERE id = :id"),
+            {"id": conversation.id},
+        )
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "unclear_count",
+        "llm_calls",
+        "llm_prompt_tokens",
+        "llm_output_tokens",
+        "llm_thinking_tokens",
+    ],
+)
+async def test_conversation_counters_cannot_be_negative(
+    db_session: AsyncSession, column: str
+) -> None:
+    case = await _saved_case(db_session)
+    conversation = Conversation(case_id=case.id)
+    await _add(db_session, conversation)
+
+    # A Core UPDATE: no ORM check in between, the database must refuse it itself.
+    with pytest.raises(IntegrityError, match=f"ck_conversations_{column}_not_negative"):
+        await db_session.execute(
+            update(Conversation).where(Conversation.id == conversation.id).values({column: -1})
+        )
+
+
+async def test_a_new_conversation_starts_open_with_an_empty_draft(
+    db_session: AsyncSession,
+) -> None:
+    case = await _saved_case(db_session)
+    # Raw SQL: the server defaults, not the ORM's, must give a valid state.
+    row = (
+        await db_session.execute(
+            text(
+                "INSERT INTO conversations (case_id) VALUES (:case_id) "
+                "RETURNING stage, draft, unclear_count, llm_calls"
+            ),
+            {"case_id": case.id},
+        )
+    ).one()
+
+    assert tuple(row) == ("open", {}, 0, 0)
 
 
 async def test_message_body_cannot_be_empty(db_session: AsyncSession) -> None:

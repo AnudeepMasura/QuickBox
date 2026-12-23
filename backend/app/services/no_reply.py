@@ -1,8 +1,10 @@
 """No reply: exactly one reminder, then the ops desk (R-04). Never spam.
 
-Applies only while the customer has never written: silence in the middle of a
-conversation belongs to the conversation flow (Phase 6). Timings are Q2's
-proposed defaults (30 + 30 minutes), configurable.
+Applies whenever the bot spoke last and waits for the customer: after the opener,
+or after a question in the middle of a conversation. Not while a TMS write is
+running (stage `submitting`) or once the bot is done. One reminder per
+conversation: silence after it was used goes straight to the desk. Timings are
+Q2's proposed defaults (30 + 30 minutes), configurable.
 
 The reminder is a send, so the opt-out list is checked again right before it
 (K5). The hand-off sends the customer nothing; it leaves an internal note and
@@ -16,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Select, exists, select
+from sqlalchemy import ColumnElement, Select, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Conversation, Message, NdrCase
@@ -24,6 +26,7 @@ from app.models.enums import (
     CaseOutcome,
     CaseStatus,
     ConversationHandler,
+    ConversationStage,
     Language,
     MessageSender,
 )
@@ -54,17 +57,31 @@ class _Step(StrEnum):
     HAND_OFF = "hand_off"
 
 
-def _silent_bot_conversations() -> Select[tuple[Conversation, NdrCase]]:
-    customer_wrote = exists().where(
-        Message.conversation_id == Conversation.id, Message.sender == MessageSender.CUSTOMER
+# Not waiting for the customer: the TMS has the next move, or nobody has.
+_NOT_WAITING = (ConversationStage.SUBMITTING, ConversationStage.DONE)
+
+
+def _last_message(column: ColumnElement[object]) -> ColumnElement[object]:
+    """`column` of the conversation's latest message; desk notes do not count."""
+    return (
+        select(column)
+        .where(Message.conversation_id == Conversation.id, Message.sender != MessageSender.SYSTEM)
+        .order_by(Message.id.desc())
+        .limit(1)
+        .correlate(Conversation)
+        .scalar_subquery()
     )
+
+
+def _waiting_for_the_customer() -> Select[tuple[Conversation, NdrCase]]:
     return (
         select(Conversation, NdrCase)
         .join(NdrCase, NdrCase.id == Conversation.case_id)
         .where(
             NdrCase.status == CaseStatus.IN_PROGRESS,
             Conversation.handler == ConversationHandler.BOT,
-            ~customer_wrote,
+            Conversation.stage.not_in(_NOT_WAITING),
+            _last_message(Message.sender) == MessageSender.BOT,
         )
     )
 
@@ -106,13 +123,19 @@ class NoReplyService:
         return result
 
     def _due_query(self, step: _Step, now: datetime) -> Select[tuple[Conversation, NdrCase]]:
-        query = _silent_bot_conversations()
+        query = _waiting_for_the_customer()
+        bot_spoke_at = _last_message(Message.created_at)
         if step is _Step.REMIND:
             return query.where(
                 Conversation.reminder_sent_at.is_(None),
-                Conversation.created_at <= now - self._remind_after,
+                bot_spoke_at <= now - self._remind_after,
             )
-        return query.where(Conversation.reminder_sent_at <= now - self._hand_off_after)
+        # The reminder was used, maybe earlier in the conversation: the bot's last
+        # message and the reminder must both be old enough.
+        return query.where(
+            Conversation.reminder_sent_at <= now - self._hand_off_after,
+            bot_spoke_at <= now - self._hand_off_after,
+        )
 
     async def _due(self, step: _Step, now: datetime) -> list[uuid.UUID]:
         query = (

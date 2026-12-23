@@ -11,7 +11,7 @@ verified. Never record a result that was not observed.
 | 3 | TMS integration | **Done**: write endpoints observed live; client, shared rate limiter and write executor built test-first |
 | 4 | NDR ingestion and workers | **Done**: feed poller, ingestion, outreach, no-reply sweep, worker process; ran live against the sandbox. Compose `worker` service unverified (no Docker) |
 | 5 | AI agent foundation | **Done**: rules + redaction + Gemini adapter + LangGraph understanding agent; scored on the 300 gold conversations. LLM path verified with fakes only (no `GEMINI_API_KEY` yet) |
-| 6 | Conversation workflows | Not started |
+| 6 | Conversation workflows | **Done**: state + pure policy + 4-language replies + conversation service (lock, exactly-once writes, recovery); no-reply covers silence mid-conversation. Templates need native-speaker review; LLM path still fakes only |
 | 7 | Business rules and security | Not started |
 | 8 | Customer chat | Not started |
 | 9 | Operations dashboard | Not started |
@@ -804,5 +804,76 @@ clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
 
 ## Phase 6: Conversation workflows
 
-**Status: in progress** (approved 2026-12-23).
+**Date:** 2026-12-23 (approved the same day). Scope: turn an understood message into the
+bot's reply and at most one TMS write: read-back + explicit yes before every write (R-15),
+STOP from anywhere (R-20), no promises (R-21), abuse (R-22), off-topic (R-23), the desk
+for anything unresolved (R-34). Design: [`docs/07-conversation-workflows.md`](docs/07-conversation-workflows.md).
+
+### Completed
+
+- `app/workflows/state.py`: `ConversationState` (stage, draft, language, unclear count);
+  `Draft` holds the change being collected (address parts `repr=False`).
+- `app/workflows/policy.py`: pure `decide` / `after_pincode_check` / `after_write` →
+  `Decision` (next state, replies, pincode check, write, close, hand-off, opt-out, note).
+  No I/O, `now` passed in.
+- `app/workflows/replies.py`: 25 reply keys in en / hi / hinglish / ta, "we" voice, dates
+  and slots localised, offered days = bookable days after today.
+- `app/services/conversation.py`: `ConversationService.receive / drain / recover`. Per-
+  conversation advisory lock (`LockNamespace.CONVERSATION`), messages handled once and in
+  id order (`last_handled_message_id`), the LLM called outside any transaction, the
+  decision applied under row locks that re-check opt-out, desk takeover and case status.
+  A write is committed as stage `submitting` (intent `msg-<id>`) **before** it is sent;
+  `recover()` resends the same intent (same Idempotency-Key) and drains stranded messages.
+  A crash on a message hands it to the desk once, with a note, and the customer hears nothing.
+- `app/nlu/schedule.py` + agent: weekday names (4 languages) → `Understanding.weekday`;
+  the workflow turns it into a date; the LLM's day is dropped when the rules read a weekday.
+- **Address in play:** while an address is collected, read back or sent, an unsettled
+  message never reaches the LLM (`MessageContext.expecting_address`, closes most of the
+  Phase 5 residual risk). An unreadable address while we already collect one counts as
+  unclear, so the second goes to the desk instead of an endless "send the full address".
+- `NoReplyService`: one reminder per conversation, also for silence after a question
+  mid-conversation; not while `submitting` or once the bot is done; desk notes ignored.
+- Worker job `conversation-recovery` (every 60 s); the worker now builds the LLM client
+  (`build_llm_client`, its HTTP client closed on shutdown) and passes the engine for locks.
+- Migration `0002`: `conversations.stage`, `draft` (JSONB), `unclear_count`,
+  `last_handled_message_id`, LLM call/token counters (Q4), CHECKs (stage values, counters ≥ 0),
+  `ix_conversations_stage`.
+- Config: `OPS_CONTACT` (placeholder until Q5), documented in `.env.example`.
+- Docs: `docs/07-conversation-workflows.md` (new), `docs/05` (columns, PII: the draft),
+  `docs/06` (weekday, address in play, known limits), CLAUDE.md.
+
+### Verification (all observed 2026-12-23)
+
+| Check | Result |
+|---|---|
+| TDD | ✅ New modules: import errors first, then behaviour tests red → green. Mid-conversation silence: 2 red before the code. Address in play: 3 agent + 2 policy + 1 service tests red first (the service one showed the leak: the LLM read "It is the blue building" as `pay_online`). Two guard tests were written after the code (fresh bot question not yet due; reply to the address read-back); the mutation runs below show they fail without it |
+| Mutation checks | ✅ policy 8/8 (1 missed at first → `test_yes_writes_only_what_was_read_back`), service 8/8 (1 missed at first → desk-takeover test strengthened), no-reply 6/6, address in play 5/5 |
+| Backend tests (`uv run pytest`) | ✅ **1073 passed** (935 unit + 138 integration), 4 skipped (opt-in live tests) |
+| ruff check / format | ✅ clean (129 files) |
+| `alembic check` | ✅ no new operations; dev DB downgraded to `0001` and upgraded to `0002` |
+| Rules on the 300 gold conversations | ✅ unchanged on all 28 metrics (weekday reading and address in play touch the agent; no false booking 182/182) |
+| Worker wiring | ✅ `build_jobs` builds all four jobs (unit test); the entry point imports. ⚠️ The new job was **not** run against the live TMS sandbox (it would pull sandbox NDRs into the dev DB) |
+| Live LLM | ⚠️ not run: still no `GEMINI_API_KEY` |
+| Leftovers | ✅ 0 `rf_test_*` schemas, 0 advisory locks, 0 `rf:*` Redis keys |
+| Secrets | ✅ guard script OK (191 tracked files); no `.env`, ZIP, pilot data or dump staged; no API-key patterns, no 10+ digit numbers in the diff |
+| Pilot values in the commit | ✅ none of the pack's 6,416 name / phone / address / pincode / AWB values in the staged diff. One made-up street ("MG Road", 276 pack hits) was swapped for one with none before staging |
+| Frontend regression | ✅ 25 tests, typecheck 0, lint 0 (frontend unchanged) |
+
+Bugs found by the tests:
+- **Endless address loop:** an address the parser could not read always got "send the
+  full address" again, never counted, so the customer never reached a person. Now it
+  counts as unclear while we collect an address (second in a row → desk).
+- **Address reached the LLM:** a reply to our address question with no address sign
+  ("Lotus Park, Mysore") went to the LLM (Phase 5 residual risk). Closed while an
+  address is in play; an unprompted one still can (documented in `docs/06`).
+- Alembic autogenerate did not emit the counter CHECKs; the constraint tests went red and
+  they were added by hand. The dev DB was at an earlier draft of `0002` and was rebuilt.
+
+### Open items
+
+- Templates (hi, hinglish, ta) need a native speaker's review before any pilot.
+- Q5: the real ops contact. Q1 to Q4 still open; Q2 to Q4 run on their defaults (see Phase 1).
+- LLM path verified with fakes only (no key). Docker still unverified.
+- The customer-facing endpoint that calls `receive()` is Phase 8; desk screens Phase 9
+  (the desk queue must list `ended_politely` cases too: R-34, see docs/07 decisions).
 

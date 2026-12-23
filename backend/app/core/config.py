@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     no_reply_reminder_after_minutes: int = Field(default=30, ge=1)
     no_reply_hand_off_after_minutes: int = Field(default=30, ge=1)
 
+    # Conversations (Phase 6). Offered to abusive customers (R-22). Q5: the client
+    # has not named a real contact yet, so this is a neutral placeholder.
+    ops_contact: str = Field(default="the Dellivery support team", min_length=1, max_length=200)
+
     # LLM (Phase 5). Without a key the agent runs on its rules alone.
     llm_provider: Literal["gemini"] = "gemini"
     gemini_api_key: SecretStr | None = None

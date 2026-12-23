@@ -2,18 +2,38 @@
 
 import uuid
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Identity, Index, Text
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Identity, Index, Text, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, CreatedAtMixin, TimestampsMixin, UuidPrimaryKeyMixin, str_enum
-from app.models.enums import ConversationHandler, Language, MessageSender
+from app.models.enums import ConversationHandler, ConversationStage, Language, MessageSender
+
+# Counters that only ever grow from zero.
+_COUNTERS = (
+    "unclear_count",
+    "llm_calls",
+    "llm_prompt_tokens",
+    "llm_output_tokens",
+    "llm_thinking_tokens",
+)
 
 
 class Conversation(UuidPrimaryKeyMixin, TimestampsMixin, Base):
-    """Exactly one per case."""
+    """Exactly one per case.
+
+    `draft` may hold the address being confirmed (app/workflows/state.py):
+    never log it. It is cleared once the write is done.
+    """
 
     __tablename__ = "conversations"
+    __table_args__ = (
+        *(CheckConstraint(f"{column} >= 0", name=f"{column}_not_negative") for column in _COUNTERS),
+        # Serves the jobs that look for conversations at a stage (pending writes).
+        Index("ix_conversations_stage", "stage"),
+    )
 
     case_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("ndr_cases.id"), unique=True)
     # The language actually in use. Starts from the NDR / city default; the
@@ -27,6 +47,23 @@ class Conversation(UuidPrimaryKeyMixin, TimestampsMixin, Base):
     # R-04 allows exactly one reminder; a timestamp (not a counter) also tells
     # the hand-off timer when it was sent.
     reminder_sent_at: Mapped[datetime | None]
+    # The bot's flow (app/workflows/policy.py).
+    stage: Mapped[ConversationStage] = mapped_column(
+        str_enum(ConversationStage, "stage"),
+        default=ConversationStage.OPEN,
+        server_default=ConversationStage.OPEN.value,
+    )
+    draft: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, default=dict, server_default=text("'{}'::jsonb")
+    )
+    unclear_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    # Customer messages are handled in id order; everything up to this one is done.
+    last_handled_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    # LLM use, for the cost per rescued shipment (R-33, Q4).
+    llm_calls: Mapped[int] = mapped_column(default=0, server_default="0")
+    llm_prompt_tokens: Mapped[int] = mapped_column(default=0, server_default="0")
+    llm_output_tokens: Mapped[int] = mapped_column(default=0, server_default="0")
+    llm_thinking_tokens: Mapped[int] = mapped_column(default=0, server_default="0")
 
 
 class Message(CreatedAtMixin, Base):

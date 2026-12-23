@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Conversation, Message, NdrCase
@@ -12,6 +12,7 @@ from app.models.enums import (
     CaseOutcome,
     CaseStatus,
     ConversationHandler,
+    ConversationStage,
     Language,
     MessageSender,
 )
@@ -77,10 +78,35 @@ class World:
             return case, conversation, messages
 
     async def customer_says(self, text: str) -> None:
+        await self._add(MessageSender.CUSTOMER, text)
+
+    async def bot_says(self, text: str) -> None:
+        await self._add(MessageSender.BOT, text)
+
+    async def desk_note(self, text: str) -> None:
+        await self._add(MessageSender.SYSTEM, text)
+
+    async def _add(self, sender: MessageSender, text: str) -> None:
         _, conversation, _ = await self.state()
         async with self.sessions.begin() as session:
             await ConversationRepository(session).add_message(
-                conversation.id, sender=MessageSender.CUSTOMER, body=text
+                conversation.id, sender=sender, body=text
+            )
+
+    async def backdate(self, by: timedelta, *, reminder_used: bool = False) -> None:
+        """Everything so far happened `by` earlier (the database clock is not ours)."""
+        _, conversation, _ = await self.state()
+        async with self.sessions.begin() as session:
+            await session.execute(
+                update(Message)
+                .where(Message.conversation_id == conversation.id)
+                .values(created_at=Message.created_at - by)
+            )
+            values = {"created_at": Conversation.created_at - by}
+            if reminder_used:
+                values["reminder_sent_at"] = self.clock.now - by
+            await session.execute(
+                update(Conversation).where(Conversation.id == conversation.id).values(values)
             )
 
 
@@ -177,3 +203,74 @@ async def test_a_closed_case_is_left_alone(world: World) -> None:
         await CaseRepository(session).close(world.case_id, CaseOutcome.OPTED_OUT)
 
     assert await world.sweep_after(REMIND_AFTER + HAND_OFF_AFTER + MARGIN) == NoReplyResult()
+
+
+# ---------- silence in the middle of a conversation (Phase 6) ----------
+
+
+async def test_silence_after_a_bot_question_gets_the_one_reminder(world: World) -> None:
+    await world.customer_says("kal")
+    await world.bot_says("What time suits you: morning, afternoon or evening?")
+
+    result = await world.sweep_after(REMIND_AFTER + MARGIN)
+
+    assert result == NoReplyResult(reminded=1)
+
+
+async def test_silence_after_the_reminder_was_used_goes_straight_to_the_desk(
+    world: World,
+) -> None:
+    await world.sweep_after(REMIND_AFTER + MARGIN)  # the reminder after the opener
+    await world.customer_says("kal")
+    await world.bot_says("What time suits you: morning, afternoon or evening?")
+
+    result = await world.sweep_after(HAND_OFF_AFTER + MARGIN)
+
+    # Exactly one reminder per conversation (R-04): never a second one.
+    assert result == NoReplyResult(handed_off=1)
+    _, _, messages = await world.state()
+    assert [sender for sender, _ in messages].count(MessageSender.BOT) == 3
+
+
+async def test_a_conversation_waiting_for_the_tms_is_left_alone(world: World) -> None:
+    await world.customer_says("haan")
+    await world.bot_says("We are confirming this with the courier.")
+    _, conversation, _ = await world.state()
+    async with world.sessions.begin() as session:
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.id == conversation.id)
+            .values(stage=ConversationStage.SUBMITTING)
+        )
+
+    result = await world.sweep_after(REMIND_AFTER + HAND_OFF_AFTER + MARGIN)
+
+    assert result == NoReplyResult()
+
+
+async def test_a_fresh_bot_question_in_an_old_conversation_is_not_reminded_yet(
+    world: World,
+) -> None:
+    await world.backdate(timedelta(hours=2))
+    await world.customer_says("kal")
+    await world.bot_says("What time suits you: morning, afternoon or evening?")
+
+    assert await world.sweep_after(MARGIN) == NoReplyResult()
+
+
+async def test_a_fresh_bot_question_after_an_old_reminder_is_not_handed_off_yet(
+    world: World,
+) -> None:
+    await world.backdate(timedelta(hours=2), reminder_used=True)
+    await world.customer_says("kal")
+    await world.bot_says("What time suits you: morning, afternoon or evening?")
+
+    assert await world.sweep_after(MARGIN) == NoReplyResult()
+
+
+async def test_a_desk_note_after_the_bot_question_still_counts_as_silence(world: World) -> None:
+    await world.customer_says("kal")
+    await world.bot_says("What time suits you: morning, afternoon or evening?")
+    await world.desk_note("Internal note for the desk.")
+
+    assert await world.sweep_after(REMIND_AFTER + MARGIN) == NoReplyResult(reminded=1)

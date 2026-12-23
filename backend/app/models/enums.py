@@ -49,6 +49,17 @@ class ConversationHandler(StrEnum):
     DESK = "desk"  # a human took over; the bot must stay silent (R-31)
 
 
+class ConversationStage(StrEnum):
+    """Where the bot's flow stands (app/workflows/policy.py)."""
+
+    OPEN = "open"  # only "how would you like us to proceed?" is pending
+    COLLECTING_SCHEDULE = "collecting_schedule"  # a re-attempt: day or slot still missing
+    COLLECTING_ADDRESS = "collecting_address"  # an address change: a part still missing
+    CONFIRMING = "confirming"  # a change was read back; waiting for an explicit yes (R-15)
+    SUBMITTING = "submitting"  # the TMS write is decided but not finished
+    DONE = "done"  # the bot has nothing more to do here
+
+
 class MessageSender(StrEnum):
     CUSTOMER = "customer"
     BOT = "bot"

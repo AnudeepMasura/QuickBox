@@ -35,7 +35,7 @@ from app.nlu.confirmation import Confirmation, confirmation
 from app.nlu.language import detect_language
 from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
-from app.nlu.schedule import day_offset, slot
+from app.nlu.schedule import day_offset, slot, weekday
 from app.nlu.text import clauses, words
 from app.security.redaction import ADDRESS, LANDMARK, PINCODE, redact
 
@@ -75,8 +75,9 @@ class Source(StrEnum):
     LLM = "llm"
     # No LLM configured, or it failed: the message is left unclear.
     FALLBACK = "fallback"
-    # The message holds address data the rules could not fully read: decided
-    # locally (address_change) and never sent to the LLM (R-24).
+    # Never sent to the LLM (R-24): the message holds address data the rules could
+    # not fully read (decided locally: address_change), or it answers our address
+    # question and the rules could not settle it (unclear: we ask again).
     WITHHELD = "withheld"
 
 
@@ -88,6 +89,9 @@ class MessageContext(BaseModel):
     customer_name: str | None = Field(default=None, repr=False)
     # AWB, NDR id: anything that ties the message to a shipment.
     identifiers: tuple[str, ...] = Field(default=(), repr=False)
+    # We asked for an address or read one back: the reply may be an address with
+    # no sign the rules know ("Lotus Park, Mysore"), so it never goes to the LLM.
+    expecting_address: bool = False
 
 
 class Understanding(BaseModel):
@@ -97,6 +101,9 @@ class Understanding(BaseModel):
     source: Source
     language: Language | None = None
     day_offset: int | None = None
+    # A day named, not counted ("Friday": 0 = Monday). Which date it is depends on
+    # today, so the workflow resolves it.
+    weekday: int | None = Field(default=None, ge=0, le=6)
     slot: Slot | None = None
     address: AddressParse | None = None
     # Set when the LLM answered (Q4: cost per conversation).
@@ -128,6 +135,7 @@ class _Signals:
     pincode_reply: bool
     # None when a clause negates them: "not tomorrow" names a day it does not want.
     day_offset: int | None
+    weekday: int | None
     slot: Slot | None
 
 
@@ -193,6 +201,8 @@ class UnderstandingAgent:
             # the words around it may be the rest of that address. Checked on the
             # whole text: the cut below must not hide a late address.
             return {"understanding": _withheld(signals)}
+        if state["context"].expecting_address:
+            return {"understanding": _not_sent(signals)}
         redacted = redacted[:LLM_MESSAGE_MAX_CHARS]
         if self._llm is None or not redacted.strip():
             return {"understanding": _fallback(signals)}
@@ -216,9 +226,8 @@ class UnderstandingAgent:
                 source=Source.LLM,
                 language=signals.language,
                 # The rules' reading is exact where it exists; the LLM fills the gaps.
-                day_offset=signals.day_offset
-                if signals.day_offset is not None
-                else (llm_day if llm_day is not None and 0 <= llm_day <= MAX_DAY_OFFSET else None),
+                day_offset=_day_offset(signals, llm_day),
+                weekday=signals.weekday,
                 slot=signals.slot if signals.slot is not None else reading.slot,
                 address=signals.address,
                 usage=result.usage,
@@ -226,6 +235,16 @@ class UnderstandingAgent:
                 prompt_version=UNDERSTANDING_PROMPT_VERSION,
             )
         }
+
+
+def _day_offset(signals: _Signals, llm_day: int | None) -> int | None:
+    if signals.day_offset is not None:
+        return signals.day_offset
+    # The LLM does not know today's date: when the rules read a day's name, its
+    # offset is a guess. Otherwise a nonsense offset is dropped.
+    if signals.weekday is not None or llm_day is None or not 0 <= llm_day <= MAX_DAY_OFFSET:
+        return None
+    return llm_day
 
 
 def _route(state: _State) -> str:
@@ -256,6 +275,7 @@ def _read_signals(full_message: str) -> _Signals:
         address=address,
         pincode_reply=address is not None and _is_pincode_reply(message, address),
         day_offset=None if negated else day_offset(message),
+        weekday=None if negated else weekday(message),
         slot=None if negated else slot(message),
     )
 
@@ -264,7 +284,8 @@ def _negates_a_day_or_slot(message: str) -> bool:
     """A negation in a clause that names a day or a time: "not tomorrow evening".
     "I wasn't home, come tomorrow evening" negates something else."""
     return any(
-        has_negation(clause) and (day_offset(clause) is not None or slot(clause) is not None)
+        has_negation(clause)
+        and any(read(clause) is not None for read in (day_offset, weekday, slot))
         for clause in clauses(message)
     )
 
@@ -285,6 +306,7 @@ def _decide(signals: _Signals) -> Understanding | None:
             source=Source.RULES,
             language=signals.language,
             day_offset=signals.day_offset,
+            weekday=signals.weekday,
             slot=signals.slot,
             address=signals.address,
         )
@@ -302,7 +324,8 @@ def _decide(signals: _Signals) -> Understanding | None:
     )
     if full_address or signals.pincode_reply:
         return settled(Intent.ADDRESS_CHANGE)
-    if signals.day_offset is not None and signals.slot is not None:
+    names_a_day = signals.day_offset is not None or signals.weekday is not None
+    if names_a_day and signals.slot is not None:
         return settled(Intent.RESCHEDULE)
     if address is not None:
         # A pincode-sized number or a landmark, but not a full address: what
@@ -317,9 +340,14 @@ def _withheld(signals: _Signals) -> Understanding:
         source=Source.WITHHELD,
         language=signals.language,
         day_offset=signals.day_offset,
+        weekday=signals.weekday,
         slot=signals.slot,
         address=signals.address,
     )
+
+
+def _not_sent(signals: _Signals) -> Understanding:
+    return _fallback(signals).model_copy(update={"source": Source.WITHHELD})
 
 
 def _fallback(signals: _Signals) -> Understanding:
@@ -328,6 +356,7 @@ def _fallback(signals: _Signals) -> Understanding:
         source=Source.FALLBACK,
         language=signals.language,
         day_offset=signals.day_offset,
+        weekday=signals.weekday,
         slot=signals.slot,
         address=signals.address,
     )

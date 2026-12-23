@@ -2,6 +2,7 @@
 
 import uuid
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation, Message
@@ -23,6 +24,25 @@ class ConversationRepository:
         await self._session.flush()
         await self.add_message(conversation.id, sender=MessageSender.BOT, body=first_message)
         return conversation
+
+    async def next_unhandled_message(self, conversation_id: uuid.UUID) -> Message | None:
+        """The oldest customer message after `last_handled_message_id`."""
+        handled = (
+            select(Conversation.last_handled_message_id)
+            .where(Conversation.id == conversation_id)
+            .scalar_subquery()
+        )
+        query = (
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.sender == MessageSender.CUSTOMER,
+                Message.id > func.coalesce(handled, 0),
+            )
+            .order_by(Message.id)
+            .limit(1)
+        )
+        return (await self._session.scalars(query)).one_or_none()
 
     async def add_message(
         self, conversation_id: uuid.UUID, *, sender: MessageSender, body: str

@@ -1,7 +1,8 @@
 # 05. Data model (Phase 2)
 
 PostgreSQL 16, SQLAlchemy 2 models in `backend/app/models/`, Alembic migrations in
-`backend/migrations/` (first revision: `0001`). This page explains **why** the schema
+`backend/migrations/` (`0001` Phase 2, `0002` Phase 6 conversation state). This page
+explains **why** the schema
 looks the way it does; the models and the migration are the source of truth for details.
 
 ## Tables
@@ -34,6 +35,11 @@ erDiagram
         string language "en|hi|hinglish|ta"
         string handler "bot|desk"
         timestamptz reminder_sent_at "exactly one reminder"
+        string stage "open|collecting_*|confirming|submitting|done"
+        jsonb draft "the change being collected; PII while it lasts"
+        int unclear_count "2 in a row = desk"
+        bigint last_handled_message_id "messages handled in order"
+        int llm_calls "plus prompt/output/thinking tokens (Q4)"
     }
     messages {
         bigint id PK "identity = order"
@@ -82,12 +88,14 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | One conversation per case | `uq_conversations_case_id` | R-30/31 |
 | Only known enum values | `ck_<table>_<column>` on every enum column | data integrity |
 | `attempt_no ≥ 1`, `cod_amount_inr ≥ 0`, `attempts ≥ 0`, non-empty message body | `ck_…` | data integrity |
+| Conversation counters never negative (`unclear_count`, `llm_calls`, the three token counts) | `ck_conversations_<column>_not_negative` (Phase 6) | Q4 cost figures stay trustworthy |
 | An outbox row only moves `pending → succeeded` or `pending → failed`, never back | `UPDATE … WHERE status = 'pending'` in `TmsActionRepository.finish()` (Phase 3) | a late or conflicting result cannot rewrite history |
 | `attempts` is counted **before** each send | `TmsActionRepository.start_attempt()`, committed before the HTTP call (Phase 3) | after a crash, `attempts > 0` tells the retry the TMS may already have it |
 
 Not enforceable in the schema (code must do it): "exactly one reminder" (R-04) is
-`reminder_sent_at`, checked under a row lock by `NoReplyService` (Phase 4); "confirm before
-writing" (R-15) is workflow logic (Phase 6).
+`reminder_sent_at`, checked under a row lock by `NoReplyService` (once per conversation,
+also for silence mid-conversation since Phase 6); "confirm before writing" (R-15) is the
+policy in `app/workflows/policy.py` (Phase 6, see `docs/07-conversation-workflows.md`).
 
 Conventions from Phase 4:
 
@@ -103,7 +111,7 @@ Conventions from Phase 4:
 | Data | Stored? | How / why |
 |---|---|---|
 | Customer phone | **No**, only `HMAC-SHA256(PII_HASH_KEY, normalised number)` | Needed only to recognise the same customer across shipments (opt-out list). Keyed, because ten-digit numbers can be brute-forced from a plain hash. |
-| Customer address | **No** (not on cases) | The TMS shipment is re-read right before an address write (also the pre-write guard). It can still appear in `messages.body` (the customer types it) and in an address action's `payload`. |
+| Customer address | **No** (not on cases) | The TMS shipment is re-read right before an address write (also the pre-write guard). It can still appear in `messages.body` (the customer types it), in an address action's `payload`, and in `conversations.draft` while it is collected and read back. The bot clears the draft when its flow ends (written, hand-off, abuse, STOP); a no-reply hand-off mid-address leaves it, next to the same text in `messages.body` (Phase 13 retention covers both). |
 | Customer name | Yes | Chat greeting and desk view. Never sent to the LLM (assumption A3). |
 | Message text | Yes | The desk must see every conversation (R-30). Never logged; redacted before any LLM call (Phase 5). |
 
@@ -139,7 +147,8 @@ hash unrecognisable, and opted-out customers would be messaged again.
 
 - Request-scoped DB session dependency and session factory (first endpoint/worker, Phase 3/4).
 - Per-conversation chat access token (Phase 8: the customer's chat link).
-- LLM usage/cost records (Phase 5; feeds cost per rescue, R-33/Q4).
+- Per-call LLM usage records. Phase 6 keeps running totals per conversation (`llm_calls`
+  and token counts), which is enough for cost per rescue (R-33/Q4).
 - Case event/audit timeline (Phase 9 dashboard).
 - Data retention/purging of names and messages (Phase 13).
 - "Rescued" = outcome in {`reattempt_booked`, `address_updated`, `prepaid_switched`}: the

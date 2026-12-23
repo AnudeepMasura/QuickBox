@@ -1,0 +1,439 @@
+"""Customer messages in; bot replies and TMS writes out (R-10 to R-23).
+
+Each customer message is handled once, in id order, under a per-conversation
+advisory lock (so two messages typed fast are never handled at the same time):
+1. Read the conversation, its case and the opt-out list.
+2. Who answers: a customer on the opt-out list hears nothing (R-20); a
+   conversation the desk took over, or a closed case, only honours STOP (R-31).
+3. Understand the message (rules, then the redacted LLM), outside any transaction.
+4. Decide (app/workflows/policy.py); check a pincode with the TMS if asked.
+5. Apply the decision in one transaction: state, reply, desk note, opt-out list,
+   case outcome or hand-off, and the message marked handled. A write is only
+   recorded here (stage `submitting`, its intent in the draft) ...
+6. ... and sent after that commit, through TmsWriteService. The result is applied
+   in a second transaction. A crash in between leaves the stage at `submitting`:
+   recover() sends the same intent again, so the TMS sees the same key.
+
+Every reply checks the opt-out list first (K5). The opt-out confirmation is the
+one message sent while the customer is being added to it.
+"""
+
+import logging
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import Select, exists, func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from app.agents.understanding import MessageContext, UnderstandingAgent
+from app.core.locks import LockNamespace, advisory_lock
+from app.integrations.llm import LlmUsage
+from app.integrations.tms.client import TmsClient
+from app.integrations.tms.errors import TmsProtocolError, TmsRejectedError, TmsTransientError
+from app.integrations.tms.reattempt_window import ist_today
+from app.integrations.tms.schemas import TmsWriteRequest
+from app.models import Conversation, Message, NdrCase
+from app.models.enums import (
+    CaseStatus,
+    ConversationHandler,
+    ConversationStage,
+    MessageSender,
+    TmsActionStatus,
+    TmsActionType,
+)
+from app.nlu.opt_out import is_opt_out
+from app.repositories.cases import CaseRepository
+from app.repositories.conversations import ConversationRepository
+from app.repositories.suppressions import SuppressionRepository
+from app.repositories.tms_actions import DuplicateReattemptError, IdempotencyKeyReuseError
+from app.services.outreach_templates import FALLBACK_LANGUAGE
+from app.services.tms_writes import (
+    GUARD_DATE_NOT_BOOKABLE,
+    PROTOCOL_ERROR,
+    ActionStateConflictError,
+    CaseNotFoundError,
+    TmsWriteService,
+)
+from app.workflows.policy import (
+    Decision,
+    PincodeResult,
+    WriteResult,
+    after_pincode_check,
+    after_write,
+    decide,
+    opt_out,
+    write_request,
+)
+from app.workflows.replies import render
+from app.workflows.state import ConversationState, Draft
+
+logger = logging.getLogger(__name__)
+
+# A customer message still unhandled after this was left by a crashed or busy
+# process; recover() handles it. Longer than one LLM call plus a TMS write.
+STALE_MESSAGE_AFTER = timedelta(minutes=2)
+# Per recover() run; the rest follow on the next run.
+RECOVERY_BATCH_SIZE = 50
+NOTE_BOT_FAILED = "The bot failed on a message: handed to the ops desk."
+# Raised by TmsWriteService for states that need a person, not a retry.
+_NEEDS_A_PERSON = (
+    DuplicateReattemptError,
+    IdempotencyKeyReuseError,
+    ActionStateConflictError,
+    CaseNotFoundError,
+)
+
+
+class RecoveryResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    resumed: int = 0  # writes sent again
+    drained: int = 0  # conversations whose waiting messages were handled
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    state: ConversationState
+    case_id: uuid.UUID
+    bot_answers: bool
+    suppressed: bool
+    context: MessageContext
+
+
+class ConversationService:
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        agent: UnderstandingAgent,
+        tms: TmsClient,
+        writes: TmsWriteService,
+        lock_engine: AsyncEngine,
+        ops_contact: str,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._sessions = sessions
+        self._agent = agent
+        self._tms = tms
+        self._writes = writes
+        self._lock_engine = lock_engine
+        self._ops_contact = ops_contact
+        self._clock = clock
+
+    async def receive(self, conversation_id: uuid.UUID, body: str) -> None:
+        """Store a customer message, then handle it (and any before it)."""
+        async with self._sessions.begin() as session:
+            await ConversationRepository(session).add_message(
+                conversation_id, sender=MessageSender.CUSTOMER, body=body
+            )
+        await self.drain(conversation_id)
+
+    async def drain(self, conversation_id: uuid.UUID) -> bool:
+        """Handle every waiting customer message in order. True if any was handled.
+
+        If another process holds the conversation, return at once: it handles
+        this message too, because it looks again after releasing the lock.
+        """
+        handled = False
+        while True:
+            async with self._conversation_lock(conversation_id) as held:
+                if not held:
+                    return handled
+                while (message := await self._next_unhandled(conversation_id)) is not None:
+                    await self._handle_safely(conversation_id, message.id, message.body)
+                    handled = True
+            # Looked at after the release: a message stored while we held the lock,
+            # whose own drain() found the lock taken, is ours to handle.
+            if await self._next_unhandled(conversation_id) is None:
+                return handled
+
+    async def recover(self, *, stale_after: timedelta = STALE_MESSAGE_AFTER) -> RecoveryResult:
+        """Worker job: send writes left at `submitting` again, handle stranded messages."""
+        resumed = drained = 0
+        for conversation_id in await self._submitting():
+            try:
+                resumed += await self._resume(conversation_id)
+            except Exception:
+                logger.exception(
+                    "resuming a write failed", extra={"conversation_id": str(conversation_id)}
+                )
+        for conversation_id in await self._with_stale_messages(stale_after):
+            try:
+                drained += await self.drain(conversation_id)
+            except Exception:
+                logger.exception(
+                    "handling waiting messages failed",
+                    extra={"conversation_id": str(conversation_id)},
+                )
+        result = RecoveryResult(resumed=resumed, drained=drained)
+        if result != RecoveryResult():
+            logger.info(
+                "conversation recovery",
+                extra={"recovery_resumed": resumed, "recovery_drained": drained},
+            )
+        return result
+
+    # ---------- one message ----------
+
+    async def _handle_safely(self, conversation_id: uuid.UUID, message_id: int, body: str) -> None:
+        try:
+            await self._handle(conversation_id, message_id, body)
+        except Exception:
+            # A message that breaks the bot must not be retried forever: a person
+            # takes over, and the message counts as handled.
+            logger.exception(
+                "message handling failed; handed to the desk",
+                extra={"conversation_id": str(conversation_id)},
+            )
+            await self._give_up(conversation_id, message_id)
+
+    async def _handle(self, conversation_id: uuid.UUID, message_id: int, body: str) -> None:
+        now = self._clock()
+        snapshot = await self._snapshot(conversation_id)
+        usage: LlmUsage | None = None
+        if snapshot.suppressed:
+            # On the opt-out list, maybe through another shipment: never message them again.
+            decision = Decision(snapshot.state)
+        elif not snapshot.bot_answers:
+            # The desk or a closed case: the bot stays silent, but STOP always counts.
+            if is_opt_out(body):
+                decision = opt_out(snapshot.state, now=now, message_id=message_id)
+            else:
+                decision = Decision(snapshot.state)
+        else:
+            understanding = await self._agent.understand(body, context=snapshot.context)
+            usage = understanding.usage
+            decision = decide(snapshot.state, understanding, now=now, message_id=message_id)
+            if decision.check_pincode is not None:
+                result = await self._check_pincode(decision.check_pincode)
+                decision = after_pincode_check(decision.state, result)
+        await self._apply(conversation_id, decision, now=now, handled=message_id, usage=usage)
+        if decision.write is not None:
+            await self._send(conversation_id, snapshot.case_id, decision.state, first=True)
+
+    async def _resume(self, conversation_id: uuid.UUID) -> bool:
+        async with self._conversation_lock(conversation_id) as held:
+            if not held:
+                return False  # a message is being handled; it may be sending this write
+            snapshot = await self._snapshot(conversation_id)
+            if snapshot.state.stage is not ConversationStage.SUBMITTING:
+                return False
+            await self._send(conversation_id, snapshot.case_id, snapshot.state, first=False)
+            return True
+
+    async def _send(
+        self,
+        conversation_id: uuid.UUID,
+        case_id: uuid.UUID,
+        state: ConversationState,
+        *,
+        first: bool,
+    ) -> None:
+        intent_id = state.draft.intent_id
+        if intent_id is None:
+            raise ValueError("a submitted draft has no intent id")
+        result, code = await self._write(case_id, write_request(state.draft), intent_id)
+        now = self._clock()
+        decision = after_write(state, result, now=now, first=first, error_code=code)
+        await self._apply(conversation_id, decision, now=now, intent_id=intent_id)
+
+    async def _write(
+        self, case_id: uuid.UUID, request: TmsWriteRequest, intent_id: str
+    ) -> tuple[WriteResult, str | None]:
+        try:
+            outcome = await self._writes.execute(case_id, request, intent_id=intent_id)
+        except TmsTransientError:
+            # Includes another write flow holding the case, and a missing TMS key.
+            return WriteResult.PENDING, None
+        except TmsProtocolError:
+            return WriteResult.REFUSED, PROTOCOL_ERROR
+        except _NEEDS_A_PERSON as error:
+            logger.exception("TMS write needs a person", extra={"case_id": str(case_id)})
+            return WriteResult.REFUSED, type(error).__name__
+        if outcome.status is TmsActionStatus.SUCCEEDED:
+            return WriteResult.DONE, None
+        if outcome.error_code == GUARD_DATE_NOT_BOOKABLE:
+            return WriteResult.DATE_GONE, outcome.error_code
+        return WriteResult.REFUSED, outcome.error_code
+
+    async def _check_pincode(self, pincode: str) -> PincodeResult:
+        try:
+            check = await self._tms.check_pincode(pincode)
+        except (TmsTransientError, TmsProtocolError):
+            return PincodeResult.UNAVAILABLE
+        except TmsRejectedError:
+            # OBS: even a malformed pincode answers 200 with valid=false.
+            return PincodeResult.INVALID
+        if not check.valid:
+            return PincodeResult.INVALID
+        if not check.serviceable:
+            return PincodeResult.NOT_SERVICEABLE
+        return PincodeResult.OK
+
+    # ---------- state in the database ----------
+
+    async def _snapshot(self, conversation_id: uuid.UUID) -> _Snapshot:
+        async with self._sessions() as session:
+            conversation, case = (
+                await session.execute(_with_case().where(Conversation.id == conversation_id))
+            ).one()
+            suppressed = await SuppressionRepository(session).is_suppressed(
+                case.customer_phone_hash
+            )
+            state = _state_of(conversation)
+            return _Snapshot(
+                state=state,
+                case_id=case.id,
+                bot_answers=conversation.handler is ConversationHandler.BOT
+                and case.status is CaseStatus.IN_PROGRESS,
+                suppressed=suppressed,
+                context=MessageContext(
+                    customer_name=case.customer_name,
+                    identifiers=(case.awb, case.tms_ndr_id),
+                    # Collecting an address, reading it back or sending it (R-24).
+                    expecting_address=state.draft.action is TmsActionType.ADDRESS_UPDATE,
+                ),
+            )
+
+    async def _apply(
+        self,
+        conversation_id: uuid.UUID,
+        decision: Decision,
+        *,
+        now: datetime,
+        handled: int | None = None,
+        usage: LlmUsage | None = None,
+        intent_id: str | None = None,
+    ) -> None:
+        async with self._sessions.begin() as session:
+            conversation, case = (
+                await session.execute(
+                    _with_case().where(Conversation.id == conversation_id).with_for_update()
+                )
+            ).one()
+            if intent_id is not None and conversation.draft.get("intent_id") != intent_id:
+                # The flow moved on while this write ran; its result changes nothing.
+                logger.warning(
+                    "write result for an earlier intent ignored",
+                    extra={"conversation_id": str(conversation_id)},
+                )
+                return
+            _store_state(conversation, decision.state)
+            if handled is not None:
+                conversation.last_handled_message_id = handled
+            if usage is not None:
+                _count_llm_use(conversation, usage)
+            messages = ConversationRepository(session)
+            if decision.note is not None:
+                await messages.add_message(
+                    conversation.id, sender=MessageSender.SYSTEM, body=decision.note
+                )
+            if decision.replies and await self._may_message(session, conversation, case, decision):
+                body = render(
+                    decision.replies,
+                    decision.state.language,
+                    topic=decision.topic,
+                    today=ist_today(now),
+                    brand=case.brand,
+                    ops_contact=self._ops_contact,
+                )
+                await messages.add_message(conversation.id, sender=MessageSender.BOT, body=body)
+            if decision.suppress:
+                await SuppressionRepository(session).add(
+                    case.customer_phone_hash, source_case_id=case.id
+                )
+            if decision.close is not None:
+                await CaseRepository(session).close(case.id, decision.close)
+            elif decision.hand_off and case.status is not CaseStatus.CLOSED:
+                conversation.handler = ConversationHandler.DESK
+                case.status = CaseStatus.HANDED_OFF
+
+    @staticmethod
+    async def _may_message(
+        session: AsyncSession, conversation: Conversation, case: NdrCase, decision: Decision
+    ) -> bool:
+        if decision.suppress:
+            return True  # the one opt-out confirmation R-20 asks for
+        if conversation.handler is not ConversationHandler.BOT:
+            return False  # the desk took over while this message was handled (R-31)
+        return not await SuppressionRepository(session).is_suppressed(case.customer_phone_hash)
+
+    async def _give_up(self, conversation_id: uuid.UUID, message_id: int) -> None:
+        async with self._sessions.begin() as session:
+            conversation, case = (
+                await session.execute(
+                    _with_case().where(Conversation.id == conversation_id).with_for_update()
+                )
+            ).one()
+            conversation.last_handled_message_id = message_id
+            await ConversationRepository(session).add_message(
+                conversation.id, sender=MessageSender.SYSTEM, body=NOTE_BOT_FAILED
+            )
+            if case.status is CaseStatus.IN_PROGRESS:
+                conversation.handler = ConversationHandler.DESK
+                case.status = CaseStatus.HANDED_OFF
+
+    async def _next_unhandled(self, conversation_id: uuid.UUID) -> Message | None:
+        async with self._sessions() as session:
+            return await ConversationRepository(session).next_unhandled_message(conversation_id)
+
+    async def _submitting(self) -> list[uuid.UUID]:
+        query = (
+            select(Conversation.id)
+            .where(Conversation.stage == ConversationStage.SUBMITTING)
+            .order_by(Conversation.updated_at)
+            .limit(RECOVERY_BATCH_SIZE)
+        )
+        async with self._sessions() as session:
+            return list((await session.scalars(query)).all())
+
+    async def _with_stale_messages(self, stale_after: timedelta) -> list[uuid.UUID]:
+        # The database clock on both sides: message times are written by it.
+        waiting = exists().where(
+            Message.conversation_id == Conversation.id,
+            Message.sender == MessageSender.CUSTOMER,
+            Message.id > func.coalesce(Conversation.last_handled_message_id, 0),
+            Message.created_at <= func.now() - stale_after,
+        )
+        query = select(Conversation.id).where(waiting).limit(RECOVERY_BATCH_SIZE)
+        async with self._sessions() as session:
+            return list((await session.scalars(query)).all())
+
+    @asynccontextmanager
+    async def _conversation_lock(self, conversation_id: uuid.UUID) -> AsyncIterator[bool]:
+        async with advisory_lock(
+            self._lock_engine, LockNamespace.CONVERSATION, str(conversation_id)
+        ) as held:
+            yield held
+
+
+def _with_case() -> Select[tuple[Conversation, NdrCase]]:
+    return select(Conversation, NdrCase).join(NdrCase, NdrCase.id == Conversation.case_id)
+
+
+def _state_of(conversation: Conversation) -> ConversationState:
+    return ConversationState(
+        stage=conversation.stage,
+        draft=Draft.model_validate(conversation.draft),
+        language=conversation.language or FALLBACK_LANGUAGE,
+        unclear_count=conversation.unclear_count,
+    )
+
+
+def _store_state(conversation: Conversation, state: ConversationState) -> None:
+    conversation.stage = state.stage
+    # Unset parts are left out: a finished flow stores {}.
+    conversation.draft = state.draft.model_dump(mode="json", exclude_none=True)
+    conversation.language = state.language
+    conversation.unclear_count = state.unclear_count
+
+
+def _count_llm_use(conversation: Conversation, usage: LlmUsage) -> None:
+    conversation.llm_calls += 1
+    conversation.llm_prompt_tokens += usage.prompt_tokens
+    conversation.llm_output_tokens += usage.output_tokens
+    conversation.llm_thinking_tokens += usage.thinking_tokens

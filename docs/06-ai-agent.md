@@ -12,6 +12,7 @@ message ─► rules ──(settled)──────────────�
              ├──(address signal)─────────────────────────────► address_change (source=withheld)
              └──(not settled)──► redact ──► LLM classify ──► Understanding (source=llm)
                                     ├─(address placeholder)──► address_change (source=withheld)
+                                    ├─(address in play)──────► intent=unclear (source=withheld)
                                     └─(no LLM / error)───────► intent=unclear (source=fallback)
 ```
 
@@ -24,6 +25,11 @@ never reaches the LLM: it settles as `address_change` with source `withheld`. Re
 cannot know every building or street name ("Lotus Park"), so the words next to an address
 sign may be the rest of the address. The workflow (Phase 6) asks the customer to confirm the
 address, as for any address change.
+
+**Address in play (Phase 6).** While the workflow collects an address, reads one back or
+sends it, it sets `MessageContext.expecting_address`. A message the rules cannot settle then
+never reaches the LLM, even with no address sign ("Lotus Park, Mysore" answering our
+question): it is `unclear` with source `withheld`, and the bot asks again.
 
 **Input cap.** Rules read the first 2,000 characters (`MESSAGE_MAX_CHARS`), cut at a clause
 break so no address or phone number is cut in half. STOP is checked on the whole message.
@@ -40,7 +46,7 @@ Checked in this order; the first that fires settles the message:
 | 1 | STOP (`opt_out.py`) | `opt_out` | A clause that is exactly STOP / unsubscribe / opt out, or an explicit phrase in any of the 4 languages. "stop wasting my time" is abuse, not an opt-out (gold). Beats everything (legal). |
 | 2 | Bare yes / no (`confirmation.py`) | `confirm` / `deny` | Whole message only: "Yes I want it, tomorrow morning" is not a bare yes. |
 | 3 | Address (`address.py`) | `address_change` | line1 + a pincode (valid or not), or a short pincode-only reply ("Sorry, it is 411038"). |
-| 4 | Day + slot (`schedule.py`) | `reschedule` | Exactly one day and one slot. A negation in the same clause ("not tomorrow evening") sends it to the LLM; one in another clause ("I wasn't home, come tomorrow evening") does not. |
+| 4 | Day + slot (`schedule.py`) | `reschedule` | Exactly one day (today / tomorrow / day after, or a weekday name that the workflow turns into a date, Phase 6) and one slot. A negation in the same clause ("not tomorrow evening") sends it to the LLM; one in another clause ("I wasn't home, come tomorrow evening") does not. |
 | 5 | Any other address sign | `address_change` (`withheld`) | A pincode-sized number or a landmark without a full address. Fail closed: never sent to the LLM. |
 
 Language (`language.py`): Tamil or Devanagari script → `ta` / `hi`; Roman script with
@@ -134,16 +140,22 @@ Phase 11's harness scores the whole agent.
 
 ## Known limits
 
-- A bare "STOP" reads as English; the conversation keeps its language (Phase 6 state).
+- A bare "STOP", "yes" or "no" reads as English; the workflow keeps the conversation's
+  language for these (Phase 6).
 - The address parser is tuned on the pilot's shapes plus common variants; an unusual
   address gets a wrong split, which the customer corrects at the read-back.
-- No conversation context yet: a message is understood alone. Phase 6 adds what we
-  last asked (e.g. a pincode reply when we asked for a pincode).
+- The agent reads one message at a time; the workflow (Phase 6) adds the context: what we
+  last asked (a bare "evening" answers our slot question, a bare pincode completes the
+  address) and whether an address is in play.
+- The LLM reads a weekday as a guess at a day offset (it does not know today's date), so
+  when the rules read a weekday, the LLM's day is dropped.
 - Without an LLM key, prepaid / RTO / abuse / off-topic / discount messages are `unclear`.
 - Residual risk: an address written only as proper names, with no number, pincode,
   landmark cue, locality word or suffix, or street word ("Lotus Park, Mysore"), has no
-  sign to catch, so it can still reach the LLM. A possible Phase 6 step: when we have just
-  asked for an address, never send the reply to the LLM.
+  sign to catch. Since Phase 6 it never reaches the LLM as a reply to our address
+  question or read-back; sent unprompted (e.g. as the first reply to the opener), it still can.
+- Address in play costs a little too: "pay online instead", typed while we collect an
+  address, is not read by the LLM. The bot asks again; a second miss goes to the desk.
 - Fail closed costs a little accuracy: "near the gate, pay online" is withheld as an
   address change, and so is a date written "12/4" or a "24/7" (they look like house
   numbers), or a 5- to 7-digit OTP, amount or order number (it looks like a pincode), or a

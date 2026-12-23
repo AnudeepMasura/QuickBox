@@ -3,7 +3,7 @@
 import pytest
 
 from app.integrations.tms.schemas import Slot
-from app.nlu.schedule import day_offset, slot
+from app.nlu.schedule import day_offset, slot, weekday
 
 
 @pytest.mark.parametrize(
@@ -65,3 +65,39 @@ def test_finds_the_slot(text: str, expected: Slot) -> None:
 )
 def test_no_single_slot_means_none(text: str) -> None:
     assert slot(text) is None
+
+
+# Monday is 0, as in date.weekday(). We offer days by name ("Friday 25 December"),
+# so the answer names one.
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Friday evening please", 4),
+        ("Come on Saturday", 5),
+        ("Thursday 24 December", 3),
+        ("MONDAY", 0),
+        ("शुक्रवार शाम को भेज दीजिए", 4),
+        ("गुरुवार सुबह", 3),
+        ("guruvaar subah", 3),
+        ("shukravar ko bhej do", 4),
+        ("shaniwar dopahar", 5),
+        ("வெள்ளிக்கிழமை மாலை வாருங்கள்", 4),
+        ("வியாழன் காலை", 3),
+    ],
+)
+def test_finds_the_weekday(text: str, expected: int) -> None:
+    assert weekday(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Not Friday, Saturday",  # two days: ask, don't guess
+        "tomorrow evening",
+        "Sundays are bad",  # not the name itself
+        "Can I pay online instead?",
+        "",
+    ],
+)
+def test_no_single_weekday_means_none(text: str) -> None:
+    assert weekday(text) is None

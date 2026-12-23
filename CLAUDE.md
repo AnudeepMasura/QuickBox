@@ -35,14 +35,15 @@ rescueflow-ai/
 │   │   ├── core/            config, logging, errors, middleware, DB/Redis clients
 │   │   ├── schemas/         Pydantic request/response models
 │   │   ├── services/        business logic: tms_writes (TMS write executor), ndr_feed +
-│   │   │                    ndr_ingestion (polling), outreach (+ templates), no_reply
+│   │   │                    ndr_ingestion (polling), outreach (+ templates), no_reply,
+│   │   │                    conversation (customer message → reply + write)
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
 │   │   │                    llm/ (LlmClient protocol, GeminiClient, factory)
 │   │   ├── nlu/             deterministic rules: language, STOP, yes/no, day/slot, address
 │   │   ├── agents/          LangGraph: understanding (rules → redact → LLM), prompts
-│   │   ├── workflows/       conversation workflows (Phase 6)
+│   │   ├── workflows/       state, pure policy, replies (docs/07-conversation-workflows.md)
 │   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call)
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
 │   ├── evals/               offline rule scorer: `uv run python -m evals.rules <jsonl>`
@@ -153,11 +154,21 @@ bash scripts/check-sensitive-files.sh
   (`app/nlu/`) run first; text reaches the LLM only through `redact()`. **Fail closed:**
   any address sign (from the rules or an `[ADDRESS]`/`[LANDMARK]` placeholder) keeps the
   whole message away from the LLM (`Source.WITHHELD`); widen the net, never weaken it.
+  While an address is in play (`MessageContext.expecting_address`), nothing unsettled
+  goes to the LLM either.
   Every regex runs on `tidy()` text with bounded quantifiers (linear time, tested). The LLM picks
   from a schema (intent, day, slot); it never decides a write. Prompts are versioned
   constants in `app/agents/prompts.py`: change the text, bump the version. Test with
   `tests/llm_fakes.py` (records every prompt: assert no PII in it); never log a prompt,
   an answer or an SDK error message. LangSmith tracing stays off (Settings refuses it).
+- **Conversations:** customer messages go only through `ConversationService`
+  (per-conversation advisory lock, `LockNamespace.CONVERSATION`; handled once, in id
+  order). The policy (`app/workflows/policy.py`) stays pure: no I/O, `now` passed in,
+  so every rule is a unit test. A write is recorded (stage `submitting`, intent
+  `msg-<id>`) and committed **before** it is sent; `recover()` resends the same intent.
+  Every reply checks the opt-out list and the handler first; the desk's conversations
+  and closed cases only honour STOP. Reply text lives in `app/workflows/replies.py`
+  (all 4 languages, no promise words, tested).
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
@@ -190,8 +201,9 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
 - **Pincode:** check `GET /v1/pincodes/{pin}` (`valid` and `serviceable`) before an address write.
 - **STOP / opt-out:** TMS opt-out call + our own per-customer suppression; never message again.
 - **Never promise** refunds, discounts or free delivery. Abuse → end politely, no write-back.
-- **No reply:** exactly one reminder, then hand off to the ops desk (`NoReplyService`).
-- **Every send checks the opt-out list first** (opener, reminder; later every bot message).
+- **No reply:** exactly one reminder per conversation (after the opener or a question
+  mid-conversation), then hand off to the ops desk (`NoReplyService`).
+- **Every send checks the opt-out list first** (opener, reminder, every conversation reply).
 - **No phone numbers or addresses (incl. pincode/landmark) are ever sent to the LLM.**
 - Languages: English, Hindi (Devanagari), Hinglish (Roman script), Tamil; reply in the customer's language and script.
 
