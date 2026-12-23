@@ -682,6 +682,22 @@ rounding, cue split at an abbreviation, clause split at an abbreviation).
 **Result:** 667 passed (563 unit + 104 integration), 4 skipped (opt-in live tests); ruff
 clean; `alembic check` clean. Rules eval unchanged on all 28 metrics.
 
+### Follow-up: third security review (of `fb3b77d`, 2026-12-23)
+
+Two more findings, both **reproduced first**: a mistyped pincode glued to a city
+("Nashik-79903") went out as `Nashik-[NUMBER]`, as only exactly 6 glued digits counted;
+and a phone number inside a handle ("rk.sharma-9876543210@okaxis") was redacted first,
+so the handle no longer matched and "rk.sharma-" went out.
+
+| Finding | Fix | Tests (red first) |
+|---|---|---|
+| 1. Glued 5- and 7-digit pincodes | One pattern: 5 to 7 digits not next to another digit → `[PINCODE]` (withholds) | glued-pincode test (+2), withheld test (+1) |
+| 2. Phone redacted inside a handle | Handles redacted first of all, before phone numbers | handle test (+2) |
+
+Mutation checks: 2 of 2 caught. **Result:** 672 passed (568 unit + 104 integration),
+4 skipped (opt-in live tests); ruff clean; `alembic check` clean; rules eval unchanged on
+all 28 metrics.
+
 ### Next phase
 
 Phase 6: Conversation workflows. **Waiting for approval.**

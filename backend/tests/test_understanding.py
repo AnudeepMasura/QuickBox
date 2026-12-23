@@ -169,6 +169,7 @@ async def test_no_private_data_reaches_the_llm() -> None:
         "My order 123456 has not arrived yet",
         # ... even glued to a city name.
         "Lotus Park Nashik-799038, can I pay online",
+        "Lotus Park Nashik-79903, can I pay online",
         # An abbreviated landmark cue in a lead-in.
         "Opp. City Mall. Come at 5 pm",
     ],

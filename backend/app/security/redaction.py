@@ -5,8 +5,9 @@ logs. The LLM only needs to know *what* the customer wants, so everything
 personal becomes a placeholder. The rules err towards removing too much: a
 lost word costs a little accuracy, a leaked address breaks the law.
 
-Order matters: phone numbers go first (their digit groups look like pincodes),
-then the parsed address, then wider nets for what the parser could not see.
+Order matters: e-mails and UPI ids go first (one may hold a phone number or the
+name), then phone numbers (their digit groups look like pincodes), then the parsed
+address, then wider nets for what the parser could not see.
 """
 
 import re
@@ -51,9 +52,9 @@ _HANDLE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*")
 _HOUSE_NUMBER = re.compile(
     r"(?<!\w)(?:[A-Za-z]{1,3}-\d{1,5}|#\s?\d{1,5}|\d{1,5} ?/ ?\d{1,5})(?!\w)"
 )
-# Stand-alone 5 to 7 digits (as the parser reads a pincode), or exactly 6 glued to
-# letters or a hyphen ("Nashik-411038", "pincode411038").
-_PINCODE_LIKE = re.compile(r"(?<![\w-])(?:\d{3} \d{3}|\d{5,7})(?![\w-])|(?<!\d)\d{3} ?\d{3}(?!\d)")
+# 5 to 7 digits (a pincode, or one mistyped by a digit), even glued to letters or a
+# hyphen ("Nashik-411038", "pincode4110388"). Known ids were replaced before this.
+_PINCODE_LIKE = re.compile(r"(?<!\d)(?:\d{3} \d{3}|\d{5,7})(?!\d)")
 # House numbers, amounts, ids: none of them help the LLM understand the request.
 _LONG_NUMBER = re.compile(r"\d{3,}")
 # Sentence and clause breaks; the delimiters are kept when splitting. An
@@ -149,9 +150,10 @@ _STRUCTURE_WORDS = (
 def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] = ()) -> str:
     """`names`: the customer's name as the TMS has it. `identifiers`: AWB, NDR id."""
     text = _PLACEHOLDER_OR_BRACKET.sub(_round_bracket, tidy(text))
-    text = PHONE_NUMBER.sub(PHONE, text)
-    # Before names: a handle may hold the name ("rk.sharma@okaxis") and must go whole.
+    # First of all: a handle may hold a phone number or the name
+    # ("rk.sharma-9876543210@okaxis"), and must go whole.
     text = _HANDLE.sub(_handle_placeholder, text)
+    text = PHONE_NUMBER.sub(PHONE, text)
 
     parsed = parse_address(text)
     if parsed is not None:

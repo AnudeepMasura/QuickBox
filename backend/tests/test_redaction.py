@@ -194,7 +194,17 @@ def test_hostile_input_stays_fast(text: str) -> None:
 # ---------- security review 2 (2026-12-23) ----------
 
 
-@pytest.mark.parametrize("text", ["Lotus Park Nashik-799038", "Pin-799038", "pincode799038"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Lotus Park Nashik-799038",
+        "Pin-799038",
+        "pincode799038",
+        # A mistyped pincode (5 or 7 digits) is still a sign of an address.
+        "Nashik-79903",
+        "pincode7990388",
+    ],
+)
 def test_a_pincode_glued_to_letters_or_a_hyphen_is_still_a_pincode(text: str) -> None:
     assert PINCODE in redact(text)
 
@@ -205,6 +215,9 @@ def test_a_pincode_glued_to_letters_or_a_hyphen_is_still_a_pincode(text: str) ->
         # The name is part of the handle: the handle must go first, whole.
         ("Pay to rk.sharma@okaxis please", "Pay to [UPI_ID] please"),
         ("Mail rk.sharma@example.com", "Mail [EMAIL]"),
+        # ... or a phone number: the handle must go before phone numbers too.
+        ("Pay to rk.sharma-9876543210@okaxis", "Pay to [UPI_ID]"),
+        ("Mail sharma.9876543210@example.com", "Mail [EMAIL]"),
     ],
 )
 def test_a_handle_holding_the_name_is_redacted_whole(text: str, expected: str) -> None:

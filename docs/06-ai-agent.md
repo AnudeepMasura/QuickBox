@@ -61,10 +61,10 @@ Everything the LLM sees has been through `redact()`, in this order:
 
 1. A customer's square brackets become round ones, so the only `[X]` tokens in the
    output are our exact placeholders (customer text cannot pass for one).
-2. Phone numbers (10+ digits) → `[PHONE]`.
-3. `handle@provider`, whole and of any length: an e-mail (`[EMAIL]`) when the provider has
-   a dot, else a UPI id (`[UPI_ID]`, "name@okaxis"). Before names, since a handle may hold
-   the name ("rk.sharma@okaxis").
+2. `handle@provider`, whole and of any length: an e-mail (`[EMAIL]`) when the provider has
+   a dot, else a UPI id (`[UPI_ID]`, "name@okaxis"). First, since a handle may hold a phone
+   number or the name ("rk.sharma-9876543210@okaxis").
+3. Phone numbers (10+ digits) → `[PHONE]`.
 4. The parsed address: line1 parts → `[ADDRESS]`, landmark → `[LANDMARK]`.
 5. Known values: AWB / NDR id → `[ID]`; the customer's name (whole and each part of 3+
    letters, matched in any Unicode form) → `[NAME]`.
@@ -75,9 +75,9 @@ Everything the LLM sees has been through `redact()`, in this order:
    "B-14", "#42" or "12/4"; a landmark cue (near, opp., ke paas, के पास …) anywhere; a
    structure word next to a digit (flat 9, house 12). An abbreviation's full stop ("Opp.
    City Mall") does not end a clause. Our own placeholders never count as a sign.
-7. Pincode-sized numbers → `[PINCODE]`: 5 to 7 digits standing alone, or exactly 6 glued
-   to letters or a hyphen ("Nashik-411038", "pincode411038"). Any other run of 3+ digits →
-   `[NUMBER]`.
+7. Pincode-sized numbers → `[PINCODE]`: 5 to 7 digits (a pincode, or one mistyped by a
+   digit), even glued to letters or a hyphen ("Nashik-411038", "pincode4110388"). Any other
+   run of 3+ digits → `[NUMBER]`.
 
 It errs towards removing too much: a lost word costs some accuracy, a leaked address
 breaks R-24. And since any `[ADDRESS]`, `[LANDMARK]` or `[PINCODE]` withholds the whole
@@ -136,5 +136,5 @@ Phase 11's harness scores the whole agent.
   asked for an address, never send the reply to the LLM.
 - Fail closed costs a little accuracy: "near the gate, pay online" is withheld as an
   address change, and so is a date written "12/4" or a "24/7" (they look like house
-  numbers), or a 6-digit OTP or order number (it looks like a pincode). None occur in
+  numbers), or a 5- to 7-digit OTP, amount or order number (it looks like a pincode). None occur in
   the pilot. The read-back lets the customer correct it.
