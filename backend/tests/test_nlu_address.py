@@ -1,5 +1,7 @@
 """Address parsing. All addresses here are made up."""
 
+import time
+
 import pytest
 
 from app.nlu.address import AddressParse, parse_address
@@ -170,3 +172,14 @@ def test_the_repr_hides_the_address() -> None:
 
     assert "Rose" not in repr(parsed)
     assert "799034" not in repr(parsed)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a" + " " * 20000 + "b ke paas", "x. " * 5000 + "Flat 9, 799034"],
+    ids=["whitespace-run", "many-sentences"],
+)
+def test_hostile_input_stays_fast(text: str) -> None:
+    started = time.perf_counter()
+    parse_address(text)
+    assert time.perf_counter() - started < 1.0

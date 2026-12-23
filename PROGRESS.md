@@ -618,6 +618,42 @@ Bugs found by the tests:
 - Hindi / Tamil rule vocabulary, like the templates, needs a native speaker's review.
 - Docker runtime still unverified; Q1, Q3–Q5 open.
 
+### Follow-up: security review of the Phase 5 commit (2026-12-23)
+
+An automated review flagged 6 ways customer data could reach the LLM, or a message could
+stall the agent. **All 6 reproduced before fixing** (synthetic text): the redactor let
+"Lotus Park", "Tulsinagar" and "Church Street" through, kept a UPI id, missed a name typed
+in another Unicode form, kept address segments the parser left out of line1, kept a
+landmark sitting in the cut lead-in, and took 6.6 s on a whitespace flood plus a landmark cue.
+
+| Finding | Fix | Tests (red first) |
+|---|---|---|
+| 1. Wider net too narrow (one-word localities, named streets, house numbers) | Locality suffixes (…nagar, …halli, नगर, புரம் …), a street word after a name ("Church Street", not "on the road"), house numbers "B-14", "#42", "12/4"; **fail closed**: any `[ADDRESS]`/`[LANDMARK]` withholds the whole message (`Source.WITHHELD`) | `test_the_wider_net` (9 cases), `test_a_message_holding_an_address_never_reaches_the_llm` (5) |
+| 2. UPI ids (`name@okaxis`) not redacted | `handle@provider` → `[EMAIL]` with a dot in the provider, else `[UPI_ID]`; prompt `understanding-v2` names the placeholder | `test_upi_ids_and_emails` |
+| 3. Names compared before Unicode normalisation | Values normalised with `tidy()` (NFC) like the message | `test_names_match_whatever_unicode_form_they_were_typed_in` |
+| 4. Parser's unused segments sent to the LLM | Fail closed in the rules: a pincode or landmark without a full address is settled locally (`withheld`) | withheld test above |
+| 5. Landmark in a cut lead-in kept | `has_landmark_cue()` checked on every clause of the whole message | `test_the_wider_net` ("Near City Mall. Come at 5 pm") |
+| 6. Length cap applied after the expensive work | Rules read at most 2,000 characters, cut at a clause break (STOP still checked on the whole message); `tidy()` collapses whitespace first; bounded quantifiers | `test_hostile_input_stays_fast` (address 2, redaction 4), cap tests (4) |
+
+**Found while fixing (both mine, both reproduced first):**
+- My first `tidy()` used `\s*\n\s*`, which rescans a run of spaces at every position:
+  70 s on 200,000 spaces. Now `[^\S\n]+` then ` ?\n[ \n]*` (0.4 s for the test).
+- The LLM's 1,000-character cut ran **before** the address check, so an address placeholder
+  past character 1,000 was cut off and the words before it went to the LLM. The check now
+  runs on the whole redacted text. `test_an_address_past_the_llm_length_limit_…`.
+
+Mutation checks: 10 of 10 caught (no withhold in the rules or after redaction, opt-out on
+capped text, no input cap, no LLM cap, names not normalised, UPI as e-mail, placeholders
+counted as address signs, every street word, parser without `tidy()`).
+
+**Residual risk (documented in docs/06):** an address made only of proper names, with no
+number, pincode, landmark cue, locality word or suffix, or street word ("Lotus Park,
+Mysore"), still reaches the LLM redacted of nothing. Verified by hand, not hidden.
+
+**Result:** 654 passed (550 unit + 104 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean. Rules eval unchanged on all 28 metrics (redaction 121/121
+no leak, 378/378 untouched, so no ordinary gold message is withheld).
+
 ### Next phase
 
 Phase 6: Conversation workflows. **Waiting for approval.**

@@ -10,7 +10,7 @@ import unicodedata
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.nlu.text import PHONE_NUMBER
+from app.nlu.text import PHONE_NUMBER, tidy
 
 PINCODE_LENGTH = 6
 # Joins the parts of line1. Each part is a comma-free piece of the message as
@@ -36,6 +36,8 @@ _ABBREVIATIONS = frozenset(
     {"no", "h.no", "hno", "st", "rd", "apt", "opp", "nr", "sec", "blk", "flr", "ph", "dr"}
     | {"mr", "mrs", "ms", "smt", "shri", "sri"}
 )
+# Longer than the longest abbreviation ("h.no", "shri").
+_ABBREVIATION_LOOKBACK = 8
 _STARTER = re.compile(
     r"^(?:it\s+is|it['\u2019]?s|this\s+is"
     r"|(?:my\s+|the\s+)?(?:new\s+|correct\s+|full\s+|right\s+)?address\s+is)\s+",
@@ -77,7 +79,7 @@ def parse_address(text: str) -> AddressParse | None:
     """
     # A phone number is never part of an address, and its digit groups look like
     # pincodes ("98765 43210"), so it only separates segments.
-    text = PHONE_NUMBER.sub(",", unicodedata.normalize("NFC", text))
+    text = PHONE_NUMBER.sub(",", tidy(text))
     pincode, invalid_pincode = None, False
     matches = list(_PINCODE.finditer(text))
     if matches:
@@ -100,6 +102,15 @@ def parse_address(text: str) -> AddressParse | None:
     )
 
 
+def has_landmark_cue(text: str) -> bool:
+    """Whether any comma or sentence piece of `text` names a landmark ("near X",
+    "X ke paas"). For redaction, which must see cues the parser skips as lead-in."""
+    return any(
+        _landmark(piece.strip(_SEGMENT_EDGES)) is not None
+        for piece in re.split(r"[,.!?\n\u0964]", tidy(text))
+    )
+
+
 def _has_digit(text: str) -> bool:
     return any(ch.isdigit() for ch in text)
 
@@ -111,7 +122,8 @@ def _drop_lead_in(text: str) -> str:
         return text
     cut = 0
     for match in _TERMINATOR.finditer(text, 0, first_digit):
-        before = text[: match.start()].split()
+        # Only the word just before matters; a bounded look keeps this linear.
+        before = text[max(0, match.start() - _ABBREVIATION_LOOKBACK) : match.start()].split()
         if match.group() == "." and before and before[-1].casefold() in _ABBREVIATIONS:
             continue
         cut = match.end()

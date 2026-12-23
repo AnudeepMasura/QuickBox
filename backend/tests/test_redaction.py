@@ -1,6 +1,7 @@
 """Redaction before anything reaches the LLM. All values here are made up."""
 
 import re
+import time
 
 import pytest
 
@@ -118,3 +119,68 @@ def test_redacting_twice_changes_nothing_more() -> None:
     once = redact("Flat 304, Sunrise Apartments, near City Mall, 411038. Call 9876543210")
 
     assert redact(once) == once
+
+
+# ---------- security review 2026-12-23 ----------
+
+
+@pytest.mark.parametrize(
+    ("text", "private"),
+    [
+        # One-word localities: the suffix gives them away.
+        ("Deliver to Lotus Park, Tulsinagar", "Tulsinagar"),
+        ("गांधीनगर में", "गांधीनगर"),
+        # A street word after a name, even without a number.
+        ("Deliver at Church Street please", "Church Street"),
+        ("Shanti Marg, opposite the school", "Shanti Marg"),
+        # House-number shapes.
+        ("B-14 is my house", "B-14"),
+        ("It is #42 upstairs", "#42"),
+        # Slash house numbers. A date written 12/4 is withheld too: fail closed.
+        ("12/4 Lotus Park, pay online", "Lotus Park"),
+        ("Lotus Park 3 / 21, can I pay online", "Lotus Park"),
+        # A landmark cue in any clause, even one the address parser cut as a lead-in.
+        ("Near City Mall. Come at 5 pm", "City Mall"),
+    ],
+)
+def test_the_wider_net(text: str, private: str) -> None:
+    assert private not in redact(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Send the link to ravi.k@okaxis", "Send the link to [UPI_ID]"),
+        ("pay@ybl par bhej do", "[UPI_ID] par bhej do"),
+        ("Mail ravi@example.com", "Mail [EMAIL]"),
+    ],
+)
+def test_upi_ids_and_emails(text: str, expected: str) -> None:
+    assert redact(text) == expected
+
+
+def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
+    # U+095B (ज़, precomposed) becomes ज + nukta under NFC. The message is
+    # normalised, so the known name must be too.
+    precomposed = "\u095b\u0948\u0928\u092c"
+
+    redacted = redact(f"मैं {precomposed} हूँ", names=[precomposed])
+
+    assert "[NAME]" in redacted
+    assert "\u0948\u0928\u092c" not in redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a" + " " * 20000 + "b ke paas",
+        "a" * 20000,
+        "x. " * 5000 + "Flat 9, 799034",
+        "a@" * 10000,
+    ],
+    ids=["whitespace-run", "long-word", "many-sentences", "many-at-signs"],
+)
+def test_hostile_input_stays_fast(text: str) -> None:
+    started = time.perf_counter()
+    redact(text)
+    assert time.perf_counter() - started < 1.0

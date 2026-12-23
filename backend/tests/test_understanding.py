@@ -1,13 +1,17 @@
 """The understanding agent: rules first, then the LLM on redacted text. Made-up data."""
 
+import time
+
 import pytest
 
 from app.agents.understanding import (
     LLM_MESSAGE_MAX_CHARS,
+    MESSAGE_MAX_CHARS,
     Intent,
     MessageContext,
     Source,
     UnderstandingAgent,
+    bounded_message,
     read_locally,
 )
 from app.integrations.llm import LlmRejected, LlmUnavailable
@@ -112,8 +116,6 @@ def test_read_locally_leaves_the_rest_to_the_llm() -> None:
     assert read_locally("Cash nahi tha. Online pay kar sakta hoon kya?") is None
     # A day alone is not a booking.
     assert read_locally("Aaj match kaun jeeta?") is None
-    # A longer sentence around a 6-digit number is not a pincode reply.
-    assert read_locally("My order 123456 has not arrived yet") is None
 
 
 # ---------- the LLM, on redacted text ----------
@@ -137,19 +139,79 @@ async def test_the_llm_decides_what_the_rules_cannot() -> None:
 
 
 async def test_no_private_data_reaches_the_llm() -> None:
-    llm = FakeLlm({"intent": "address_change"})
+    llm = FakeLlm({"intent": "pay_online"})
     context = MessageContext(customer_name="Ravi Kumar", identifiers=("DLV1234567",))
 
     await UnderstandingAgent(llm).understand(
-        "Ravi here, about DLV1234567. Deliver to Flat 304, Sunrise Apartments, Sector 21. "
-        "Call 98765 43210 or mail ravi.k@example.com",
+        "Ravi here, about DLV1234567. Can I pay online? Send it to ravi.k@okaxis, "
+        "call 98765 43210 or mail ravi.k@example.com",
         context=context,
     )
 
     (call,) = llm.calls
     sent = call.instructions + call.prompt
-    for private in ("Ravi", "DLV1234567", "304", "Sunrise", "Sector 21", "98765", "example.com"):
+    for private in ("Ravi", "DLV1234567", "okaxis", "98765", "example.com"):
         assert private not in sent
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # No house number: the parser finds no line1, so its words were never redacted.
+        "Deliver to Lotus Park, Gokul Dham, near City Mall, 799034",
+        # No pincode.
+        "Flat 9, Rose Villa, near Metro Station",
+        # A landmark in what the parser treats as a lead-in.
+        "Near City Mall. Come at 5 pm",
+        # Only the redactor's wider net sees an address here.
+        "Deliver to Lotus Park, Tulsinagar",
+        # A pincode-sized number: it may be one, so the words around it may be an address.
+        "My order 123456 has not arrived yet",
+    ],
+)
+async def test_a_message_holding_an_address_never_reaches_the_llm(message: str) -> None:
+    # Redaction cannot know every building or street name; so any sign of an
+    # address keeps the whole message away from the LLM.
+    llm = FakeLlm()
+
+    understanding = await UnderstandingAgent(llm).understand(message)
+
+    assert llm.calls == []
+    assert (understanding.intent, understanding.source) == (
+        Intent.ADDRESS_CHANGE,
+        Source.WITHHELD,
+    )
+
+
+async def test_an_address_past_the_llm_length_limit_still_withholds_the_message() -> None:
+    # The LLM gets only the first LLM_MESSAGE_MAX_CHARS of the redacted text. The
+    # address check must see all of it, or the words before a late address go out.
+    filler = "please deliver it soon, " * (LLM_MESSAGE_MAX_CHARS // 20)
+    llm = FakeLlm()
+
+    understanding = await UnderstandingAgent(llm).understand(f"{filler}Lotus Park, Tulsinagar")
+
+    assert len(filler) > LLM_MESSAGE_MAX_CHARS
+    assert llm.calls == []
+    assert understanding.source is Source.WITHHELD
+
+
+async def test_a_huge_message_is_cut_before_the_rules_read_it() -> None:
+    agent = UnderstandingAgent(FakeLlm({"intent": "unclear"}))
+
+    started = time.perf_counter()
+    await agent.understand("a" + " " * 200_000 + "b ke paas")
+
+    assert time.perf_counter() - started < 1.0
+
+
+async def test_stop_at_the_end_of_a_huge_message_still_counts() -> None:
+    # The length cap must never cost an opt-out.
+    understanding = await UnderstandingAgent(FakeLlm()).understand(
+        "blah " * (MESSAGE_MAX_CHARS // 2) + ". STOP"
+    )
+
+    assert understanding.intent is Intent.OPT_OUT
 
 
 async def test_a_negated_day_is_left_to_the_llm() -> None:
@@ -231,3 +293,34 @@ def test_the_context_hides_its_values() -> None:
 
     assert "Ravi" not in repr(context)
     assert "DLV1234567" not in repr(context)
+
+
+# ---------- the input cap ----------
+
+
+def test_a_short_message_is_not_cut() -> None:
+    assert bounded_message("Kal shaam aana") == "Kal shaam aana"
+
+
+def test_a_long_message_is_cut_at_a_clause_break() -> None:
+    # Never mid-clause: half an address or phone number could slip past redaction.
+    message = "deliver it soon please, " * 200
+
+    bounded = bounded_message(message)
+
+    assert len(bounded) <= MESSAGE_MAX_CHARS
+    assert message.startswith(bounded)
+    assert message[len(bounded)] == ","
+
+
+def test_without_a_clause_break_the_cut_is_at_a_space() -> None:
+    message = "word " * 1000
+
+    bounded = bounded_message(message)
+
+    assert len(bounded) <= MESSAGE_MAX_CHARS
+    assert message[len(bounded)] == " "
+
+
+def test_one_endless_word_is_cut_hard() -> None:
+    assert bounded_message("a" * 5000) == "a" * MESSAGE_MAX_CHARS

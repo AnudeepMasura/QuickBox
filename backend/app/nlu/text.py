@@ -10,11 +10,23 @@ _APOSTROPHES = re.compile("['\u2019`]")
 _PUNCTUATION = re.compile('[.,!?;:\u0964|"\u201c\u201d()\\[\\]{}\\-\u2013\u2014\u2026/\\\\*~_]')
 _SPACES = re.compile(r"\s+")
 _CLAUSE_BREAK = re.compile("[,.!?;\n\u0964]")
+_HORIZONTAL_SPACES = re.compile(r"[^\S\n]+")
+# After spaces are collapsed: a newline with its neighbouring spaces and newlines.
+# Not \s*\n\s*: that rescans a long space run at every position (quadratic).
+_LINE_BREAKS = re.compile(r" ?\n[ \n]*")
 
 # Ten or more digits, single spaces or hyphens allowed between them ("+91 98765
 # 43210"): an Indian mobile or landline with its code. Shorter runs are pincodes,
 # amounts or house numbers.
 PHONE_NUMBER = re.compile(r"(?<!\w)\+?\d(?:[ -]?\d){9,}(?!\w)")
+
+
+def tidy(text: str) -> str:
+    """NFC, one space between words, one newline between lines; case and
+    punctuation kept. Run before any pattern over customer text: with no long
+    whitespace runs left, no pattern can backtrack quadratically over one."""
+    text = _HORIZONTAL_SPACES.sub(" ", unicodedata.normalize("NFC", text))
+    return _LINE_BREAKS.sub("\n", text)
 
 
 def normalize(text: str) -> str:

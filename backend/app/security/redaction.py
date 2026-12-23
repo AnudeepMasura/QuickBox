@@ -10,17 +10,17 @@ then the parsed address, then wider nets for what the parser could not see.
 """
 
 import re
-import unicodedata
 from collections.abc import Iterable
 
-from app.nlu.address import LINE1_SEPARATOR, parse_address
-from app.nlu.text import PHONE_NUMBER, has_phrase, normalize
+from app.nlu.address import LINE1_SEPARATOR, has_landmark_cue, parse_address
+from app.nlu.text import PHONE_NUMBER, has_phrase, normalize, tidy
 
 PHONE = "[PHONE]"
 ADDRESS = "[ADDRESS]"
 LANDMARK = "[LANDMARK]"
 PINCODE = "[PINCODE]"
 EMAIL = "[EMAIL]"
+UPI_ID = "[UPI_ID]"
 NAME = "[NAME]"
 IDENTIFIER = "[ID]"
 NUMBER = "[NUMBER]"
@@ -28,7 +28,16 @@ NUMBER = "[NUMBER]"
 # Name parts shorter than this ("Al", "Om") also occur inside ordinary words.
 NAME_PART_MIN_LENGTH = 3
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# handle@provider: an e-mail when the provider part has a dot, else a UPI id
+# ("name@okaxis"). Bounded lengths (RFC limits) keep the scan linear on long words.
+_HANDLE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})*")
+_PLACEHOLDER = re.compile(r"\[[A-Z_]+\]")
+# House numbers: "B-14", "#42", "12/4". A date written 12/4 also matches; it is
+# withheld from the LLM too (fail closed), and the customer's read-back corrects it.
+# Spaces were collapsed by tidy(), so " ?" is enough around the slash.
+_HOUSE_NUMBER = re.compile(
+    r"(?<!\w)(?:[A-Za-z]{1,3}-\d{1,5}|#\s?\d{1,5}|\d{1,5} ?/ ?\d{1,5})(?!\w)"
+)
 _PINCODE_LIKE = re.compile(r"(?<![\w-])(?:\d{3} \d{3}|\d{5,7})(?![\w-])")
 # House numbers, amounts, ids: none of them help the LLM understand the request.
 _LONG_NUMBER = re.compile(r"\d{3,}")
@@ -69,6 +78,30 @@ _LOCALITY_WORDS = (
     "குடியிருப்பு",
     "அபார்ட்மெண்ட்",
 )
+# One-word localities end in these ("Tulsinagar", "Ramapuram"); the word must
+# be longer than the suffix, so Hindi "pura" (whole) alone is not one.
+_LOCALITY_SUFFIXES = (
+    "nagar",
+    "pura",
+    "puram",
+    "halli",
+    "palya",
+    "ganj",
+    "bagh",
+    "wadi",
+    "gudi",
+    "नगर",
+    "गंज",
+    "நகர்",
+    "புரம்",
+)
+# A street word right after a name is a street: "Church Street", "Shanti Marg".
+# After these words it is ordinary speech: "on the road", "main road pe".
+_STREET_WORDS = frozenset({"road", "rd", "street", "marg", "lane", "avenue", "रोड", "मार्ग"})
+_NOT_A_NAME = frozenset(
+    {"the", "a", "an", "on", "this", "that", "my", "your", "our", "main", "same", "wrong"}
+    | {"of", "at", "to", "in", "ki", "ka", "ke", "pe", "par", "की", "का", "के", "पर"}
+)
 # Words that are an address only next to a number: "Flat 9", but not "the road".
 _STRUCTURE_WORDS = (
     "house",
@@ -99,7 +132,7 @@ _STRUCTURE_WORDS = (
 
 def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] = ()) -> str:
     """`names`: the customer's name as the TMS has it. `identifiers`: AWB, NDR id."""
-    text = PHONE_NUMBER.sub(PHONE, unicodedata.normalize("NFC", text))
+    text = PHONE_NUMBER.sub(PHONE, tidy(text))
 
     parsed = parse_address(text)
     if parsed is not None:
@@ -110,10 +143,14 @@ def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] =
 
     text = _replace_whole(text, identifiers, IDENTIFIER)
     text = _replace_whole(text, _name_variants(names), NAME)
-    text = _EMAIL.sub(EMAIL, text)
+    text = _HANDLE.sub(_handle_placeholder, text)
     text = _redact_address_clauses(text)
     text = _PINCODE_LIKE.sub(PINCODE, text)
     return _LONG_NUMBER.sub(NUMBER, text)
+
+
+def _handle_placeholder(match: re.Match[str]) -> str:
+    return EMAIL if "." in match.group().partition("@")[2] else UPI_ID
 
 
 def _name_variants(names: Iterable[str]) -> list[str]:
@@ -127,7 +164,9 @@ def _name_variants(names: Iterable[str]) -> list[str]:
 def _replace_whole(text: str, values: Iterable[str], placeholder: str) -> str:
     """Each value as a whole word, any case; longest first so parts of a value
     that also stand alone ("Ravi" in "Ravi Kumar") cannot split it."""
-    for value in sorted({v.strip() for v in values if v.strip()}, key=len, reverse=True):
+    # tidy(): the message was normalised (NFC), so the values must be too, or a
+    # name typed in another Unicode form never matches.
+    for value in sorted({tidy(v).strip() for v in values if v.strip()}, key=len, reverse=True):
         pattern = re.compile(rf"(?<!\w){re.escape(value)}(?!\w)", re.IGNORECASE)
         text = pattern.sub(placeholder, text)
     return text
@@ -136,15 +175,31 @@ def _replace_whole(text: str, values: Iterable[str], placeholder: str) -> str:
 def _redact_address_clauses(text: str) -> str:
     pieces = _CLAUSE_BREAK.split(text)
     for index in range(0, len(pieces), 2):  # odd indexes are the delimiters
-        if _looks_like_address(pieces[index]):
+        if looks_like_address(pieces[index]):
             lead = pieces[index][: len(pieces[index]) - len(pieces[index].lstrip())]
             pieces[index] = f"{lead}{ADDRESS}"
     return "".join(pieces)
 
 
-def _looks_like_address(clause: str) -> bool:
+def looks_like_address(clause: str) -> bool:
+    # Our own placeholders are not an address: "near [LANDMARK]" is already safe.
+    clause = _PLACEHOLDER.sub(" ", clause)
     words = normalize(clause)
+    tokens = words.split()
     if any(has_phrase(words, word) for word in _LOCALITY_WORDS):
+        return True
+    if any(
+        token.endswith(suffix) and len(token) > len(suffix)
+        for token in tokens
+        for suffix in _LOCALITY_SUFFIXES
+    ):
+        return True
+    if any(
+        token in _STREET_WORDS and index > 0 and tokens[index - 1] not in _NOT_A_NAME
+        for index, token in enumerate(tokens)
+    ):
+        return True
+    if _HOUSE_NUMBER.search(clause) or has_landmark_cue(clause):
         return True
     has_digit = any(ch.isdigit() for ch in clause)
     return has_digit and any(has_phrase(words, word) for word in _STRUCTURE_WORDS)

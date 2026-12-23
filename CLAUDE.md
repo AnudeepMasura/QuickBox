@@ -150,7 +150,10 @@ bash scripts/check-sensitive-files.sh
   are LogRecord attributes and raise.
 - **LLM:** calls go only through an `LlmClient` (`app/integrations/llm/`), built by
   `build_llm_client()`; features call `UnderstandingAgent`, never the SDK. Rules
-  (`app/nlu/`) run first; text reaches the LLM only through `redact()`. The LLM picks
+  (`app/nlu/`) run first; text reaches the LLM only through `redact()`. **Fail closed:**
+  any address sign (from the rules or an `[ADDRESS]`/`[LANDMARK]` placeholder) keeps the
+  whole message away from the LLM (`Source.WITHHELD`); widen the net, never weaken it.
+  Every regex runs on `tidy()` text with bounded quantifiers (linear time, tested). The LLM picks
   from a schema (intent, day, slot); it never decides a write. Prompts are versioned
   constants in `app/agents/prompts.py`: change the text, bump the version. Test with
   `tests/llm_fakes.py` (records every prompt: assert no PII in it); never log a prompt,

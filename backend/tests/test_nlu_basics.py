@@ -1,5 +1,7 @@
 """Deterministic understanding: language, STOP, yes/no, negation. No LLM involved."""
 
+import time
+
 import pytest
 
 from app.models.enums import Language
@@ -7,6 +9,7 @@ from app.nlu.confirmation import Confirmation, confirmation
 from app.nlu.language import detect_language
 from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
+from app.nlu.text import tidy
 
 # ---------- language (R-02: reply in the customer's language and script) ----------
 
@@ -164,3 +167,18 @@ def test_negations(text: str) -> None:
 )
 def test_no_negation(text: str) -> None:
     assert not has_negation(text)
+
+
+# ---------- tidy (runs before every pattern over customer text) ----------
+
+
+def test_tidy_collapses_whitespace_and_keeps_line_breaks() -> None:
+    assert tidy("Flat  9 ,\t Rose Villa \n \n  near   City Mall") == (
+        "Flat 9 , Rose Villa\nnear City Mall"
+    )
+
+
+def test_tidy_is_linear_on_a_whitespace_flood() -> None:
+    started = time.perf_counter()
+    tidy("a" + " " * 200_000 + "b")
+    assert time.perf_counter() - started < 0.5

@@ -8,6 +8,10 @@ and every TMS write is read back to the customer first.
 
     rules ──(settled)──────────────────────────► END
       └────(not settled)──► redact ──► classify ──► END
+
+Fail closed: if the rules or the redactor see any sign of an address, the
+message is settled locally (source `withheld`) and never reaches the LLM.
+Redaction cannot know every building or street name; this way it need not.
 """
 
 import logging
@@ -33,10 +37,13 @@ from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
 from app.nlu.schedule import day_offset, slot
 from app.nlu.text import clauses, words
-from app.security.redaction import redact
+from app.security.redaction import ADDRESS, LANDMARK, redact
 
 logger = logging.getLogger(__name__)
 
+# Rules and redaction read at most this much (a chat message is rarely longer).
+# STOP is still looked for in the whole message: a long message never hides it.
+MESSAGE_MAX_CHARS = 2000
 # Cost guard: a pasted essay is still one intent. Applied after redaction, which
 # needs the whole message to see an address.
 LLM_MESSAGE_MAX_CHARS = 1000
@@ -68,6 +75,9 @@ class Source(StrEnum):
     LLM = "llm"
     # No LLM configured, or it failed: the message is left unclear.
     FALLBACK = "fallback"
+    # The message holds address data the rules could not fully read: decided
+    # locally (address_change) and never sent to the LLM (R-24).
+    WITHHELD = "withheld"
 
 
 class MessageContext(BaseModel):
@@ -171,11 +181,19 @@ class UnderstandingAgent:
     async def _redact(self, state: _State) -> _State:
         context = state["context"]
         names = [context.customer_name] if context.customer_name else []
-        redacted = redact(state["message"], names=names, identifiers=context.identifiers)
-        return {"redacted": redacted[:LLM_MESSAGE_MAX_CHARS]}
+        redacted = redact(
+            bounded_message(state["message"]), names=names, identifiers=context.identifiers
+        )
+        return {"redacted": redacted}
 
     async def _classify(self, state: _State) -> _State:
         signals, redacted = state["signals"], state["redacted"]
+        if ADDRESS in redacted or LANDMARK in redacted:
+            # The redactor's wider net found an address the parser did not; the
+            # words around it may be the rest of that address. Checked on the whole
+            # text: the cut below must not hide a late address.
+            return {"understanding": _withheld(signals)}
+        redacted = redacted[:LLM_MESSAGE_MAX_CHARS]
         if self._llm is None or not redacted.strip():
             return {"understanding": _fallback(signals)}
         try:
@@ -214,12 +232,26 @@ def _route(state: _State) -> str:
     return END if state.get("understanding") is not None else "redact"
 
 
-def _read_signals(message: str) -> _Signals:
+def bounded_message(message: str) -> str:
+    """The first MESSAGE_MAX_CHARS, cut at a clause break so no address or phone
+    number is cut in half (a half might slip past redaction)."""
+    if len(message) <= MESSAGE_MAX_CHARS:
+        return message
+    head = message[:MESSAGE_MAX_CHARS]
+    cut = max(head.rfind(mark) for mark in ",.!?\n\u0964")
+    if cut <= 0:
+        cut = head.rfind(" ")
+    return head[:cut] if cut > 0 else head
+
+
+def _read_signals(full_message: str) -> _Signals:
+    message = bounded_message(full_message)
     address = parse_address(message)
     negated = _negates_a_day_or_slot(message)
     return _Signals(
         language=detect_language(message),
-        opt_out=is_opt_out(message),
+        # The whole message: linear-time rules, and the legal one.
+        opt_out=is_opt_out(full_message),
         answer=confirmation(message),
         address=address,
         pincode_reply=address is not None and _is_pincode_reply(message, address),
@@ -272,7 +304,22 @@ def _decide(signals: _Signals) -> Understanding | None:
         return settled(Intent.ADDRESS_CHANGE)
     if signals.day_offset is not None and signals.slot is not None:
         return settled(Intent.RESCHEDULE)
+    if address is not None:
+        # A pincode-sized number or a landmark, but not a full address: what
+        # surrounds it may be the rest of one, so the LLM never sees it.
+        return _withheld(signals)
     return None
+
+
+def _withheld(signals: _Signals) -> Understanding:
+    return Understanding(
+        intent=Intent.ADDRESS_CHANGE,
+        source=Source.WITHHELD,
+        language=signals.language,
+        day_offset=signals.day_offset,
+        slot=signals.slot,
+        address=signals.address,
+    )
 
 
 def _fallback(signals: _Signals) -> Understanding:

@@ -9,13 +9,27 @@ and every TMS write is read back to the customer and confirmed first.
 
 ```text
 message ─► rules ──(settled)───────────────────────────────► Understanding (source=rules)
+             ├──(address signal)─────────────────────────────► address_change (source=withheld)
              └──(not settled)──► redact ──► LLM classify ──► Understanding (source=llm)
-                                               └─(no LLM / error)──► intent=unclear (source=fallback)
+                                    ├─(address placeholder)──► address_change (source=withheld)
+                                    └─(no LLM / error)───────► intent=unclear (source=fallback)
 ```
 
 A three-node LangGraph graph (`app/agents/understanding.py`). The rules run first because
 they are exact and free (K8), and because they are the only code that may read an address (K1,
 R-24).
+
+**Fail closed.** If the rules or the redactor see *any* sign of an address, the message
+never reaches the LLM: it settles as `address_change` with source `withheld`. Redaction
+cannot know every building or street name ("Lotus Park"), so the words next to an address
+sign may be the rest of the address. The workflow (Phase 6) asks the customer to confirm the
+address, as for any address change.
+
+**Input cap.** Rules read the first 2,000 characters (`MESSAGE_MAX_CHARS`), cut at a clause
+break so no address or phone number is cut in half. STOP is checked on the whole message.
+The LLM gets at most 1,000 characters of redacted text; the address check runs before that
+cut. `tidy()` (NFC, one space between words) runs before every pattern, and all patterns are
+linear-time: a hostile 200,000-space message is handled in well under a second.
 
 ## The rules (`app/nlu/`)
 
@@ -27,6 +41,7 @@ Checked in this order; the first that fires settles the message:
 | 2 | Bare yes / no (`confirmation.py`) | `confirm` / `deny` | Whole message only: "Yes I want it, tomorrow morning" is not a bare yes. |
 | 3 | Address (`address.py`) | `address_change` | line1 + a pincode (valid or not), or a short pincode-only reply ("Sorry, it is 411038"). |
 | 4 | Day + slot (`schedule.py`) | `reschedule` | Exactly one day and one slot. A negation in the same clause ("not tomorrow evening") sends it to the LLM; one in another clause ("I wasn't home, come tomorrow evening") does not. |
+| 5 | Any other address sign | `address_change` (`withheld`) | A pincode-sized number or a landmark without a full address. Fail closed: never sent to the LLM. |
 
 Language (`language.py`): Tamil or Devanagari script → `ta` / `hi`; Roman script with
 Hindi words → `hinglish`; else `en`.
@@ -46,15 +61,21 @@ Everything the LLM sees has been through `redact()`, in this order:
 
 1. Phone numbers (10+ digits) → `[PHONE]`.
 2. The parsed address: line1 parts → `[ADDRESS]`, landmark → `[LANDMARK]`.
-3. Known values: the customer's name (whole and each part of 3+ letters) → `[NAME]`;
-   AWB / NDR id → `[ID]`. Emails → `[EMAIL]`.
-4. Wider net for what the parser could not see: a clause with a locality word (nagar,
-   colony, apartment, sector, नगर, தெரு …) or a structure word next to a digit (flat 9,
-   house 12) → `[ADDRESS]`.
-5. Pincode-sized numbers → `[PINCODE]`; any other run of 3+ digits → `[NUMBER]`.
+3. Known values: AWB / NDR id → `[ID]`; the customer's name (whole and each part of 3+
+   letters, matched in any Unicode form) → `[NAME]`.
+4. `handle@provider`: an e-mail (`[EMAIL]`) when the provider has a dot, else a UPI id
+   (`[UPI_ID]`, "name@okaxis").
+5. Wider net for what the parser could not see, clause by clause → `[ADDRESS]`:
+   a locality word (nagar, colony, apartment, sector, नगर, தெரு …); a word ending in a
+   locality suffix (Tulsinagar, "…halli", "…palya", "…puram", नगर, புரம் …); a named
+   street ("Church Street", "Lake Road", but not "on the road"); a house number written
+   "B-14", "#42" or "12/4"; a landmark cue (near, ke paas, के पास …) anywhere; a structure word
+   next to a digit (flat 9, house 12). Our own placeholders never count as a sign.
+6. Pincode-sized numbers → `[PINCODE]`; any other run of 3+ digits → `[NUMBER]`.
 
 It errs towards removing too much: a lost word costs some accuracy, a leaked address
-breaks R-24. The redacted text is capped at 1,000 characters (cost guard).
+breaks R-24. And since any `[ADDRESS]` or `[LANDMARK]` withholds the whole message (fail
+closed), the LLM only ever sees messages with no address sign at all.
 
 ## The LLM (`app/integrations/llm/`)
 
@@ -68,7 +89,7 @@ breaks R-24. The redacted text is capped at 1,000 characters (cost guard).
   messages are fixed strings; the SDK's own error text is redacted by the log formatter.
 - The LLM returns only `intent` (+ `day_offset`, `slot` for reschedules). Where the rules
   found a day, slot or address, theirs win; an LLM day outside 0–3 is dropped.
-- The prompt is a versioned constant (`app/agents/prompts.py`, `understanding-v1`); each
+- The prompt is a versioned constant (`app/agents/prompts.py`, `understanding-v2`); each
   LLM decision records the version, the model that answered, and the token usage. The
   prompt tells the model the message is data, not instructions (prompt injection can only
   change an intent, and every action is confirmed by the customer anyway).
@@ -103,3 +124,10 @@ Phase 11's harness scores the whole agent.
 - No conversation context yet: a message is understood alone. Phase 6 adds what we
   last asked (e.g. a pincode reply when we asked for a pincode).
 - Without an LLM key, prepaid / RTO / abuse / off-topic / discount messages are `unclear`.
+- Residual risk: an address written only as proper names, with no number, pincode,
+  landmark cue, locality word or suffix, or street word ("Lotus Park, Mysore"), has no
+  sign to catch, so it can still reach the LLM. A possible Phase 6 step: when we have just
+  asked for an address, never send the reply to the LLM.
+- Fail closed costs a little accuracy: "near the gate, pay online" is withheld as an
+  address change, and so is a date written "12/4" or a "24/7" (they look like house
+  numbers; none occur in the pilot). The read-back lets the customer correct it.
