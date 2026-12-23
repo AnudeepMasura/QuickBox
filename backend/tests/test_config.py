@@ -101,7 +101,9 @@ def test_development_tolerates_placeholder_secret_key(
 
 
 def test_secrets_are_hidden_from_repr(make_settings: Callable[..., Settings]) -> None:
-    settings = make_settings(tms_api_key="tms-key-abc", gemini_api_key="gem-key-xyz")
+    settings = make_settings(
+        tms_api_key="tms-key-abc", gemini_api_key="gem-key-xyz", llm_model="gemini-x"
+    )
 
     rendered = repr(settings) + str(settings.model_dump())
 
@@ -114,6 +116,19 @@ def test_secrets_are_hidden_from_repr(make_settings: Callable[..., Settings]) ->
     )
     for secret in secrets:
         assert secret not in rendered
+
+
+def test_validation_errors_do_not_quote_the_settings(
+    make_settings: Callable[..., Settings],
+) -> None:
+    # Startup errors end up in logs; the input holds the database password and keys.
+    with pytest.raises(ValidationError) as caught:
+        make_settings(
+            database_url="postgresql://tester:db-password-123@db/x", tms_api_key="tms-key-abc"
+        )
+
+    assert "db-password-123" not in str(caught.value)
+    assert "tms-key-abc" not in str(caught.value)
 
 
 def test_cors_origins_come_from_frontend_url_without_trailing_slash(
@@ -201,3 +216,44 @@ def test_worker_timings_reject_nonsense(
 ) -> None:
     with pytest.raises(ValidationError):
         make_settings(**override)
+
+
+def test_llm_defaults(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+
+    # No key: the agent runs on its rules alone.
+    assert (settings.gemini_api_key, settings.llm_model) == (None, None)
+    # A customer is waiting in the chat: fail fast, retry once.
+    assert settings.llm_timeout_seconds == 10.0
+    assert settings.llm_max_attempts == 2
+
+
+def test_a_gemini_key_needs_a_model(make_settings: Callable[..., Settings]) -> None:
+    # Model ids change every few months, so none is baked in as a default.
+    with pytest.raises(ValidationError, match="LLM_MODEL"):
+        make_settings(gemini_api_key="fake-gemini-key-0123456789")
+
+    settings = make_settings(gemini_api_key="fake-gemini-key-0123456789", llm_model="gemini-x")
+    assert settings.llm_model == "gemini-x"
+
+
+@pytest.mark.parametrize("override", [{"llm_timeout_seconds": 0}, {"llm_max_attempts": 0}])
+def test_llm_settings_reject_nonsense(
+    make_settings: Callable[..., Settings], override: dict[str, float]
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**override)
+
+
+@pytest.mark.parametrize(
+    "env_name",
+    ["LANGSMITH_TRACING", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING", "LANGCHAIN_TRACING_V2"],
+)
+def test_langsmith_tracing_is_refused(monkeypatch: pytest.MonkeyPatch, env_name: str) -> None:
+    # LangGraph would send every graph state, customer messages included, to LangSmith.
+    for key, value in VALID_SETTINGS.items():
+        monkeypatch.setenv(key.upper(), value)
+    monkeypatch.setenv(env_name, "true")
+
+    with pytest.raises(ValidationError, match="tracing"):
+        Settings(_env_file=None)

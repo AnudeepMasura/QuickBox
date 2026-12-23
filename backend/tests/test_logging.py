@@ -3,12 +3,21 @@ import logging
 import sys
 from collections.abc import Iterator
 
+import httpx
 import httpx2
 import pytest
 from asyncpg.exceptions import CheckViolationError
+from google.genai import errors as genai_errors
+from langgraph import errors as langgraph_errors
 from sqlalchemy.exc import IntegrityError
 
-from app.core.logging import ConsoleFormatter, JsonFormatter, configure_logging, request_id_var
+from app.core.logging import (
+    QUIET_LIBRARY_LOGGERS,
+    ConsoleFormatter,
+    JsonFormatter,
+    configure_logging,
+    request_id_var,
+)
 from app.integrations.tms.errors import TmsTransientError
 
 SYNTHETIC_NAME = "Synthetic Person Zeta"
@@ -175,10 +184,38 @@ def test_http_client_error_text_is_redacted_but_the_chain_stays(http_error: Exce
     assert "TmsTransientError: TMS unreachable (ConnectError)" in rendered
 
 
+SYNTHETIC_PINCODE = "560099"
+
+
+@pytest.mark.parametrize(
+    "library_error",
+    [
+        genai_errors.ClientError(
+            400, {"error": {"code": 400, "message": f"bad {SYNTHETIC_PINCODE}", "status": "X"}}
+        ),
+        httpx.ConnectError(f"failed to reach /pincodes/{SYNTHETIC_PINCODE}"),
+        langgraph_errors.InvalidUpdateError(f"bad update {{'pincode': '{SYNTHETIC_PINCODE}'}}"),
+    ],
+    ids=["gemini", "httpx", "langgraph"],
+)
+def test_llm_library_error_text_is_redacted(library_error: Exception) -> None:
+    # Their messages can echo the prompt, the response or the graph state.
+    try:
+        raise library_error
+    except Exception:
+        record = _record("understanding failed")
+        record.exc_info = sys.exc_info()
+
+    rendered = json.loads(JsonFormatter().format(record))["exception"]
+
+    assert SYNTHETIC_PINCODE not in rendered
+    assert type(library_error).__name__ in rendered
+
+
 @pytest.fixture
 def restore_global_logging() -> Iterator[None]:
     """configure_logging() changes process-wide state; put it back for later tests."""
-    names = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "httpx2", "httpcore2")
+    names = ("", "uvicorn", "uvicorn.error", "uvicorn.access", *QUIET_LIBRARY_LOGGERS)
     saved = [
         (logger, logger.handlers[:], logger.level, logger.propagate, logger.disabled)
         for logger in (logging.getLogger(name) for name in names)
@@ -203,3 +240,25 @@ async def test_http_client_request_lines_never_reach_the_logs(
         await client.get(SYNTHETIC_URL)
 
     assert SYNTHETIC_AWB not in capsys.readouterr().out
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("restore_global_logging")
+async def test_llm_http_request_lines_never_reach_the_logs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The Gemini SDK and LangSmith use plain httpx, which logs every request URL at INFO.
+    configure_logging("DEBUG", json_logs=True)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    async with httpx.AsyncClient(transport=transport) as client:
+        await client.get(f"https://llm.example.test/{SYNTHETIC_PINCODE}")
+
+    assert SYNTHETIC_PINCODE not in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("restore_global_logging")
+def test_library_loggers_are_quiet() -> None:
+    configure_logging("DEBUG", json_logs=True)
+
+    for name in ("google_genai", "langgraph", "langchain_core", "langsmith"):
+        assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING

@@ -137,8 +137,9 @@ Documented in [`.env.example`](.env.example) (root) and
 | `NDR_POLL_INTERVAL_SECONDS` / `NDR_FULL_SCAN_INTERVAL_MINUTES` | no (`60` / `30`) | Worker: tail poll interval, full-feed reconciliation interval |
 | `NO_REPLY_REMINDER_AFTER_MINUTES` / `NO_REPLY_HAND_OFF_AFTER_MINUTES` | no (`30` / `30`) | Worker: the one reminder, then the ops desk (R-04; Q2 defaults) |
 | `LLM_PROVIDER` | no (`gemini`) | LLM provider behind the abstraction |
-| `GEMINI_API_KEY` | from Phase 5 | Gemini API key |
-| `LLM_MODEL` | from Phase 5 | Gemini Flash model id |
+| `GEMINI_API_KEY` | no | Gemini API key; without it the agent runs on its rules alone. Use a billing-enabled project (unpaid-tier prompts may be used by Google) |
+| `LLM_MODEL` | with a key | Gemini model id, e.g. `gemini-3.8-flash`; no default |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | no (10 / 2) | Per-call timeout and attempts (transient errors only) |
 | `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes evaluator endpoints (Phase 10) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
 | `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |
@@ -149,6 +150,9 @@ Documented in [`.env.example`](.env.example) (root) and
 cd backend  && uv run pytest                 # unit + integration (needs Postgres/Redis)
 cd backend  && uv run pytest -m "not integration"
 cd backend  && uv run pytest --run-tms-live -m tms_live   # real TMS sandbox, opt-in (see below)
+cd backend  && uv run pytest --run-llm-live -m llm_live   # real Gemini API, opt-in, 3 billed calls
+cd backend  && uv run python -m evals.rules ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
+#              ^ scores the language rules against the 300 gold conversations (counts only)
 cd backend  && uv run alembic check          # models and migrations agree
 cd frontend && npm test && npm run lint && npm run typecheck
 bash scripts/check-sensitive-files.sh       # from repo root

@@ -26,10 +26,26 @@ ExcInfo = tuple[type[BaseException], BaseException, TracebackType | None] | tupl
 # - database: Postgres' DETAIL text ("Failing row contains (...)", "Key (x)=(...)
 #   already exists") in the chained driver error, and SQLAlchemy's
 #   "[parameters: ...]": customer names, chat text, addresses;
-# - HTTP client (TMS calls): the request URL, which carries AWBs and pincodes.
+# - HTTP client (TMS calls): the request URL, which carries AWBs and pincodes;
+# - LLM stack (google-genai, its httpx, LangGraph): the prompt, the model's
+#   answer or the graph state, all of which hold customer messages.
 # For these only the class and the driver's schema-level diagnostic fields are
 # logged; frames are kept.
-_REDACTED_EXCEPTION_PACKAGES = frozenset({"sqlalchemy", "asyncpg", "httpx2", "httpcore2"})
+_REDACTED_EXCEPTION_PACKAGES = frozenset(
+    {"sqlalchemy", "asyncpg", "httpx2", "httpcore2"}
+    | {"google", "httpx", "httpcore", "langgraph", "langchain_core", "langsmith"}
+)
+# Libraries that log request URLs or payloads at INFO/DEBUG.
+QUIET_LIBRARY_LOGGERS = (
+    "httpx2",
+    "httpcore2",
+    "httpx",
+    "httpcore",
+    "google_genai",
+    "langgraph",
+    "langchain_core",
+    "langsmith",
+)
 _SAFE_DIAGNOSTIC_FIELDS = (
     "sqlstate",
     "schema_name",
@@ -184,8 +200,8 @@ def configure_logging(level: str, *, json_logs: bool) -> None:
     access_logger.propagate = False
     access_logger.disabled = True
 
-    # The HTTP client logs "HTTP Request: <method> <full url>" at INFO for every
-    # TMS call; the URL carries AWBs and pincodes. TmsClient logs its retries
-    # with the path template ("/v1/shipments/{awb}") instead.
-    for name in ("httpx2", "httpcore2"):
+    # The HTTP clients log "HTTP Request: <method> <full url>" at INFO for every
+    # call; TMS URLs carry AWBs and pincodes. TmsClient logs its retries with the
+    # path template ("/v1/shipments/{awb}") instead.
+    for name in QUIET_LIBRARY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)

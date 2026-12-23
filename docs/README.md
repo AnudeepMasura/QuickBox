@@ -10,6 +10,7 @@ Long-lived project documentation. Phase status and decisions live in
 | [03-tms-api.md](03-tms-api.md) | TMS sandbox API: documented vs observed vs unverified, verbatim docs, design consequences |
 | [04-open-questions-and-risks.md](04-open-questions-and-risks.md) | Questions for the user, working assumptions, risk register, plan adjustments |
 | [05-data-model.md](05-data-model.md) | Database tables, the rules the database enforces, PII policy, schema design decisions |
+| [06-ai-agent.md](06-ai-agent.md) | Understanding agent: rules, address parser, redaction, LLM contract, scores on the pilot pack |
 
 Rule for everything in this folder: **no customer PII** (names, phones, addresses).
 Use aggregates, field shapes, or obviously synthetic examples.

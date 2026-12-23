@@ -38,11 +38,14 @@ rescueflow-ai/
 │   │   │                    ndr_ingestion (polling), outreach (+ templates), no_reply
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
-│   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window); LLM later
-│   │   ├── agents/          LangGraph agents (Phase 5)
+│   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
+│   │   │                    llm/ (LlmClient protocol, GeminiClient, factory)
+│   │   ├── nlu/             deterministic rules: language, STOP, yes/no, day/slot, address
+│   │   ├── agents/          LangGraph: understanding (rules → redact → LLM), prompts
 │   │   ├── workflows/       conversation workflows (Phase 6)
-│   │   ├── security/        pii.py (phone HMAC); auth, redaction, rule guards later
+│   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call)
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
+│   ├── evals/               offline rule scorer: `uv run python -m evals.rules <jsonl>`
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app (src/app, src/components, src/lib)
@@ -88,6 +91,8 @@ uv run pytest                          # + integration tests (needs Postgres + R
 uv run ruff check . && uv run ruff format --check .
 uv run alembic check                   # models and migrations agree (dev DB at head)
 uv run pytest --run-tms-live -m tms_live   # real TMS sandbox smoke test (opt-in, ~8 requests)
+uv run pytest --run-llm-live -m llm_live   # real Gemini smoke test (opt-in, 3 billed calls)
+uv run python -m evals.rules ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
 
 # Frontend (from frontend/), run from PowerShell/cmd on Windows, NOT Git Bash
 npm test                               # Vitest
@@ -143,6 +148,13 @@ bash scripts/check-sensitive-files.sh
   Jobs do their work in short per-item transactions (one bad item never blocks the
   rest) and log counts only. Log `extra` keys need a prefix: names like `created`
   are LogRecord attributes and raise.
+- **LLM:** calls go only through an `LlmClient` (`app/integrations/llm/`), built by
+  `build_llm_client()`; features call `UnderstandingAgent`, never the SDK. Rules
+  (`app/nlu/`) run first; text reaches the LLM only through `redact()`. The LLM picks
+  from a schema (intent, day, slot); it never decides a write. Prompts are versioned
+  constants in `app/agents/prompts.py`: change the text, bump the version. Test with
+  `tests/llm_fakes.py` (records every prompt: assert no PII in it); never log a prompt,
+  an answer or an SDK error message. LangSmith tracing stays off (Settings refuses it).
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.

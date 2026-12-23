@@ -10,7 +10,7 @@ verified. Never record a result that was not observed.
 | 2 | Database and backend foundation | **Done**: Docker run of the new `migrate` service unverified (no Docker) |
 | 3 | TMS integration | **Done**: write endpoints observed live; client, shared rate limiter and write executor built test-first |
 | 4 | NDR ingestion and workers | **Done**: feed poller, ingestion, outreach, no-reply sweep, worker process; ran live against the sandbox. Compose `worker` service unverified (no Docker) |
-| 5 | AI agent foundation | Not started |
+| 5 | AI agent foundation | **Done**: rules + redaction + Gemini adapter + LangGraph understanding agent; scored on the 300 gold conversations. LLM path verified with fakes only (no `GEMINI_API_KEY` yet) |
 | 6 | Conversation workflows | Not started |
 | 7 | Business rules and security | Not started |
 | 8 | Customer chat | Not started |
@@ -516,4 +516,109 @@ Bugs found by the tests:
 
 ### Next phase
 
-Phase 5: AI agent foundation. **Waiting for approval.**
+Phase 5: AI agent foundation. **Approved 2026-12-23, done below.**
+
+---
+
+## Phase 5: AI agent foundation
+
+**Date:** 2026-12-23. Scope: understand one customer message (intent, language, day,
+slot, address) without ever sending an address or phone number to the LLM (R-24, K1),
+and cheaply (K8). Replies, TMS writes and conversation state are Phase 6.
+Design and scores: [`docs/06-ai-agent.md`](docs/06-ai-agent.md).
+
+### Completed
+
+- `app/nlu/` (rules, no network): `language` (en / hi / hinglish / ta), `opt_out` (STOP
+  as a whole clause or an explicit phrase, 4 languages; "stop wasting my time" is not),
+  `confirmation` (bare yes / no only), `schedule` (exactly one day 0–2 and one slot),
+  `negation` (a negated day or slot is never booked on rules), `address` (line1 /
+  landmark / pincode; 5- or 7-digit pincodes flagged `invalid_pincode`, digits not kept;
+  native digits → ASCII; phone numbers removed first).
+- `app/security/redaction.py`: phone, parsed address, landmark, name, AWB / NDR id,
+  e-mail, address-word clauses, pincode-sized and 3+ digit numbers → placeholders.
+- `app/integrations/llm/`: `LlmClient` protocol, `GeminiClient` (google-genai
+  `generate_content`, JSON schema output, own retries on 5xx / 408 / 429 / network, fixed
+  error messages, token usage), `build_llm_client()` (None without a key).
+- `app/agents/understanding.py`: LangGraph `rules → redact → classify`; the rules settle
+  what they can, the LLM gets only redacted text and picks from a schema; the rules'
+  entities win; no LLM or an LLM error → `unclear` (source `fallback`). Versioned prompt
+  in `app/agents/prompts.py`. Each LLM decision records tokens, model and prompt version (Q4).
+- `backend/evals/rules.py`: scores the rules on the gold conversations, prints counts only.
+- Settings: `LLM_TIMEOUT_SECONDS` (10), `LLM_MAX_ATTEMPTS` (2); a key without `LLM_MODEL`
+  fails at startup; `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2` (and their variants)
+  refused. Logging: google / httpx / langgraph / langchain / langsmith exception text
+  redacted, their loggers at WARNING.
+- Opt-in live test `--run-llm-live` (3 synthetic messages, skipped without a key).
+- Dependencies: `google-genai` 3.12.0, `langgraph` 1.3.6 (pulls langchain-core 1.9.6,
+  langsmith 0.18.2, httpx 0.29.0; 31 packages in all).
+- Docs: `docs/06-ai-agent.md` (new), `docs/04` (K1, K8, A3, Q4), README, CLAUDE.md,
+  `.env.example`, `evals/README.md`.
+
+### Verification (all observed 2026-12-23)
+
+| Check | Result |
+|---|---|
+| TDD: every new test seen failing first | ✅ Import errors for new modules, assertion failures for behaviour changes. Where red was only an import error, the rules were **mutation-checked**: address parser 7 mutants (1 survived → test added), redaction 7 (1 survived → test added), Gemini adapter 5 (1 survived → test fixed, see below), agent 6, all now caught |
+| Backend tests (`uv run pytest`) | ✅ **621 passed** (517 unit + 104 integration), 4 skipped (opt-in live tests) |
+| Live TMS smoke test (`--run-tms-live`, after the opt-in refactor) | ✅ 1 passed |
+| Live LLM test (`--run-llm-live`) | ⚠️ 3 skipped: no `GEMINI_API_KEY` configured. Without the flag also skipped (checked both) |
+| ruff check / format, `alembic check` | ✅ clean (121 files); no new operations (no schema change) |
+| **Rules on the 300 gold conversations** (`evals.rules`) | ✅ re-attempt day / slot 97/97; address line1 / landmark / pincode 55/55, bad pincodes rejected 11/11; STOP 15/15 with 0 false alarms in 484 turns; final "yes" 209/209; redaction 0 leaks in 121 address turns, 378/378 other turns untouched; rules' intent correct 167/167 when they settle |
+| LLM load | the rules settle 167 of 279 first messages (all re-attempts, addresses, opt-outs) and every confirming "yes"; 112 go to the LLM (prepaid, RTO, abuse, off-topic, discount) |
+| Language per turn | en 161/161, hinglish 152/154, hi 102/104, ta 77/80; the 7 misses are all a bare "STOP" |
+| Request sent by the real SDK (mock transport) | ✅ `systemInstruction`, `responseMimeType: application/json`, `responseJsonSchema` = our schema; key in `x-goog-api-key`, not the URL |
+| Leftovers | ✅ 0 `rf_test_*` schemas, 0 advisory locks, 0 `rf:*` Redis keys |
+| Secrets | ✅ guard script OK; no `.env`, ZIP or pilot data staged; no API-key patterns |
+| Pilot values in the commit | ✅ none. The staged diff was compared against all 6,416 name / phone / address / pincode / AWB values in the pilot pack. The first scan found that 4 made-up test pincodes and one made-up street ("12, MG Road") also occur in the pack (real area pincodes, a common street name). They were swapped for values that do not; the only remaining matches are hash substrings in `uv.lock` |
+| Frontend regression | ✅ 25 tests, typecheck 0, lint 0 (frontend unchanged) |
+
+Bugs found by the tests:
+- **Settings errors quoted secrets** (since Phase 2): a bad `DATABASE_URL` put the whole
+  URL, password included, into the `ValidationError` text, and startup errors get
+  logged. Reproduced with a test, fixed with `hide_input_in_errors=True` on Settings.
+- A spaced phone number ("+91 98765 43210") parsed as a 5-digit pincode plus a line1.
+  Phone numbers are now removed before the pincode search (shared `PHONE_NUMBER` pattern).
+- An address message ending in a "STOP" sentence was settled as an address change, so
+  the opt-out would have been missed. STOP now counts as any whole clause.
+- The negation guard first sent 8 gold re-attempts ("Main ghar pe nahi tha, parso subah
+  theek hai") to the LLM; it now only counts a negation in the clause naming the day or slot.
+- A test checked `__cause__` to prove no model text survives an error; Python also
+  chains it as `__context__`. The test now checks the formatted traceback, with a schema
+  that does not hide its input.
+
+### Decisions
+
+| Decision | Why |
+|---|---|
+| Rules first, LLM only for the rest | Exact, free and private for STOP, yes/no, addresses and bookings (K1, K8); the LLM handles the open-ended intents |
+| The address is parsed only locally; line1 must contain a digit | R-24 forbids sending it; a house number is what the courier needs, and its absence is a common reason for the failed attempt |
+| Redaction over-redacts | A lost word costs some accuracy; a leaked address breaks the law |
+| The LLM returns only intent, day and slot | It never sees an address and never decides a write; prompt injection can at most change an intent, and every action is read back for a "yes" |
+| No LLM / LLM error → `unclear`, not keyword guesses | Phase 6 asks the customer again or hands over; guessing would hide outages |
+| `generate_content` with `response_json_schema`, not the newer Interactions API | The SDK README's documented pattern for Pydantic schemas; `generate_content` is "fully supported" |
+| Our retries, injected `httpx2` client | The SDK retries nothing by default; the caller owns the client's lifetime; tests use a mock transport |
+| No temperature, no thinking settings | Current Flash models ignore sampling settings; thinking options differ per model and are unverified, so tokens are measured first |
+| No default `LLM_MODEL` | Model ids are renamed every few months; a stale default fails silently |
+| LangSmith refused at startup | It would receive graph state, customer text included |
+
+### Open items
+
+- **No `GEMINI_API_KEY` set:** the LLM path is verified with fakes and the real SDK on a
+  mock transport, not against Gemini. Run `uv run pytest --run-llm-live -m llm_live` once
+  a key and `LLM_MODEL` are in `.env`: it is the only check that Gemini accepts our JSON
+  schema (Pydantic `$defs` / `anyOf`).
+- **Use a billing-enabled key:** on the unpaid tier Google may use prompts to improve its
+  products and human reviewers may read them (Gemini API terms). Messages are redacted,
+  but they are still customers' words.
+- LLM accuracy on the 112 non-rule messages is not measured yet (needs the key; Phase 11
+  scores the whole agent).
+- A bare "STOP" reads as English; Phase 6 keeps the conversation's language.
+- The agent is not wired into a request path or worker yet (Phase 6 conversation workflows).
+- Hindi / Tamil rule vocabulary, like the templates, needs a native speaker's review.
+- Docker runtime still unverified; Q1, Q3–Q5 open.
+
+### Next phase
+
+Phase 6: Conversation workflows. **Waiting for approval.**
+

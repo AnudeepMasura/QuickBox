@@ -1,0 +1,286 @@
+"""Understanding one customer message: what they want, plus details we can act on.
+
+Rules first (app/nlu): STOP, a bare yes/no, an address, a day and a slot. They
+are exact, free, and keep customer data on our side. Only what they cannot
+settle goes to the LLM, redacted, and the LLM only names an intent (and a day
+and slot). It never writes, books or promises anything: the workflow decides,
+and every TMS write is read back to the customer first.
+
+    rules ──(settled)──────────────────────────► END
+      └────(not settled)──► redact ──► classify ──► END
+"""
+
+import logging
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.agents.prompts import (
+    UNDERSTANDING_INSTRUCTIONS,
+    UNDERSTANDING_PROMPT_VERSION,
+    understanding_prompt,
+)
+from app.integrations.llm import LlmClient, LlmError, LlmUsage
+from app.integrations.tms.schemas import Slot
+from app.models.enums import Language
+from app.nlu.address import AddressParse, parse_address
+from app.nlu.confirmation import Confirmation, confirmation
+from app.nlu.language import detect_language
+from app.nlu.negation import has_negation
+from app.nlu.opt_out import is_opt_out
+from app.nlu.schedule import day_offset, slot
+from app.nlu.text import clauses, words
+from app.security.redaction import redact
+
+logger = logging.getLogger(__name__)
+
+# Cost guard: a pasted essay is still one intent. Applied after redaction, which
+# needs the whole message to see an address.
+LLM_MESSAGE_MAX_CHARS = 1000
+# The re-attempt window (R-05): today to three days ahead. The write guard
+# checks the real calendar (IST, no Sundays); this only drops nonsense.
+MAX_DAY_OFFSET = 3
+# "Sorry, it is 411038": a pincode with at most this many other words is the
+# answer to our pincode question, not a sentence that happens to hold a number.
+PINCODE_REPLY_MAX_OTHER_WORDS = 3
+
+
+class Intent(StrEnum):
+    RESCHEDULE = "reschedule"
+    ADDRESS_CHANGE = "address_change"
+    PAY_ONLINE = "pay_online"
+    RETURN_ORDER = "return_order"
+    OPT_OUT = "opt_out"
+    CONFIRM = "confirm"
+    DENY = "deny"
+    ABUSE = "abuse"
+    OFF_TOPIC = "off_topic"
+    ASKS_DISCOUNT_OR_REFUND = "asks_discount_or_refund"
+    WANTS_HUMAN = "wants_human"
+    UNCLEAR = "unclear"
+
+
+class Source(StrEnum):
+    RULES = "rules"
+    LLM = "llm"
+    # No LLM configured, or it failed: the message is left unclear.
+    FALLBACK = "fallback"
+
+
+class MessageContext(BaseModel):
+    """What we know about the customer, so it can be redacted from their message."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    customer_name: str | None = Field(default=None, repr=False)
+    # AWB, NDR id: anything that ties the message to a shipment.
+    identifiers: tuple[str, ...] = Field(default=(), repr=False)
+
+
+class Understanding(BaseModel):
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    intent: Intent
+    source: Source
+    language: Language | None = None
+    day_offset: int | None = None
+    slot: Slot | None = None
+    address: AddressParse | None = None
+    # Set when the LLM answered (Q4: cost per conversation).
+    usage: LlmUsage | None = None
+    model: str | None = None
+    prompt_version: str | None = None
+
+
+class LlmReading(BaseModel):
+    """What the LLM must return. Field descriptions go into the JSON schema it sees."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    intent: Intent
+    day_offset: int | None = Field(
+        default=None, description="Days from today, 0 to 3; null if no such day is named."
+    )
+    slot: Slot | None = Field(default=None, description="Null if no time of day is named.")
+
+
+@dataclass(frozen=True)
+class _Signals:
+    """Everything the rules read from one message."""
+
+    language: Language | None
+    opt_out: bool
+    answer: Confirmation | None
+    address: AddressParse | None
+    pincode_reply: bool
+    # None when a clause negates them: "not tomorrow" names a day it does not want.
+    day_offset: int | None
+    slot: Slot | None
+
+
+class _State(TypedDict, total=False):
+    message: str
+    context: MessageContext
+    signals: _Signals
+    redacted: str
+    understanding: Understanding | None
+
+
+def read_locally(message: str) -> Understanding | None:
+    """The rules' decision, or None when the message needs the LLM."""
+    return _decide(_read_signals(message))
+
+
+class UnderstandingAgent:
+    def __init__(self, llm: LlmClient | None) -> None:
+        self._llm = llm
+        graph = StateGraph(_State)
+        graph.add_node("rules", self._rules)
+        graph.add_node("redact", self._redact)
+        graph.add_node("classify", self._classify)
+        graph.add_edge(START, "rules")
+        graph.add_conditional_edges("rules", _route, ["redact", END])
+        graph.add_edge("redact", "classify")
+        graph.add_edge("classify", END)
+        self._graph = graph.compile()
+
+    async def understand(
+        self, message: str, *, context: MessageContext | None = None
+    ) -> Understanding:
+        state = await self._graph.ainvoke(
+            {"message": message, "context": context or MessageContext()}
+        )
+        understanding: Understanding = state["understanding"]
+        logger.info(
+            "message understood",
+            extra={
+                "understanding_intent": understanding.intent,
+                "understanding_source": understanding.source,
+                "llm_total_tokens": understanding.usage.total_tokens if understanding.usage else 0,
+            },
+        )
+        return understanding
+
+    async def _rules(self, state: _State) -> _State:
+        signals = _read_signals(state["message"])
+        return {"signals": signals, "understanding": _decide(signals)}
+
+    async def _redact(self, state: _State) -> _State:
+        context = state["context"]
+        names = [context.customer_name] if context.customer_name else []
+        redacted = redact(state["message"], names=names, identifiers=context.identifiers)
+        return {"redacted": redacted[:LLM_MESSAGE_MAX_CHARS]}
+
+    async def _classify(self, state: _State) -> _State:
+        signals, redacted = state["signals"], state["redacted"]
+        if self._llm is None or not redacted.strip():
+            return {"understanding": _fallback(signals)}
+        try:
+            result = await self._llm.generate(
+                instructions=UNDERSTANDING_INSTRUCTIONS,
+                prompt=understanding_prompt(redacted),
+                schema=LlmReading,
+            )
+        except LlmError as error:
+            logger.warning(
+                "LLM failed; message left unclear",
+                extra={"llm_error": type(error).__name__, "llm_status": error.status},
+            )
+            return {"understanding": _fallback(signals)}
+        reading = result.output
+        llm_day = reading.day_offset
+        return {
+            "understanding": Understanding(
+                intent=reading.intent,
+                source=Source.LLM,
+                language=signals.language,
+                # The rules' reading is exact where it exists; the LLM fills the gaps.
+                day_offset=signals.day_offset
+                if signals.day_offset is not None
+                else (llm_day if llm_day is not None and 0 <= llm_day <= MAX_DAY_OFFSET else None),
+                slot=signals.slot if signals.slot is not None else reading.slot,
+                address=signals.address,
+                usage=result.usage,
+                model=result.model,
+                prompt_version=UNDERSTANDING_PROMPT_VERSION,
+            )
+        }
+
+
+def _route(state: _State) -> str:
+    return END if state.get("understanding") is not None else "redact"
+
+
+def _read_signals(message: str) -> _Signals:
+    address = parse_address(message)
+    negated = _negates_a_day_or_slot(message)
+    return _Signals(
+        language=detect_language(message),
+        opt_out=is_opt_out(message),
+        answer=confirmation(message),
+        address=address,
+        pincode_reply=address is not None and _is_pincode_reply(message, address),
+        day_offset=None if negated else day_offset(message),
+        slot=None if negated else slot(message),
+    )
+
+
+def _negates_a_day_or_slot(message: str) -> bool:
+    """A negation in a clause that names a day or a time: "not tomorrow evening".
+    "I wasn't home, come tomorrow evening" negates something else."""
+    return any(
+        has_negation(clause) and (day_offset(clause) is not None or slot(clause) is not None)
+        for clause in clauses(message)
+    )
+
+
+def _is_pincode_reply(message: str, address: AddressParse) -> bool:
+    if address.line1 is not None or address.landmark is not None:
+        return False
+    if address.pincode is None and not address.invalid_pincode:
+        return False
+    other_words = [word for word in words(message) if not any(ch.isdigit() for ch in word)]
+    return len(other_words) <= PINCODE_REPLY_MAX_OTHER_WORDS
+
+
+def _decide(signals: _Signals) -> Understanding | None:
+    def settled(intent: Intent) -> Understanding:
+        return Understanding(
+            intent=intent,
+            source=Source.RULES,
+            language=signals.language,
+            day_offset=signals.day_offset,
+            slot=signals.slot,
+            address=signals.address,
+        )
+
+    # Order matters: STOP beats everything (legal), then a bare answer to our question.
+    if signals.opt_out:
+        return settled(Intent.OPT_OUT)
+    if signals.answer is not None:
+        return settled(Intent.CONFIRM if signals.answer is Confirmation.YES else Intent.DENY)
+    address = signals.address
+    full_address = (
+        address is not None
+        and address.line1 is not None
+        and (address.pincode is not None or address.invalid_pincode)
+    )
+    if full_address or signals.pincode_reply:
+        return settled(Intent.ADDRESS_CHANGE)
+    if signals.day_offset is not None and signals.slot is not None:
+        return settled(Intent.RESCHEDULE)
+    return None
+
+
+def _fallback(signals: _Signals) -> Understanding:
+    return Understanding(
+        intent=Intent.UNCLEAR,
+        source=Source.FALLBACK,
+        language=signals.language,
+        day_offset=signals.day_offset,
+        slot=signals.slot,
+        address=signals.address,
+    )

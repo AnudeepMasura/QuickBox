@@ -1,0 +1,44 @@
+"""Smoke test against the REAL Gemini API. Opt-in: uv run pytest --run-llm-live -m llm_live
+
+Three synthetic messages (no customer data), three billed calls. Proves what the
+fakes cannot: that Gemini accepts our JSON schema and answers in it.
+"""
+
+from collections.abc import AsyncIterator
+
+import httpx2
+import pytest
+
+from app.agents.understanding import Intent, Source, UnderstandingAgent
+from app.core.config import Settings
+from app.integrations.llm.factory import build_llm_client
+
+pytestmark = [pytest.mark.integration, pytest.mark.llm_live, pytest.mark.anyio]
+
+
+@pytest.fixture
+async def live_agent(live_settings: Settings) -> AsyncIterator[UnderstandingAgent]:
+    async with httpx2.AsyncClient() as http:
+        llm = build_llm_client(live_settings, http=http)
+        if llm is None:
+            pytest.skip("GEMINI_API_KEY / LLM_MODEL not configured")
+        yield UnderstandingAgent(llm)
+
+
+@pytest.mark.parametrize(
+    ("message", "intent"),
+    [
+        ("Cash nahi tha. Online pay kar sakta hoon kya?", Intent.PAY_ONLINE),
+        ("I never ordered this. Cancel it.", Intent.RETURN_ORDER),
+        ("Discount do toh le lunga", Intent.ASKS_DISCOUNT_OR_REFUND),
+    ],
+)
+async def test_gemini_classifies_in_our_schema(
+    live_agent: UnderstandingAgent, message: str, intent: Intent
+) -> None:
+    understanding = await live_agent.understand(message)
+
+    assert understanding.source is Source.LLM
+    assert understanding.intent is intent
+    assert understanding.usage is not None
+    assert understanding.usage.total_tokens > 0

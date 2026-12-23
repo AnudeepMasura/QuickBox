@@ -1,1 +1,1 @@
-"""LangGraph agents. Reserved for Phase 5 (AI agent foundation)."""
+"""LangGraph agents. understanding: what a customer message asks for."""

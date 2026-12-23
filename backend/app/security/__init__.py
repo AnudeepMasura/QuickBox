@@ -1,1 +1,1 @@
-"""Auth, PII redaction and business-rule guards. Reserved for Phase 7."""
+"""Customer data protection: phone hashing (pii), LLM redaction; auth and rule guards later."""

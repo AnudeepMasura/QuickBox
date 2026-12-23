@@ -41,6 +41,12 @@ SETTINGS_ENV_VARS = (
     "LLM_PROVIDER",
     "GEMINI_API_KEY",
     "LLM_MODEL",
+    "LLM_TIMEOUT_SECONDS",
+    "LLM_MAX_ATTEMPTS",
+    "LANGSMITH_TRACING",
+    "LANGSMITH_TRACING_V2",
+    "LANGCHAIN_TRACING",
+    "LANGCHAIN_TRACING_V2",
     "ENABLE_EVAL_ENDPOINTS",
     "SECRET_KEY",
     "PII_HASH_KEY",
@@ -50,6 +56,13 @@ SETTINGS_ENV_VARS = (
 )
 
 
+# marker -> (opt-in flag, why it is opt-in)
+_LIVE_MARKERS = {
+    "tms_live": ("--run-tms-live", "calls the real TMS sandbox"),
+    "llm_live": ("--run-llm-live", "calls the real Gemini API (billed)"),
+}
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--run-tms-live",
@@ -57,17 +70,24 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="also run tests that call the real TMS sandbox (each run creates a throwaway tenant)",
     )
+    parser.addoption(
+        "--run-llm-live",
+        action="store_true",
+        default=False,
+        help="also run tests that call the real Gemini API (a few billed requests)",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     # Opt-in, not just a marker: `-m "not integration"` must never reach the internet,
-    # and a normal run must not spend the TMS's rate budget.
-    if config.getoption("--run-tms-live"):
-        return
-    skip = pytest.mark.skip(reason="calls the real TMS sandbox; run with --run-tms-live")
-    for item in items:
-        if "tms_live" in item.keywords:
-            item.add_marker(skip)
+    # and a normal run must not spend the TMS's rate budget or LLM credit.
+    for marker, (flag, reason) in _LIVE_MARKERS.items():
+        if config.getoption(flag):
+            continue
+        skip = pytest.mark.skip(reason=f"{reason}; run with {flag}")
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")

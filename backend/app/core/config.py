@@ -39,6 +39,9 @@ class Settings(BaseSettings):
         env_ignore_empty=True,
         # The shared .env also holds frontend/compose-only keys.
         extra="ignore",
+        # Startup errors are logged, and the input holds the database password and
+        # API keys: name the field, never quote the value.
+        hide_input_in_errors=True,
     )
 
     app_env: AppEnv = "development"
@@ -69,9 +72,21 @@ class Settings(BaseSettings):
     no_reply_reminder_after_minutes: int = Field(default=30, ge=1)
     no_reply_hand_off_after_minutes: int = Field(default=30, ge=1)
 
+    # LLM (Phase 5). Without a key the agent runs on its rules alone.
     llm_provider: Literal["gemini"] = "gemini"
     gemini_api_key: SecretStr | None = None
+    # Required with a key. No default: model ids are renamed every few months.
     llm_model: str | None = None
+    # A customer is waiting in the chat: fail fast and retry once.
+    llm_timeout_seconds: float = Field(default=10.0, gt=0)
+    llm_max_attempts: int = Field(default=2, ge=1)
+    # LangSmith, LangGraph's tracing service, reads these from the environment and
+    # would receive every graph state, customer messages included. Declared only
+    # so that turning one on fails at startup.
+    langsmith_tracing: bool = False
+    langsmith_tracing_v2: bool = False
+    langchain_tracing: bool = False
+    langchain_tracing_v2: bool = False
 
     # Evaluator endpoints expose internal state; opt-in only (Phase 10).
     enable_eval_endpoints: bool = False
@@ -97,6 +112,27 @@ class Settings(BaseSettings):
         if self.tms_low_priority_requests_per_minute > self.tms_requests_per_minute:
             raise ValueError(
                 "TMS_LOW_PRIORITY_REQUESTS_PER_MINUTE cannot exceed TMS_REQUESTS_PER_MINUTE"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _llm_key_needs_a_model(self) -> "Settings":
+        if self.gemini_api_key is not None and not self.llm_model:
+            raise ValueError("LLM_MODEL is required when GEMINI_API_KEY is set")
+        return self
+
+    @model_validator(mode="after")
+    def _no_third_party_tracing(self) -> "Settings":
+        if any(
+            (
+                self.langsmith_tracing,
+                self.langsmith_tracing_v2,
+                self.langchain_tracing,
+                self.langchain_tracing_v2,
+            )
+        ):
+            raise ValueError(
+                "LangSmith tracing must stay off: it would send customer messages to a third party"
             )
         return self
 
