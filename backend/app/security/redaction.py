@@ -19,7 +19,7 @@ from app.nlu.address import (
     has_landmark_cue,
     parse_address,
 )
-from app.nlu.text import PHONE_NUMBER, has_phrase, normalize, tidy
+from app.nlu.text import PHONE_DIGITS, PHONE_NUMBER, has_phrase, normalize, tidy
 
 PHONE = "[PHONE]"
 ADDRESS = "[ADDRESS]"
@@ -41,11 +41,16 @@ _PLACEHOLDER = re.compile("|".join(re.escape(p) for p in _OUR_PLACEHOLDERS))
 _PLACEHOLDER_OR_BRACKET = re.compile(rf"{_PLACEHOLDER.pattern}|[\[\]]")
 _ROUND_BRACKET = {"[": "(", "]": ")"}
 
-# handle@provider: an e-mail when the provider part has a dot, else a UPI id
-# ("name@okaxis"). No length limit: customers ignore RFC limits, and a limit lets a
-# long handle through. The lookbehind lets a match start only where a run of handle
-# characters starts, which keeps the scan linear on long words.
-_HANDLE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*")
+# handle@provider (an e-mail when the provider part has a dot, else a UPI id such as
+# "name@okaxis") or a phone number, in ONE pass: either can hold or end inside the
+# other ("rk-9876543210@okaxis", "98 76 54 32 10@ybl", "me@98 76 54 32 10"), so two
+# passes in either order split one of them. The regex takes the whole token from its
+# leftmost start. No length limit: customers ignore RFC limits, and a limit lets a
+# long handle through. Linear: lookbehinds let a match start only where a run starts,
+# and a failed handle on a long digit run is followed by a phone match over all of it.
+_HANDLE_LOCAL = rf"(?:(?<!\w){PHONE_DIGITS}|(?<![\w.+-])[\w.+-]+)"
+_HANDLE_PROVIDER = rf"(?:{PHONE_DIGITS}(?![\w.])|[\w-]+(?:\.[\w-]+)*)"
+_PHONE_OR_HANDLE = re.compile(rf"{_HANDLE_LOCAL}@{_HANDLE_PROVIDER}|{PHONE_NUMBER.pattern}")
 # House numbers: "B-14", "#42", "12/4". A date written 12/4 also matches; it is
 # withheld from the LLM too (fail closed), and the customer's read-back corrects it.
 # Spaces were collapsed by tidy(), so " ?" is enough around the slash.
@@ -150,10 +155,8 @@ _STRUCTURE_WORDS = (
 def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] = ()) -> str:
     """`names`: the customer's name as the TMS has it. `identifiers`: AWB, NDR id."""
     text = _PLACEHOLDER_OR_BRACKET.sub(_round_bracket, tidy(text))
-    # First of all: a handle may hold a phone number or the name
-    # ("rk.sharma-9876543210@okaxis"), and must go whole.
-    text = _HANDLE.sub(_handle_placeholder, text)
-    text = PHONE_NUMBER.sub(PHONE, text)
+    # First of all: a handle may hold the name ("rk.sharma@okaxis") and must go whole.
+    text = _PHONE_OR_HANDLE.sub(_phone_or_handle_placeholder, text)
 
     parsed = parse_address(text)
     if parsed is not None:
@@ -173,8 +176,11 @@ def _round_bracket(match: re.Match[str]) -> str:
     return _ROUND_BRACKET.get(match.group(), match.group())
 
 
-def _handle_placeholder(match: re.Match[str]) -> str:
-    return EMAIL if "." in match.group().partition("@")[2] else UPI_ID
+def _phone_or_handle_placeholder(match: re.Match[str]) -> str:
+    _, at, provider = match.group().partition("@")
+    if not at:
+        return PHONE
+    return EMAIL if "." in provider else UPI_ID
 
 
 def _name_variants(names: Iterable[str]) -> list[str]:

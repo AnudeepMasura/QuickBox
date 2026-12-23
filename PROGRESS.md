@@ -698,6 +698,26 @@ Mutation checks: 2 of 2 caught. **Result:** 672 passed (568 unit + 104 integrati
 4 skipped (opt-in live tests); ruff clean; `alembic check` clean; rules eval unchanged on
 all 28 metrics.
 
+### Follow-up: fourth security review (of `fc13e08`, 2026-12-23)
+
+One finding, a regression from the third fix, **reproduced first**: with handles redacted
+before phone numbers, a phone number written with spaces lost its last group to a handle
+("98 76 54 32 10@ybl" became `98 76 54 32 [UPI_ID]`), and "me@98 76 54 32 10" kept 8 of
+its 10 digits. Root cause: a phone number can sit inside a handle and a handle can end
+inside a spaced phone number, so two passes in either order split one of them.
+
+| Fix | Tests (red first) |
+|---|---|
+| Handles and phone numbers redacted in **one regex pass** (a handle's local part or provider may be a spaced phone number; plain phones are the last alternative), so the whole token is taken from its leftmost start. `PHONE_DIGITS` is shared with `PHONE_NUMBER` | handle test (+3); hostile timing cases for spaced, spaced-then-@ and hyphenated digit runs (+3) |
+
+Mutation checks: 5 of 5 caught (two passes in either order, no phone as local part, no
+phone as provider, plain phones in a second pass). The last proves the timing tests
+matter: with plain phones outside the combined regex, a failed handle match rescans a
+long digit run from every position (quadratic) and the three timing cases fail.
+
+**Result:** 678 passed (574 unit + 104 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
+
 ### Next phase
 
 Phase 6: Conversation workflows. **Waiting for approval.**

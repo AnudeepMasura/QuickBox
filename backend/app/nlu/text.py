@@ -18,7 +18,8 @@ _LINE_BREAKS = re.compile(r" ?\n[ \n]*")
 # Ten or more digits, single spaces or hyphens allowed between them ("+91 98765
 # 43210"): an Indian mobile or landline with its code. Shorter runs are pincodes,
 # amounts or house numbers.
-PHONE_NUMBER = re.compile(r"(?<!\w)\+?\d(?:[ -]?\d){9,}(?!\w)")
+PHONE_DIGITS = r"\+?\d(?:[ -]?\d){9,}"
+PHONE_NUMBER = re.compile(rf"(?<!\w){PHONE_DIGITS}(?!\w)")
 
 
 def tidy(text: str) -> str:

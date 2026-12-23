@@ -61,21 +61,22 @@ Everything the LLM sees has been through `redact()`, in this order:
 
 1. A customer's square brackets become round ones, so the only `[X]` tokens in the
    output are our exact placeholders (customer text cannot pass for one).
-2. `handle@provider`, whole and of any length: an e-mail (`[EMAIL]`) when the provider has
-   a dot, else a UPI id (`[UPI_ID]`, "name@okaxis"). First, since a handle may hold a phone
-   number or the name ("rk.sharma-9876543210@okaxis").
-3. Phone numbers (10+ digits) → `[PHONE]`.
-4. The parsed address: line1 parts → `[ADDRESS]`, landmark → `[LANDMARK]`.
-5. Known values: AWB / NDR id → `[ID]`; the customer's name (whole and each part of 3+
+2. Handles and phone numbers, **in one pass**: `handle@provider`, whole and of any length,
+   becomes an e-mail (`[EMAIL]`) when the provider has a dot, else a UPI id (`[UPI_ID]`,
+   "name@okaxis"); 10+ digits (spaces or hyphens allowed) become `[PHONE]`. One pass,
+   because each can hold or end inside the other ("rk.sharma-9876543210@okaxis",
+   "98 76 54 32 10@ybl", "me@98 76 54 32 10"): two passes in either order split one.
+3. The parsed address: line1 parts → `[ADDRESS]`, landmark → `[LANDMARK]`.
+4. Known values: AWB / NDR id → `[ID]`; the customer's name (whole and each part of 3+
    letters, matched in any Unicode form) → `[NAME]`.
-6. Wider net for what the parser could not see, clause by clause → `[ADDRESS]`:
+5. Wider net for what the parser could not see, clause by clause → `[ADDRESS]`:
    a locality word (nagar, colony, apartment, sector, नगर, தெரு …); a word ending in a
    locality suffix (Tulsinagar, "…halli", "…palya", "…puram", नगर, புரம் …); a named
    street ("Church Street", "Lake Road", but not "on the road"); a house number written
    "B-14", "#42" or "12/4"; a landmark cue (near, opp., ke paas, के पास …) anywhere; a
    structure word next to a digit (flat 9, house 12). An abbreviation's full stop ("Opp.
    City Mall") does not end a clause. Our own placeholders never count as a sign.
-7. Pincode-sized numbers → `[PINCODE]`: 5 to 7 digits (a pincode, or one mistyped by a
+6. Pincode-sized numbers → `[PINCODE]`: 5 to 7 digits (a pincode, or one mistyped by a
    digit), even glued to letters or a hyphen ("Nashik-411038", "pincode4110388"). Any other
    run of 3+ digits → `[NUMBER]`.
 

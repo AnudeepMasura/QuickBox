@@ -182,8 +182,21 @@ def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
         "a@" * 10000,
         "a" * 20000 + "@okaxis",
         "a." * 10000,
+        "1 " * 10000,
+        "1 " * 10000 + "@",
+        "1-" * 10000 + "x",
     ],
-    ids=["whitespace-run", "long-word", "many-sentences", "many-at-signs", "long-handle", "dots"],
+    ids=[
+        "whitespace-run",
+        "long-word",
+        "many-sentences",
+        "many-at-signs",
+        "long-handle",
+        "dots",
+        "spaced-digits",
+        "spaced-digits-then-at",
+        "hyphenated-digits",
+    ],
 )
 def test_hostile_input_stays_fast(text: str) -> None:
     started = time.perf_counter()
@@ -218,6 +231,10 @@ def test_a_pincode_glued_to_letters_or_a_hyphen_is_still_a_pincode(text: str) ->
         # ... or a phone number: the handle must go before phone numbers too.
         ("Pay to rk.sharma-9876543210@okaxis", "Pay to [UPI_ID]"),
         ("Mail sharma.9876543210@example.com", "Mail [EMAIL]"),
+        # ... or a phone number written with spaces, on either side of the @.
+        ("Pay to 98 76 54 32 10@ybl", "Pay to [UPI_ID]"),
+        ("Pay me@98 76 54 32 10", "Pay [UPI_ID]"),
+        ("Pay to 98765 43210@ybl", "Pay to [UPI_ID]"),
     ],
 )
 def test_a_handle_holding_the_name_is_redacted_whole(text: str, expected: str) -> None:
