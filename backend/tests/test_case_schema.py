@@ -44,6 +44,20 @@ def test_attempt_number_starts_at_one() -> None:
         make_new_case(attempt_no=0)
 
 
+@pytest.mark.parametrize("field", ["attempt_no", "cod_amount_inr"])
+def test_integers_must_fit_a_postgres_integer_column(field: str) -> None:
+    # Fail here with a clean validation error, not later as a database error.
+    with pytest.raises(ValidationError, match=field):
+        make_new_case(**{field: 2**31})
+
+
+@pytest.mark.parametrize("field", ["brand", "courier_remark", "city", "customer_name"])
+def test_text_with_nul_characters_is_rejected(field: str) -> None:
+    # PostgreSQL text cannot store NUL; the INSERT would fail with a driver error.
+    with pytest.raises(ValidationError, match=field):
+        make_new_case(**{field: "abc\x00def"})
+
+
 def test_customer_name_is_hidden_from_repr() -> None:
     case = make_new_case(customer_name="Synthetic Person")
 

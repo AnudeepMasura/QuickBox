@@ -283,6 +283,27 @@ endpoint returning cases would expose customer names.
   (newer base image / digest pin).
 - Q1–Q5 from Phase 1 still open (Q3 "rescued" definition proposed in docs/05).
 
+### Follow-up: security review of the Phase 2 commit (2026-12-23)
+
+An automated review flagged customer data reaching logs through database errors.
+**Reproduced before fixing** (real Postgres, synthetic name): a logged traceback
+contained the name twice, in SQLAlchemy's `[parameters: …]` and in Postgres'
+`DETAIL: Failing row contains (…)` / `Key (…)=(…)` from the chained driver exception.
+`hide_parameters=True` alone removed the first but **not** the DETAIL line.
+
+| Fix | Test (red first) |
+|---|---|
+| Log formatters redact every SQLAlchemy/asyncpg exception in a traceback chain (class, frames and `sqlstate`/`table_name`/`constraint_name` kept) | `test_logging.py` (JSON + console), `integration/test_log_redaction.py` |
+| Console formatter ignores a traceback cached on the record by another (non-redacting) formatter | `test_console_formatter_ignores_traceback_cached_by_another_formatter` (proved: leaks without the fix) |
+| Engine `hide_parameters=True`; integration tests share `ENGINE_OPTIONS` with the app | `test_database.py`, integration assertion `"[parameters:" not in` |
+| Duplicate re-attempt detected via the driver's `constraint_name`, not message text | existing repository test |
+| `NewCase`: integers ≤ 2³¹−1, no NUL characters | `test_case_schema.py` (6 cases) |
+
+Reviewer's suggestion to raise the domain error `from None` was **not** taken: with the
+formatter redacting database text, the chained cause is safe and keeps the debugging trail.
+
+**Result:** 115 passed (81 unit + 34 integration), ruff clean, `alembic check` clean.
+
 ### Next phase
 
 Phase 3: TMS integration (starts by observing the real write-endpoint responses on our

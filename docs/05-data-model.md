@@ -96,8 +96,17 @@ Not enforceable in the schema (code must do it, later phases): "exactly one remi
 | Message text | Yes | The desk must see every conversation (R-30). Never logged; redacted before any LLM call (Phase 5). |
 
 Code-level guards: the `NewCase` input model forbids unknown fields (a raw `customer_phone`
-can't slip in), hides the name and hash from `repr`, and never echoes a rejected value in
-validation errors (`hide_input_in_errors`).
+can't slip in), hides the name and hash from `repr`, never echoes a rejected value in
+validation errors (`hide_input_in_errors`), and rejects values a Postgres column can't
+hold (NUL characters, integers beyond 32 bits) before they become driver errors.
+
+**Database errors in logs.** Postgres error DETAIL lines quote row values
+("Failing row contains (…)", "Key (x)=(…) already exists"), and SQLAlchemy appends the
+bound parameters. Two layers stop them reaching logs: the engine runs with
+`hide_parameters=True`, and the log formatters (`app/core/logging.py`) replace the
+message of every SQLAlchemy/asyncpg exception in a traceback chain with its class and
+schema-level fields (`sqlstate`, `table_name`, `constraint_name`). Covered by
+`tests/test_logging.py` and `tests/integration/test_log_redaction.py` (real Postgres).
 
 **`PII_HASH_KEY` must never be rotated without re-hashing.** A new key makes every stored
 hash unrecognisable, and opted-out customers would be messaged again.

@@ -8,6 +8,7 @@ Each test then runs inside one transaction that is rolled back at the end.
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic import command
@@ -19,6 +20,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.core.config import Settings
+from app.core.database import DB_CONNECT_TIMEOUT_SECONDS, ENGINE_OPTIONS
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
@@ -33,12 +35,16 @@ def live_settings() -> Settings:
 
 
 def make_schema_engine(settings: Settings, schema: str | None = None) -> AsyncEngine:
-    # NullPool: no connection outlives the test that opened it.
-    connect_args = {"server_settings": {"search_path": schema}} if schema else {}
+    # Same options as the app's engine (e.g. hidden bound parameters), plus
+    # NullPool so no connection outlives the test that opened it.
+    connect_args: dict[str, Any] = {"timeout": DB_CONNECT_TIMEOUT_SECONDS}
+    if schema:
+        connect_args["server_settings"] = {"search_path": schema}
     return create_async_engine(
         settings.database_url.get_secret_value(),
         poolclass=NullPool,
         connect_args=connect_args,
+        **ENGINE_OPTIONS,
     )
 
 

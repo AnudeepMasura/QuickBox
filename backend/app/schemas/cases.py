@@ -4,9 +4,9 @@ NDR ingestion (Phase 4) builds this from the TMS payload *after* hashing the
 phone; the raw phone and the address never reach this model.
 """
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
-from app.models.base import PHONE_HASH_PATTERN
+from app.models.base import PHONE_HASH_PATTERN, POSTGRES_INT_MAX
 from app.models.case import (
     BRAND_MAX_LENGTH,
     CITY_MAX_LENGTH,
@@ -32,11 +32,19 @@ class NewCase(BaseModel):
     brand: str = Field(min_length=1, max_length=BRAND_MAX_LENGTH)
     reason_code: ReasonCode
     courier_remark: str = Field(max_length=REMARK_MAX_LENGTH)
-    attempt_no: int = Field(ge=1)
+    attempt_no: int = Field(ge=1, le=POSTGRES_INT_MAX)
     attempted_at: AwareDatetime
     payment_mode: str = Field(min_length=1, max_length=PAYMENT_MODE_MAX_LENGTH)
-    cod_amount_inr: int = Field(ge=0)
+    cod_amount_inr: int = Field(ge=0, le=POSTGRES_INT_MAX)
     city: str = Field(min_length=1, max_length=CITY_MAX_LENGTH)
     preferred_language: Language | None
     customer_name: str = Field(min_length=1, max_length=CUSTOMER_NAME_MAX_LENGTH, repr=False)
     customer_phone_hash: str = Field(pattern=PHONE_HASH_PATTERN, repr=False)
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _reject_nul_characters(cls, value: object) -> object:
+        # PostgreSQL text cannot hold NUL; fail here, not as a driver error at INSERT.
+        if isinstance(value, str) and "\x00" in value:
+            raise ValueError("must not contain NUL characters")
+        return value

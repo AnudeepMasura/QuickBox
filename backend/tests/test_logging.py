@@ -2,7 +2,13 @@ import json
 import logging
 import sys
 
+import pytest
+from asyncpg.exceptions import CheckViolationError
+from sqlalchemy.exc import IntegrityError
+
 from app.core.logging import ConsoleFormatter, JsonFormatter, request_id_var
+
+SYNTHETIC_NAME = "Synthetic Person Zeta"
 
 
 def _record(msg: str = "hello", **extra: object) -> logging.LogRecord:
@@ -52,6 +58,75 @@ def test_renders_exception_traceback() -> None:
     payload = json.loads(JsonFormatter().format(record))
 
     assert "ValueError: boom" in payload["exception"]
+
+
+def _database_error_record() -> logging.LogRecord:
+    """The chain SQLAlchemy builds over asyncpg: driver error -> IntegrityError.
+
+    Both layers quote row values: Postgres' DETAIL text in the driver error and
+    SQLAlchemy's "[parameters: ...]" line.
+    """
+    try:
+        try:
+            raise CheckViolationError(f"Failing row contains ({SYNTHETIC_NAME}, 0).")
+        except CheckViolationError as driver_error:
+            raise IntegrityError(
+                "INSERT INTO ndr_cases (customer_name, attempt_no) VALUES ($1, $2)",
+                (SYNTHETIC_NAME, 0),
+                driver_error,
+            ) from driver_error
+    except IntegrityError:
+        record = _record("unhandled error")
+        record.exc_info = sys.exc_info()
+    return record
+
+
+@pytest.mark.parametrize(
+    "formatter",
+    [JsonFormatter(), ConsoleFormatter("%(message)s")],
+    ids=["json", "console"],
+)
+def test_database_error_details_are_redacted_but_stay_debuggable(
+    formatter: logging.Formatter,
+) -> None:
+    rendered = formatter.format(_database_error_record())
+
+    assert SYNTHETIC_NAME not in rendered
+    assert "Traceback (most recent call last)" in rendered
+    assert "sqlalchemy.exc.IntegrityError" in rendered
+    assert "asyncpg.exceptions.CheckViolationError" in rendered
+    assert "sqlstate=23514" in rendered
+
+
+def test_console_formatter_ignores_traceback_cached_by_another_formatter() -> None:
+    # logging caches the rendered traceback on the record (exc_text); a plain
+    # formatter on another handler may have filled it with unredacted text.
+    record = _database_error_record()
+    logging.Formatter().format(record)
+    assert record.exc_text is not None
+    assert SYNTHETIC_NAME in record.exc_text
+
+    rendered = ConsoleFormatter("%(message)s").format(record)
+
+    assert SYNTHETIC_NAME not in rendered
+
+
+def test_chained_non_database_exceptions_keep_their_messages() -> None:
+    try:
+        try:
+            raise KeyError("missing-key")
+        except KeyError as error:
+            raise ValueError("wrapped") from error
+    except ValueError:
+        record = _record("failed")
+        record.exc_info = sys.exc_info()
+
+    rendered = json.loads(JsonFormatter().format(record))["exception"]
+
+    assert "KeyError: 'missing-key'" in rendered
+    assert "direct cause of the following exception" in rendered
+    assert "ValueError: wrapped" in rendered
+    assert rendered.index("KeyError") < rendered.index("ValueError")
 
 
 def test_console_formatter_appends_extra_fields_as_key_values() -> None:

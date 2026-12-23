@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import violated_constraint
 from app.models import TmsAction
 from app.models.enums import TmsActionStatus, TmsActionType
 from app.models.tms_action import LIVE_REATTEMPT_INDEX
@@ -57,7 +58,8 @@ class TmsActionRepository:
             async with self._session.begin_nested():
                 created = (await self._session.scalars(statement)).one_or_none()
         except IntegrityError as error:
-            if LIVE_REATTEMPT_INDEX in str(error.orig):
+            # Chaining is safe: the log formatter redacts database error text.
+            if violated_constraint(error) == LIVE_REATTEMPT_INDEX:
                 raise DuplicateReattemptError(
                     "case already has a pending or successful re-attempt"
                 ) from error

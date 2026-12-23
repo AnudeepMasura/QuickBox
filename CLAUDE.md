@@ -164,6 +164,10 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
   Use synthetic data in tests.
 - Logs: never log request bodies, query strings, secrets or PII. The access log
   records method, path, status and duration only.
+- Database errors quote row values (Postgres DETAIL, SQLAlchemy parameters). Our
+  log formatters redact them in tracebacks and the engine hides bound parameters,
+  so log them **only** via `logger.exception(...)` / `exc_info=True`. Never put
+  `str(error)` of a database exception into a log message or an API response.
 - Health and error responses carry no hostnames, connection strings or exception text.
 - CORS allows only `FRONTEND_URL`. API docs are disabled in production.
 - `ENABLE_EVAL_ENDPOINTS` stays `false` unless the evaluation harness is running.

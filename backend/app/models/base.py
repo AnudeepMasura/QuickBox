@@ -22,6 +22,9 @@ NAMING_CONVENTION = {
 # Leaves room to add enum values later without widening the column.
 ENUM_COLUMN_LENGTH = 32
 
+# PostgreSQL INTEGER is 32-bit signed; larger values fail inside the driver.
+POSTGRES_INT_MAX = 2**31 - 1
+
 # A hex HMAC-SHA256 digest (app.security.pii.hash_phone). Enforced in Pydantic
 # and in the database, so a raw phone number can never land in these columns.
 PHONE_HASH_LENGTH = 64
