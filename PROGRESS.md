@@ -756,6 +756,29 @@ case to 10,000.
 **Result:** 690 passed (586 unit + 104 integration), 4 skipped (opt-in live tests); ruff
 clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
 
+### Follow-up: seventh security review (of `e2b668f`, 2026-12-23)
+
+Three findings, one cause, all **reproduced first**: a `.`, `-` or `+` after a handle still
+joined an address word to it ("ravi@okaxis.Flat 9 Rose Garden" became
+`[EMAIL] 9 Rose Garden`, sent to the LLM), and a zero-width space or a Hindi vowel sign
+next to the `@` stopped the handle matching at all ("ravi\u200b@okaxis" went out whole).
+
+**Root cause, after seven rounds on this function:** address signs were looked for
+*after* handles were removed, so every handle pattern that read too much erased the
+evidence the agent withholds on. **Structural fix:** every address sign (parsed address,
+wider net, pincodes) becomes a placeholder first, and no handle step can remove a
+placeholder (the precise pattern only reads handle characters and `[PHONE]`; a new
+backstop for unreadable handles stops at brackets). `normalize()` now treats `@` and `+`
+as separators so glued words are seen; the customer's own name is ignored by the address
+net so a "Nagar" surname is not an address (this guard passed before and after).
+
+Mutation checks: 6 of 6 caught (old order, pincodes after handles, no backstop, a backstop
+that swallows brackets, the name counted as a sign, `normalize()` without `@`/`+`).
+
+**Result:** 702 passed (598 unit + 104 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean; rules eval unchanged on all 28 metrics (the `normalize()`
+change touches every rule).
+
 ### Next phase
 
 Phase 6: Conversation workflows. **Waiting for approval.**

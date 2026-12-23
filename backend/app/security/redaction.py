@@ -6,13 +6,14 @@ personal becomes a placeholder. The rules err towards removing too much: a
 lost word costs a little accuracy, a leaked address breaks the law.
 
 Order matters: phone numbers go first (their digit groups look like pincodes),
-then e-mails and UPI ids (whole, even with a phone number or the name inside),
-then the parsed address, then wider nets for what the parser
-could not see.
+then every address sign (the parsed address, wider nets for what the parser
+could not see, pincode-sized numbers), then e-mails and UPI ids (whole, even
+with a phone number or the name inside), then names. No step removes a
+placeholder an earlier step wrote.
 """
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from app.nlu.address import (
     LINE1_SEPARATOR,
@@ -50,6 +51,10 @@ _ROUND_BRACKET = {"[": "(", "]": ")"}
 # starts only where a run of handle text starts ("]" ends a [PHONE]).
 _HANDLE_UNIT = rf"(?:{re.escape(PHONE)}|[\w.+-])"
 _HANDLE = re.compile(rf"(?<![\w.+\-\]]){_HANDLE_UNIT}+@{_HANDLE_UNIT}+")
+# Backstop for a handle the pattern above cannot read (a zero-width space, a Hindi
+# vowel sign next to the @): any run without spaces or brackets holding an @ between
+# two characters. Brackets end the run, so it never swallows one of our placeholders.
+_ANY_HANDLE = re.compile(r"(?<![^\s\[\]])[^\s\[\]]*[^\s@\[\]]@[^\s@\[\]][^\s\[\]]*")
 # Sentence punctuation after a handle is not part of its provider ("ravi@okaxis.").
 _TRAILING_PUNCTUATION = ".,;:!?)\"'"
 # House numbers: "B-14", "#42", "12/4". A date written 12/4 also matches; it is
@@ -155,22 +160,27 @@ _STRUCTURE_WORDS = (
 
 def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] = ()) -> str:
     """`names`: the customer's name as the TMS has it. `identifiers`: AWB, NDR id."""
+    name_variants = _name_variants(names)
     text = _PLACEHOLDER_OR_BRACKET.sub(_round_bracket, tidy(text))
     text = PHONE_NUMBER.sub(PHONE, text)
-    # Before the address and names: a handle may hold the name ("rk.sharma@okaxis").
-    text = _HANDLE.sub(_handle_placeholder, text)
+    text = _replace_whole(text, identifiers, IDENTIFIER)
 
+    # Every address sign becomes a placeholder before any handle is touched, and no
+    # later step removes a placeholder: a handle pattern that reads too much can
+    # then only swallow words, never the sign that makes the agent withhold.
     parsed = parse_address(text)
     if parsed is not None:
         if parsed.landmark:
             text = _replace_whole(text, [parsed.landmark], LANDMARK)
         if parsed.line1:
             text = _replace_whole(text, parsed.line1.split(LINE1_SEPARATOR), ADDRESS)
-
-    text = _replace_whole(text, identifiers, IDENTIFIER)
-    text = _replace_whole(text, _name_variants(names), NAME)
-    text = _redact_address_clauses(text)
+    text = _redact_address_clauses(text, ignore=name_variants)
     text = _PINCODE_LIKE.sub(PINCODE, text)
+
+    # Handles before names: a handle may hold the name ("rk.sharma@okaxis").
+    text = _HANDLE.sub(_handle_placeholder, text)
+    text = _ANY_HANDLE.sub(_handle_placeholder, text)
+    text = _replace_whole(text, name_variants, NAME)
     return _LONG_NUMBER.sub(NUMBER, text)
 
 
@@ -202,10 +212,12 @@ def _replace_whole(text: str, values: Iterable[str], placeholder: str) -> str:
     return text
 
 
-def _redact_address_clauses(text: str) -> str:
+def _redact_address_clauses(text: str, *, ignore: Sequence[str] = ()) -> str:
     pieces = _CLAUSE_BREAK.split(text)
     for index in range(0, len(pieces), 2):  # odd indexes are the delimiters
-        if looks_like_address(pieces[index]):
+        # The customer's own name is no address sign ("Nagar" is also a surname).
+        probe = _replace_whole(pieces[index], ignore, " ") if ignore else pieces[index]
+        if looks_like_address(probe):
             lead = pieces[index][: len(pieces[index]) - len(pieces[index].lstrip())]
             pieces[index] = f"{lead}{ADDRESS}"
     return "".join(pieces)

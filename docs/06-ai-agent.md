@@ -61,27 +61,32 @@ Everything the LLM sees has been through `redact()`, in this order:
 
 1. A customer's square brackets become round ones, so the only `[X]` tokens in the
    output are our exact placeholders (customer text cannot pass for one).
-2. Phone numbers (10+ digits, spaces or hyphens allowed) → `[PHONE]`. Then e-mails and
-   UPI ids, whole: handle characters (letters, digits, `. + -`) on both sides of an `@`,
-   where an already redacted `[PHONE]` counts as handle text. `[EMAIL]` when the provider
-   has a dot, else `[UPI_ID]` ("name@okaxis"). A spaced phone number spans words but a
-   handle never does, so nothing can split a handle ("rk-98765 43210@ybl" is
-   `rk-[PHONE]@ybl` by then); and a comma ends it, so it never swallows the next clause
-   ("ravi@okaxis,Flat 9" keeps its address sign). Before names, since a handle may hold
-   the name ("rk.sharma@okaxis").
-3. The parsed address: line1 parts → `[ADDRESS]`, landmark → `[LANDMARK]`.
-4. Known values: AWB / NDR id → `[ID]`; the customer's name (whole and each part of 3+
-   letters, matched in any Unicode form) → `[NAME]`.
-5. Wider net for what the parser could not see, clause by clause → `[ADDRESS]`:
-   a locality word (nagar, colony, apartment, sector, नगर, தெரு …); a word ending in a
-   locality suffix (Tulsinagar, "…halli", "…palya", "…puram", नगर, புரம் …); a named
-   street ("Church Street", "Lake Road", but not "on the road"); a house number written
-   "B-14", "#42" or "12/4"; a landmark cue (near, opp., ke paas, के पास …) anywhere; a
-   structure word next to a digit (flat 9, house 12). An abbreviation's full stop ("Opp.
-   City Mall") does not end a clause. Our own placeholders never count as a sign.
-6. Pincode-sized numbers → `[PINCODE]`: 5 to 7 digits (a pincode, or one mistyped by a
-   digit), even glued to letters or a hyphen ("Nashik-411038", "pincode4110388"). Any other
-   run of 3+ digits → `[NUMBER]`.
+2. Phone numbers (10+ digits, spaces or hyphens allowed) → `[PHONE]`; known AWB / NDR
+   ids → `[ID]`.
+3. **Every address sign, before anything else can touch it:**
+   - the parsed address: line1 parts → `[ADDRESS]`, landmark → `[LANDMARK]`;
+   - a wider net for what the parser could not see, clause by clause → `[ADDRESS]`:
+     a locality word (nagar, colony, apartment, sector, नगर, தெரு …); a word ending in a
+     locality suffix (Tulsinagar, "…halli", "…palya", "…puram", नगर, புரம் …); a named
+     street ("Church Street", "Lake Road", but not "on the road"); a house number written
+     "B-14", "#42" or "12/4"; a landmark cue (near, opp., ke paas, के पास …) anywhere; a
+     structure word next to a digit (flat 9, house 12). An abbreviation's full stop ("Opp.
+     City Mall") does not end a clause; "@" and "+" separate words, so a word glued to a
+     handle ("ravi@okaxis+Flat 9") is still seen. The customer's own name does not count
+     ("Nagar" is also a surname), nor do our placeholders;
+   - pincode-sized numbers → `[PINCODE]`: 5 to 7 digits (a pincode, or one mistyped by a
+     digit), even glued to letters, a hyphen or a handle ("Nashik-411038", "pincode4110388").
+4. E-mails and UPI ids, whole: handle characters (letters, digits, `. + -`) on both sides of
+   an `@`, where an already redacted `[PHONE]` counts as handle text ("rk-98765 43210@ybl" is
+   `rk-[PHONE]@ybl` by then). `[EMAIL]` when the provider has a dot, else `[UPI_ID]`. Then a
+   backstop for handles the pattern cannot read (a zero-width space, a Hindi vowel sign
+   next to the `@`): any run without spaces or brackets that holds an `@` between two
+   characters. Brackets end that run, so **no handle step ever removes a placeholder**:
+   a handle rule that reads too much can swallow words, never the address sign that
+   makes the agent withhold the message.
+5. The customer's name (whole and each part of 3+ letters, in any Unicode form) → `[NAME]`.
+   After handles, since a handle may hold the name ("rk.sharma@okaxis").
+6. Any other run of 3+ digits → `[NUMBER]`.
 
 It errs towards removing too much: a lost word costs some accuracy, a leaked address
 breaks R-24. And since any `[ADDRESS]`, `[LANDMARK]` or `[PINCODE]` withholds the whole

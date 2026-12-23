@@ -7,7 +7,8 @@ import unicodedata
 # Typographic forms (phone keyboards insert them) as escapes: \u2019 right quote,
 # \u201c/\u201d double quotes, \u2013/\u2014 dashes, \u2026 ellipsis, \u0964 danda.
 _APOSTROPHES = re.compile("['\u2019`]")
-_PUNCTUATION = re.compile('[.,!?;:\u0964|"\u201c\u201d()\\[\\]{}\\-\u2013\u2014\u2026/\\\\*~_]')
+# "@" and "+" too: a word glued to an e-mail or UPI id ("ravi@okaxis+Flat") stays visible.
+_PUNCTUATION = re.compile('[.,!?;:@+\u0964|"\u201c\u201d()\\[\\]{}\\-\u2013\u2014\u2026/\\\\*~_]')
 _SPACES = re.compile(r"\s+")
 _CLAUSE_BREAK = re.compile("[,.!?;\n\u0964]")
 _HORIZONTAL_SPACES = re.compile(r"[^\S\n]+")

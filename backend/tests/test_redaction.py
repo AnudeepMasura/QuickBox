@@ -270,15 +270,56 @@ def test_customer_brackets_cannot_pass_for_our_placeholders() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        # A comma with no space is still a clause break: the handle must stop there,
-        # or it swallows the address sign, and the agent then sends the rest of the
-        # address to the LLM. With the sign kept, the agent withholds the message.
+        # Text glued to a handle by a comma, a full stop, a hyphen or a plus: the
+        # handle must never swallow the address sign there, or the agent sends the
+        # rest of the address to the LLM. With the sign kept, it withholds the message.
         "Pay ravi@okaxis,Flat 9 Rose Garden",
         "B-14,ravi@okaxis Lotus Park",
+        "Pay ravi@okaxis.Flat 9 Rose Garden",
+        "Pay ravi@okaxis-B-14 Lotus Park",
+        "B-14.ravi@okaxis Lotus Park",
+        "Pay ravi@okaxis+Flat 9 Rose Garden",
     ],
 )
 def test_a_handle_never_swallows_an_address_sign(text: str) -> None:
     redacted = redact(text)
 
     assert "[ADDRESS]" in redacted
-    assert "[UPI_ID]" in redacted
+    assert "ravi" not in redacted
+    assert "okaxis" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("text", "private"),
+    [
+        # Characters the handle pattern does not know still leave no handle behind.
+        ("Pay ravi\u200b@okaxis", "ravi"),
+        ("Pay \u0930\u093e\u092e\u0942@okaxis", "\u0930\u093e\u092e"),
+    ],
+)
+def test_a_handle_the_pattern_cannot_read_is_still_redacted(text: str, private: str) -> None:
+    redacted = redact(text)
+
+    assert private not in redacted
+    assert "okaxis" not in redacted
+
+
+def test_the_customers_own_name_is_not_an_address_sign() -> None:
+    # "Nagar" is a common surname as well as a locality word.
+    redacted = redact("I am Ravi Nagar, can I pay online", names=["Ravi Nagar"])
+
+    assert redacted == "I am [NAME], can I pay online"
+
+
+def test_a_pincode_inside_a_handle_survives_as_a_pincode() -> None:
+    # Address signs become placeholders before any handle is replaced.
+    assert "[PINCODE]" in redact("Lotus Park ravi@okaxis.799038")
+
+
+def test_the_handle_backstop_never_swallows_a_placeholder() -> None:
+    # "Flat 9" is redacted first; the unreadable handle next to it must not take
+    # that [ADDRESS] with it, or "Lotus Park" goes out without the message being withheld.
+    redacted = redact("Lotus Park ravi\u200b@okaxis,Flat 9")
+
+    assert "[ADDRESS]" in redacted
+    assert "ravi" not in redacted

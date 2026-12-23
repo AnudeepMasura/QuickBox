@@ -175,6 +175,9 @@ async def test_no_private_data_reaches_the_llm() -> None:
         # An address glued to a handle by a comma.
         "Pay ravi@okaxis,Flat 9 Rose Garden",
         "B-14,ravi@okaxis Lotus Park",
+        "Pay ravi@okaxis.Flat 9 Rose Garden",
+        "Pay ravi@okaxis-B-14 Lotus Park",
+        "Lotus Park ravi\u200b@okaxis,Flat 9",
     ],
 )
 async def test_a_message_holding_an_address_never_reaches_the_llm(message: str) -> None:
