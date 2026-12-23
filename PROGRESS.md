@@ -7,7 +7,7 @@ verified. Never record a result that was not observed.
 |---|---|---|
 | 0 | Project initialization | **Done, 1 open item** (Docker runtime). PostgreSQL role resolved 2026-12-23. See below |
 | 1 | Discovery and pilot pack analysis | **Done**: 5 questions for the user open (see below) |
-| 2 | Database and backend foundation | Not started |
+| 2 | Database and backend foundation | **Done**: Docker run of the new `migrate` service unverified (no Docker) |
 | 3 | TMS integration | Not started |
 | 4 | NDR ingestion and workers | Not started |
 | 5 | AI agent foundation | Not started |
@@ -207,5 +207,83 @@ verified. Never record a result that was not observed.
 
 ### Next phase
 
-Phase 2: Database and backend foundation (PostgreSQL role and database now in place).
-**Waiting for approval.**
+Phase 2 (done, see below).
+
+---
+
+## Phase 2: Database and backend foundation
+
+**Date:** 2026-12-23. Scope: the database layer and its invariants. **No new HTTP
+endpoints**: there is no ops authentication until Phase 7, and an unauthenticated
+endpoint returning cases would expose customer names.
+
+### Completed
+
+- **Alembic 1.20.1** (async `env.py`): URL only from `Settings` (no URL in `alembic.ini`),
+  shared-connection mode for tests, offline `--sql` mode without credentials, lint-clean
+  migration template, ruff-format post-write hook. Revision **`0001` initial schema**.
+- **Five tables** (`app/models/`): `ndr_cases`, `conversations`, `messages`,
+  `tms_actions` (write outbox), `suppressions` (opt-out list). Details and rationale:
+  [`docs/05-data-model.md`](docs/05-data-model.md).
+- **Rules the database enforces** (30 named constraints + 6 named indexes): one case per NDR; at most one
+  pending/succeeded re-attempt per case (partial unique index; R-11 never double-book);
+  unique Idempotency-Key; closed ⇔ outcome ⇔ closed_at; HMAC-only phone columns
+  (a raw phone is rejected); enum CHECKs; non-negative counters.
+- **Repositories** (never commit; caller owns the transaction):
+  `CaseRepository.add_if_new` (ON CONFLICT, race-safe), `SuppressionRepository`
+  (`add` idempotent, `is_suppressed`), `TmsActionRepository.create_pending`
+  (same key → same row; different request with the same key → error; second live
+  re-attempt → `DuplicateReattemptError`, confined to a SAVEPOINT).
+- **PII:** `app/security/pii.py` (`normalize_phone`, `hash_phone` = HMAC-SHA256 with the
+  new required **`PII_HASH_KEY`**, separate from `SECRET_KEY`, strength-checked in
+  staging/production). `NewCase` input model forbids unknown fields, hides name/hash
+  from `repr`, never echoes rejected values in errors.
+- **Test infrastructure:** integration tests migrate a throwaway schema
+  (`rf_test_<random>`) per run and drop it; each test runs in a rolled-back transaction.
+- **Infra:** Dockerfile ships `alembic.ini` + `migrations/`; Compose gains a one-shot
+  `migrate` service (backend waits for it to succeed); CI gets `PII_HASH_KEY`.
+- **Local dev DB migrated** to `0001`. Local `.env` gained a random `PII_HASH_KEY` (never printed).
+- Docs: `docs/05-data-model.md`; README (migrations, new key, test isolation);
+  CLAUDE.md (database and customer-identity rules); risk K10 marked resolved.
+
+### Verification (all observed 2026-12-23)
+
+| Check | Result |
+|---|---|
+| TDD: new tests run before the code existed | ✅ red first (config: 5 failed "DID NOT RAISE"; PII/schema/integration: ImportError), then green |
+| PII-leak test is meaningful | ✅ with `hide_input_in_errors` off, the raw phone appears in the error (proved, then restored) |
+| Backend tests (`uv run pytest`) | ✅ **103 passed**: 70 unit + 33 integration, 0 skipped |
+| Integration tests used the throwaway schema | ✅ 0 `rf_test_*` schemas left afterwards; dev `public` untouched by tests |
+| Migration round trip (upgrade → base → upgrade) | ✅ (test) |
+| Models ⇔ migrations | ✅ `compare_metadata` test + `uv run alembic check`: "No new upgrade operations detected" |
+| Constraint names in the dev DB | ✅ all 30 domain-table constraints follow the `uq_/ck_/fk_/pk_` convention (the 31st, `alembic_version_pkc`, is Alembic's own) |
+| ruff check / ruff format --check | ✅ clean (54 files) |
+| Live backend (`:8001`) | ✅ `/health` 200; `/api/v1/health` **200 ok, database ok, redis ok** (first fully green readiness) |
+| Server log leak scan | ✅ no SECRET_KEY / PII_HASH_KEY / DB password / TMS key / connection string |
+| Frontend regression | ✅ 25 tests, typecheck 0, lint 0 (frontend unchanged) |
+| `docker-compose.yml` vs compose-spec; `ci.yml` vs github-workflows schema | ✅ both valid; anchors resolve (migrate → postgres healthy; backend → migrate completed) |
+| Docker runtime (`migrate` service) | ⚠️ NOT verified: Docker is not installed |
+
+### Decisions
+
+| Decision | Why |
+|---|---|
+| No HTTP endpoints in Phase 2 | Nothing to authenticate ops users with yet (Phase 7); avoids a PII-exposing API |
+| Session dependency/factory deferred | No consumer yet; added with the first endpoint/worker (Phase 3/4) |
+| Address not stored on cases; phone only as HMAC | Data minimisation; TMS shipment re-read before address writes |
+| `PII_HASH_KEY` separate from `SECRET_KEY` | Rotating SECRET_KEY must not orphan the opt-out list |
+| VARCHAR + CHECK enums, UUID PKs, identity for messages | See docs/05-data-model.md |
+| `tzdata` not added yet | Only needed for IST logic (Phase 6); Alembic's `timezone` option dropped instead |
+
+### Open items
+
+- Docker not installed: the `migrate` service and image changes are schema-validated only.
+- IDE scan reports 2 critical + 3 high CVEs in the `python:3.11-slim` base image
+  (pre-existing since Phase 0, not introduced here). To review in Phase 13/14
+  (newer base image / digest pin).
+- Q1–Q5 from Phase 1 still open (Q3 "rescued" definition proposed in docs/05).
+
+### Next phase
+
+Phase 3: TMS integration (starts by observing the real write-endpoint responses on our
+own sandbox tenant). **Waiting for approval.**

@@ -18,7 +18,7 @@ Requirements come from the pilot pack in `data/raw/dellivery_pack_v1.1/`
 | Layer | Choice |
 |---|---|
 | Frontend | Next.js 16 (App Router, Cache Components), TypeScript strict, Tailwind CSS v4, shadcn/ui (Base UI), lucide-react |
-| Backend | Python 3.11, FastAPI, Pydantic v2 + pydantic-settings, SQLAlchemy 2 (async, asyncpg), redis-py (asyncio). Alembic arrives in Phase 2, HTTP client in Phase 3 |
+| Backend | Python 3.11, FastAPI, Pydantic v2 + pydantic-settings, SQLAlchemy 2 (async, asyncpg), Alembic, redis-py (asyncio). HTTP client arrives in Phase 3 |
 | AI (Phase 5+) | LangGraph, Gemini Flash, behind a provider abstraction (`LLM_PROVIDER`) |
 | Data | PostgreSQL 16, Redis 7 |
 | Tooling | uv (Python deps), npm (Node deps), ruff, ESLint, Docker Compose, GitHub Actions |
@@ -35,13 +35,14 @@ rescueflow-ai/
 │   │   ├── core/            config, logging, errors, middleware, DB/Redis clients
 │   │   ├── schemas/         Pydantic request/response models
 │   │   ├── services/        business logic
-│   │   ├── models/          SQLAlchemy models (Phase 2)
-│   │   ├── repositories/    data access (Phase 2)
+│   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
+│   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    TMS + LLM clients (Phase 3+)
 │   │   ├── agents/          LangGraph agents (Phase 5)
 │   │   ├── workflows/       conversation workflows (Phase 6)
-│   │   ├── security/        auth, PII redaction, rule guards (Phase 7)
+│   │   ├── security/        pii.py (phone HMAC); auth, redaction, rule guards later
 │   │   └── workers/         background workers (Phase 4)
+│   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app (src/app, src/components, src/lib)
 ├── data/                    local-only datasets (raw/ is git-ignored)
@@ -61,6 +62,8 @@ rescueflow-ai/
 ```bash
 # Backend (from backend/)
 uv sync                                                    # install deps
+uv run alembic upgrade head                                # apply migrations
+uv run alembic revision --autogenerate -m "what changed"   # after a model change; review it!
 uv run uvicorn app.main:create_app --factory --reload --port 8000
 
 # Frontend (from frontend/)
@@ -81,6 +84,7 @@ when idle, taking them with it. Keep a WSL session open (`wsl -d Ubuntu`) while 
 uv run pytest -m "not integration"     # fast unit tests, no services needed
 uv run pytest                          # + integration tests (needs Postgres + Redis from .env)
 uv run ruff check . && uv run ruff format --check .
+uv run alembic check                   # models and migrations agree (dev DB at head)
 
 # Frontend (from frontend/), run from PowerShell/cmd on Windows, NOT Git Bash
 npm test                               # Vitest
@@ -112,6 +116,16 @@ bash scripts/check-sensitive-files.sh
 - Shared clients (DB engine, Redis) are created in the lifespan and injected with
   `Depends`. Never construct them inside a request handler.
 - Async all the way; no blocking I/O in request handlers.
+- **Database:** every model change ships with a reviewed Alembic migration in the same
+  commit (`tests/integration/test_migrations.py` fails otherwise). Repositories never
+  commit; the service/worker that owns the unit of work does. Business invariants
+  (one case per NDR, one live re-attempt per case, closed ⇔ outcome) live in DB
+  constraints, not only in Python. Name constraints via the naming convention.
+- **Customer identity:** phone numbers are stored only as `hash_phone()` HMACs
+  (`PII_HASH_KEY`, never rotated); addresses are not stored on cases. Pydantic
+  models that carry PII use `hide_input_in_errors=True` and `repr=False` fields.
+- Integration tests run in a throwaway schema (`tests/integration/conftest.py`):
+  use the `db_session` fixture, never the dev tables.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.

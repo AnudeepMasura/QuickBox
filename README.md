@@ -33,14 +33,16 @@ Next.js 16 · TypeScript · Tailwind v4 · shadcn/ui ┃ FastAPI · Pydantic v2 
 
 ```bash
 cp .env.example .env
-# Edit .env: set POSTGRES_PASSWORD (and the same value inside DATABASE_URL) and SECRET_KEY.
+# Edit .env: set POSTGRES_PASSWORD (and the same value inside DATABASE_URL),
+# SECRET_KEY and PII_HASH_KEY (two different random values).
 # Use URL-safe characters for the password, e.g.:
 #   python -c "import secrets; print(secrets.token_urlsafe(24))"
 docker compose up --build
 ```
 
-Compose starts Postgres → Redis → backend → frontend in dependency order, each gated
-on a health check. Postgres and Redis are published only on `127.0.0.1:5433` /
+Compose starts Postgres → Redis → `migrate` (runs `alembic upgrade head`, then exits) →
+backend → frontend in dependency order, each gated on a health check or on the
+migration succeeding. Postgres and Redis are published only on `127.0.0.1:5433` /
 `127.0.0.1:6380` (for DB tools), so they don't clash with a native install.
 
 ## Quick start: native (no Docker)
@@ -52,7 +54,7 @@ cp .env.example .env                       # backend + shared settings
 cp frontend/.env.example frontend/.env.local
 ```
 
-Set `SECRET_KEY`, and the password in `DATABASE_URL`, in `.env`.
+Set `SECRET_KEY`, `PII_HASH_KEY` and the password in `DATABASE_URL` in `.env`.
 
 **2. PostgreSQL and Redis.** On Windows, install both inside WSL Ubuntu:
 
@@ -76,8 +78,14 @@ running `wsl -d Ubuntu` open while you develop.
 ```bash
 cd backend
 uv sync
+uv run alembic upgrade head        # create/upgrade the database tables
 uv run uvicorn app.main:create_app --factory --reload --port 8000
 ```
+
+Schema changes: edit the models in `app/models/`, then
+`uv run alembic revision --autogenerate -m "what changed"`, review the file in
+`migrations/versions/`, and `uv run alembic upgrade head`. The test suite fails if a
+model change has no matching migration.
 
 **4. Frontend**
 
@@ -111,6 +119,7 @@ Documented in [`.env.example`](.env.example) (root) and
 | `APP_ENV` | no (`development`) | `development` / `test` / `staging` / `production` |
 | `LOG_LEVEL` | no (`INFO`) | Backend log level |
 | `SECRET_KEY` | **yes** | Signing key; ≥ 32 random chars enforced in staging/production |
+| `PII_HASH_KEY` | **yes** | HMAC key for customer phone numbers (opt-out list); same strength rule. **Never rotate** without re-hashing, or opted-out customers stop being recognised |
 | `DATABASE_URL` | **yes** | `postgresql+asyncpg://user:pass@host:5432/db` |
 | `REDIS_URL` | **yes** | `redis://host:6379/0` |
 | `FRONTEND_URL` | **yes** | Frontend origin; the only origin CORS allows |
@@ -129,9 +138,13 @@ Documented in [`.env.example`](.env.example) (root) and
 ```bash
 cd backend  && uv run pytest                 # unit + integration (needs Postgres/Redis)
 cd backend  && uv run pytest -m "not integration"
+cd backend  && uv run alembic check          # models and migrations agree
 cd frontend && npm test && npm run lint && npm run typecheck
 bash scripts/check-sensitive-files.sh       # from repo root
 ```
+
+Integration tests never touch your development tables: each run migrates a
+throwaway schema (`rf_test_<random>`) and drops it at the end.
 
 On Windows, run the frontend tests from PowerShell or cmd. Launched from Git Bash,
 Vitest fails with "failed to find the current suite".

@@ -51,6 +51,7 @@ jobs:
       REDIS_URL: redis://localhost:6379/0
       TMS_BASE_URL: https://d2fx6o52qv8n2b.cloudfront.net
       SECRET_KEY: ci-only-not-a-real-secret-0123456789abcdef
+      PII_HASH_KEY: ci-only-not-a-real-pii-hash-key-0123456789
       FRONTEND_URL: http://localhost:3000
     steps:
       - uses: actions/checkout@v4

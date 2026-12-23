@@ -20,6 +20,9 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY app ./app
+# Migrations ship in the same image; compose's `migrate` service runs them.
+COPY alembic.ini ./
+COPY migrations ./migrations
 
 # Never run the API as root inside the container.
 RUN useradd --create-home --uid 10001 appuser

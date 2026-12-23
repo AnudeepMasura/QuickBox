@@ -1,7 +1,7 @@
 """PostgreSQL engine factory and connectivity probe.
 
-Phase 0 only needs a connectivity check; sessions, models and migrations
-(and the tenant-scoped transaction helper) arrive in Phase 2.
+Schema: ORM models in app/models, migrations in backend/migrations (Alembic).
+Transactions belong to the caller's unit of work: repositories never commit.
 """
 
 from sqlalchemy import text

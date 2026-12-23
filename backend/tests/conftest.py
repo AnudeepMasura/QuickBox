@@ -19,6 +19,7 @@ VALID_SETTINGS: dict[str, str] = {
     "redis_url": "redis://localhost:6379/15",
     "tms_base_url": "https://tms.example.test",
     "secret_key": "test-secret-key-that-is-long-enough-0123456789",
+    "pii_hash_key": "test-pii-hash-key-that-is-long-enough-987654",
     "frontend_url": "http://localhost:3000",
 }
 
@@ -33,15 +34,18 @@ SETTINGS_ENV_VARS = (
     "LLM_MODEL",
     "ENABLE_EVAL_ENDPOINTS",
     "SECRET_KEY",
+    "PII_HASH_KEY",
     "FRONTEND_URL",
     "BACKEND_URL",
     "LOG_LEVEL",
 )
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def anyio_backend() -> str:
     # The app runs on asyncio (uvicorn); don't also run every async test on trio.
+    # Session scope lets session-scoped async fixtures (the migrated test schema)
+    # share one event loop with the tests.
     return "asyncio"
 
 

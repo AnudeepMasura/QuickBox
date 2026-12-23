@@ -1,0 +1,125 @@
+# 05. Data model (Phase 2)
+
+PostgreSQL 16, SQLAlchemy 2 models in `backend/app/models/`, Alembic migrations in
+`backend/migrations/` (first revision: `0001`). This page explains **why** the schema
+looks the way it does; the models and the migration are the source of truth for details.
+
+## Tables
+
+```mermaid
+erDiagram
+    ndr_cases ||--o| conversations : "has at most one"
+    conversations ||--o{ messages : contains
+    ndr_cases ||--o{ tms_actions : "writes to TMS"
+    ndr_cases |o--o{ suppressions : "triggered (optional)"
+
+    ndr_cases {
+        uuid id PK
+        string tms_ndr_id UK "one case per NDR"
+        string awb
+        string reason_code "5 codes, CHECK"
+        int attempt_no
+        timestamptz attempted_at
+        string city
+        string preferred_language "en|hi|ta|null"
+        string customer_name "PII, never to the LLM"
+        string customer_phone_hash "HMAC only"
+        string status "pending|in_progress|handed_off|closed"
+        string outcome "set iff closed"
+        timestamptz closed_at "set iff closed"
+    }
+    conversations {
+        uuid id PK
+        uuid case_id FK,UK
+        string language "en|hi|hinglish|ta"
+        string handler "bot|desk"
+        timestamptz reminder_sent_at "exactly one reminder"
+    }
+    messages {
+        bigint id PK "identity = order"
+        uuid conversation_id FK
+        string sender "customer|bot|desk|system"
+        text body "PII possible, never logged"
+    }
+    tms_actions {
+        uuid id PK
+        uuid case_id FK
+        string action_type "reattempt|address_update|payment_mode|rto|opt_out"
+        string idempotency_key UK
+        jsonb payload "request body"
+        string status "pending|succeeded|failed"
+        int attempts
+    }
+    suppressions {
+        uuid id PK
+        string phone_hash UK "HMAC only"
+        uuid source_case_id FK
+    }
+```
+
+| Table | One row per | Written by (phase) |
+|---|---|---|
+| `ndr_cases` | NDR event from the TMS feed/webhook | ingestion (4), workflows (6), desk (9) |
+| `conversations` | case (1:1) | workflows (6), desk takeover (9) |
+| `messages` | chat message, immutable | chat (6, 8), desk (9) |
+| `tms_actions` | intended TMS write (outbox) | workflows (6) via TMS client (3) |
+| `suppressions` | customer who said STOP | STOP handling (6, 7) |
+
+## Rules the database enforces
+
+Enforced as constraints, so **every** code path obeys them, including a worker bug,
+a race between two workers, or a manual SQL fix. Each one has an integration test
+that asserts the exact constraint name (`tests/integration/test_schema_constraints.py`).
+
+| Rule | Constraint | Why (requirement) |
+|---|---|---|
+| One case per NDR, even when polling and the webhook both deliver it | `uq_ndr_cases_tms_ndr_id` + `INSERT … ON CONFLICT DO NOTHING` | R-03, K2 |
+| **At most one pending-or-succeeded re-attempt per case** | partial unique index `uq_tms_actions_live_reattempt_per_case` | R-11: never double-book |
+| A retried write reuses its row and Idempotency-Key | `uq_tms_actions_idempotency_key` | R-11, N-02 |
+| A closed case always has an outcome and a close time; an open one has neither | `ck_ndr_cases_outcome_iff_closed`, `ck_ndr_cases_closed_at_iff_closed` | R-32 (rescue counts stay trustworthy) |
+| No raw phone number can be stored where a hash belongs | `ck_ndr_cases_customer_phone_hash_is_hmac`, `ck_suppressions_phone_hash_is_hmac` (`^[0-9a-f]{64}$`) | R-24, BRIEF:17 |
+| One suppression per customer | `uq_suppressions_phone_hash` | R-20 |
+| One conversation per case | `uq_conversations_case_id` | R-30/31 |
+| Only known enum values | `ck_<table>_<column>` on every enum column | data integrity |
+| `attempt_no ≥ 1`, `cod_amount_inr ≥ 0`, `attempts ≥ 0`, non-empty message body | `ck_…` | data integrity |
+
+Not enforceable in the schema (code must do it, later phases): "exactly one reminder"
+(R-04) is a timestamp the workflow checks; "confirm before writing" (R-15) is workflow logic.
+
+## PII policy
+
+| Data | Stored? | How / why |
+|---|---|---|
+| Customer phone | **No**, only `HMAC-SHA256(PII_HASH_KEY, normalised number)` | Needed only to recognise the same customer across shipments (opt-out list). Keyed, because ten-digit numbers can be brute-forced from a plain hash. |
+| Customer address | **No** (not on cases) | The TMS shipment is re-read right before an address write (also the pre-write guard). It can still appear in `messages.body` (the customer types it) and in an address action's `payload`. |
+| Customer name | Yes | Chat greeting and desk view. Never sent to the LLM (assumption A3). |
+| Message text | Yes | The desk must see every conversation (R-30). Never logged; redacted before any LLM call (Phase 5). |
+
+Code-level guards: the `NewCase` input model forbids unknown fields (a raw `customer_phone`
+can't slip in), hides the name and hash from `repr`, and never echoes a rejected value in
+validation errors (`hide_input_in_errors`).
+
+**`PII_HASH_KEY` must never be rotated without re-hashing.** A new key makes every stored
+hash unrecognisable, and opted-out customers would be messaged again.
+
+## Design decisions
+
+| Decision | Alternatives | Why |
+|---|---|---|
+| Enums as `VARCHAR(32)` + named CHECK | native PostgreSQL `ENUM` | A native ENUM can't drop or rename values; a CHECK is replaced in one migration. |
+| UUID primary keys (`gen_random_uuid()` + Python default) | serial ids | Safe in URLs and logs; reveal nothing about volume. `messages` uses an identity column instead, because insertion order *is* conversation order. |
+| Outbox row **before** each TMS write | call first, record after | A crash between "TMS booked it" and "we recorded it" would otherwise lead to a second booking. The retry finds the row and re-sends the same key. |
+| Constraint naming convention (`ix_/uq_/ck_/fk_/pk_`) | database-generated names | Alembic can only alter a constraint it can name; tests assert on the names. |
+| All timestamps `timestamptz` | `timestamp` | Re-attempt windows are IST while the TMS speaks UTC; naive times cause wrong-day bookings (K6). |
+| Repositories never commit | commit inside repository methods | The caller decides the unit of work (e.g. close case + record action + suppress, all or nothing). |
+| Integration tests in a throwaway schema per run | separate test database | The `rescueflow` role can't create databases; a schema gives the same isolation and is dropped afterwards. |
+
+## Deferred (added when the first consumer needs it)
+
+- Request-scoped DB session dependency and session factory (first endpoint/worker, Phase 3/4).
+- Per-conversation chat access token (Phase 8: the customer's chat link).
+- LLM usage/cost records (Phase 5; feeds cost per rescue, R-33/Q4).
+- Case event/audit timeline (Phase 9 dashboard).
+- Data retention/purging of names and messages (Phase 13).
+- "Rescued" = outcome in {`reattempt_booked`, `address_updated`, `prepaid_switched`}: the
+  proposed Q3 default, to be confirmed before the Phase 9 metrics are built.

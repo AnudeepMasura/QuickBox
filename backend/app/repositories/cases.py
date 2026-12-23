@@ -1,0 +1,37 @@
+"""Data access for NDR cases."""
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import NdrCase
+from app.schemas.cases import NewCase
+
+
+class CaseRepository:
+    """Never commits: the caller's unit of work owns the transaction."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def add_if_new(self, new_case: NewCase) -> tuple[NdrCase, bool]:
+        """Insert the case unless its NDR is already known.
+
+        Returns (case, created). ON CONFLICT DO NOTHING instead of
+        "SELECT, then INSERT": two workers ingesting the same NDR at the same
+        moment cannot both insert, because the unique index decides.
+        """
+        statement = (
+            insert(NdrCase)
+            .values(**new_case.model_dump())
+            .on_conflict_do_nothing(index_elements=[NdrCase.tms_ndr_id])
+            .returning(NdrCase)
+        )
+        created = (await self._session.scalars(statement)).one_or_none()
+        if created is not None:
+            return created, True
+
+        existing = await self._session.execute(
+            select(NdrCase).where(NdrCase.tms_ndr_id == new_case.tms_ndr_id)
+        )
+        return existing.scalar_one(), False

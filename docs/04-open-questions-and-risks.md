@@ -37,7 +37,7 @@
 | K7 | **Over-fitting the templated eval set** (119 distinct customer strings) | Medium: looks great in eval, fails on real chat | Add paraphrased/held-out cases to the harness; don't hard-code template strings. (11) |
 | K8 | **Cost > INR 10 per rescue** | Medium | Deterministic fast paths (STOP, yes/no confirmations, slot words) skip the LLM; small prompts; measure tokens per conversation. (5, 9) |
 | K9 | **Sandbox flakiness** under load | Medium | Retries with backoff and jitter on reads; idempotent retries on writes; circuit-breaker with hand-off on long outages. (3) |
-| K10 | **PostgreSQL role still missing locally** (Phase 0 open item) | Blocks Phase 2 | The user runs the one-time `CREATE ROLE/DATABASE` (PROGRESS.md). |
+| K10 | ~~PostgreSQL role still missing locally~~ **Resolved 2026-12-23** | – | Role and database created; see PROGRESS.md (Phase 0 open items). |
 
 ## Suggested adjustments to the phase plan
 

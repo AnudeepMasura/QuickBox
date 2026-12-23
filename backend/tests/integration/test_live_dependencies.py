@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -18,14 +17,6 @@ from app.core.redis_client import create_redis_client, ping_redis
 from app.main import create_app
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture
-def live_settings() -> Settings:
-    try:
-        return Settings()
-    except ValidationError:
-        pytest.skip("DATABASE_URL / REDIS_URL not configured; see README 'Native development'")
 
 
 @pytest.fixture

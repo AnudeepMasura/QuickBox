@@ -11,6 +11,19 @@
 
 name: rescueflow
 
+# Shared by `backend` and `migrate`: same image, same settings.
+x-backend-base: &backend-base
+  build:
+    context: ./backend
+  image: rescueflow-backend:dev
+  env_file:
+    - path: .env
+      required: true
+  environment:
+    # Point at the compose services instead of the localhost values in .env.
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    REDIS_URL: redis://redis:6379/0
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -46,23 +59,25 @@ services:
       timeout: 3s
       retries: 10
 
+  # One-shot: applies database migrations, then exits. The backend starts only
+  # after it succeeds, so the API never runs against an outdated schema.
+  migrate:
+    <<: *backend-base
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   backend:
-    build:
-      context: ./backend
+    <<: *backend-base
     restart: unless-stopped
-    env_file:
-      - path: .env
-        required: true
-    environment:
-      # Point at the compose services instead of the localhost values in .env.
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      REDIS_URL: redis://redis:6379/0
     ports:
       # Override BACKEND_HOST_PORT if something else already owns 8000 on the host.
       - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     healthcheck:

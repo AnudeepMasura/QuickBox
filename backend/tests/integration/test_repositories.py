@@ -1,0 +1,166 @@
+"""Repository behaviour against the real database."""
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import NdrCase, TmsAction
+from app.models.enums import CaseStatus, TmsActionStatus, TmsActionType
+from app.repositories.cases import CaseRepository
+from app.repositories.suppressions import SuppressionRepository
+from app.repositories.tms_actions import (
+    DuplicateReattemptError,
+    IdempotencyKeyReuseError,
+    TmsActionRepository,
+)
+from tests.factories import make_new_case, synthetic_phone_hash
+
+pytestmark = [pytest.mark.integration, pytest.mark.anyio]
+
+REATTEMPT_PAYLOAD = {"date": "2026-12-24", "slot": "morning"}
+
+
+async def _case(session: AsyncSession) -> NdrCase:
+    case, _ = await CaseRepository(session).add_if_new(make_new_case())
+    return case
+
+
+# ---------- CaseRepository ----------
+
+
+async def test_add_if_new_creates_a_pending_case(db_session: AsyncSession) -> None:
+    new_case = make_new_case()
+
+    case, created = await CaseRepository(db_session).add_if_new(new_case)
+
+    assert created is True
+    assert case.tms_ndr_id == new_case.tms_ndr_id
+    assert case.status == CaseStatus.PENDING
+    assert case.created_at is not None
+
+
+async def test_add_if_new_keeps_one_case_per_ndr(db_session: AsyncSession) -> None:
+    # Polling and the webhook can both deliver the same NDR: it must stay one case,
+    # and the second delivery must not overwrite what we already stored.
+    repo = CaseRepository(db_session)
+    first, _ = await repo.add_if_new(make_new_case(brand="Original Brand"))
+
+    again, created = await repo.add_if_new(
+        make_new_case(tms_ndr_id=first.tms_ndr_id, brand="Changed Brand")
+    )
+
+    assert created is False
+    assert again.id == first.id
+    stored = await db_session.execute(
+        select(func.count(), func.min(NdrCase.brand)).where(NdrCase.tms_ndr_id == first.tms_ndr_id)
+    )
+    assert stored.one() == (1, "Original Brand")
+
+
+# ---------- SuppressionRepository ----------
+
+
+async def test_suppression_add_is_idempotent(db_session: AsyncSession) -> None:
+    repo = SuppressionRepository(db_session)
+    phone_hash = synthetic_phone_hash(910_001)
+
+    assert await repo.is_suppressed(phone_hash) is False
+    assert await repo.add(phone_hash) is True
+    assert await repo.add(phone_hash) is False
+    assert await repo.is_suppressed(phone_hash) is True
+
+
+async def test_suppression_records_the_case_that_triggered_it(db_session: AsyncSession) -> None:
+    case = await _case(db_session)
+    repo = SuppressionRepository(db_session)
+
+    await repo.add(case.customer_phone_hash, source_case_id=case.id)
+
+    assert await repo.is_suppressed(case.customer_phone_hash) is True
+
+
+# ---------- TmsActionRepository ----------
+
+
+async def test_create_pending_records_a_new_action(db_session: AsyncSession) -> None:
+    case = await _case(db_session)
+
+    action, created = await TmsActionRepository(db_session).create_pending(
+        case_id=case.id,
+        action_type=TmsActionType.REATTEMPT,
+        idempotency_key="key-1",
+        payload=REATTEMPT_PAYLOAD,
+    )
+
+    assert created is True
+    assert action.status == TmsActionStatus.PENDING
+    assert action.attempts == 0
+    assert action.payload == REATTEMPT_PAYLOAD
+
+
+async def test_create_pending_with_a_known_key_returns_the_existing_action(
+    db_session: AsyncSession,
+) -> None:
+    # A retry after a crash re-derives the same key; it must not become a second write.
+    case = await _case(db_session)
+    repo = TmsActionRepository(db_session)
+    request = {
+        "case_id": case.id,
+        "action_type": TmsActionType.REATTEMPT,
+        "idempotency_key": "key-1",
+        "payload": REATTEMPT_PAYLOAD,
+    }
+    first, _ = await repo.create_pending(**request)
+
+    again, created = await repo.create_pending(**request)
+
+    assert created is False
+    assert again.id == first.id
+
+
+async def test_reusing_a_key_for_a_different_request_is_an_error(
+    db_session: AsyncSession,
+) -> None:
+    case = await _case(db_session)
+    repo = TmsActionRepository(db_session)
+    await repo.create_pending(
+        case_id=case.id,
+        action_type=TmsActionType.REATTEMPT,
+        idempotency_key="key-1",
+        payload=REATTEMPT_PAYLOAD,
+    )
+
+    with pytest.raises(IdempotencyKeyReuseError):
+        await repo.create_pending(
+            case_id=case.id,
+            action_type=TmsActionType.REATTEMPT,
+            idempotency_key="key-1",
+            payload={"date": "2026-12-25", "slot": "evening"},
+        )
+
+
+async def test_second_live_reattempt_raises_and_leaves_the_session_usable(
+    db_session: AsyncSession,
+) -> None:
+    case = await _case(db_session)
+    repo = TmsActionRepository(db_session)
+    await repo.create_pending(
+        case_id=case.id,
+        action_type=TmsActionType.REATTEMPT,
+        idempotency_key="key-1",
+        payload=REATTEMPT_PAYLOAD,
+    )
+
+    with pytest.raises(DuplicateReattemptError):
+        await repo.create_pending(
+            case_id=case.id,
+            action_type=TmsActionType.REATTEMPT,
+            idempotency_key="key-2",
+            payload={"date": "2026-12-25", "slot": "evening"},
+        )
+
+    # The failed INSERT was confined to a SAVEPOINT, so the transaction still works.
+    count = await db_session.scalar(
+        select(func.count()).select_from(TmsAction).where(TmsAction.case_id == case.id)
+    )
+    assert count == 1

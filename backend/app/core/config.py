@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     enable_eval_endpoints: bool = False
 
     secret_key: SecretStr
+    # Keys the HMAC of customer phone numbers (opt-out list). Separate from
+    # SECRET_KEY because rotating it orphans every stored hash, so it must
+    # outlive routine SECRET_KEY rotations.
+    pii_hash_key: SecretStr
     frontend_url: AnyHttpUrl
 
     @field_validator("database_url")
@@ -68,15 +72,19 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _require_strong_secret_in_deployments(self) -> "Settings":
+    def _require_strong_keys_in_deployments(self) -> "Settings":
         if self.app_env not in DEPLOYED_ENVIRONMENTS:
             return self
-        key = self.secret_key.get_secret_value()
-        if len(key) < MIN_SECRET_KEY_LENGTH or PLACEHOLDER_MARKER in key:
-            raise ValueError(
-                f"SECRET_KEY must be a random value of at least {MIN_SECRET_KEY_LENGTH} "
-                f"characters in {self.app_env}"
-            )
+        for env_name, secret in (
+            ("SECRET_KEY", self.secret_key),
+            ("PII_HASH_KEY", self.pii_hash_key),
+        ):
+            key = secret.get_secret_value()
+            if len(key) < MIN_SECRET_KEY_LENGTH or PLACEHOLDER_MARKER in key:
+                raise ValueError(
+                    f"{env_name} must be a random value of at least {MIN_SECRET_KEY_LENGTH} "
+                    f"characters in {self.app_env}"
+                )
         return self
 
     @property

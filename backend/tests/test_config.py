@@ -50,6 +50,25 @@ def test_missing_required_value_fails_fast() -> None:
         Settings(_env_file=None, **without_db)
 
 
+def test_missing_pii_hash_key_fails_fast() -> None:
+    without_key = {k: v for k, v in VALID_SETTINGS.items() if k != "pii_hash_key"}
+
+    with pytest.raises(ValidationError, match="pii_hash_key"):
+        Settings(_env_file=None, **without_key)
+
+
+@pytest.mark.parametrize("app_env", ["staging", "production"])
+@pytest.mark.parametrize(
+    "weak_key",
+    ["short-key", "change-me-generate-a-long-random-value-0123456789"],
+)
+def test_deployed_environments_reject_weak_pii_hash_key(
+    make_settings: Callable[..., Settings], app_env: str, weak_key: str
+) -> None:
+    with pytest.raises(ValidationError, match="PII_HASH_KEY"):
+        make_settings(app_env=app_env, secret_key="x" * 48, pii_hash_key=weak_key)
+
+
 def test_database_url_must_use_asyncpg_driver(make_settings: Callable[..., Settings]) -> None:
     with pytest.raises(ValidationError, match="postgresql\\+asyncpg"):
         make_settings(database_url="postgresql://user:pw@localhost:5432/db")
@@ -67,8 +86,8 @@ def test_deployed_environments_reject_weak_secret_key(
         make_settings(app_env=app_env, secret_key=weak_key)
 
 
-def test_production_accepts_strong_secret_key(make_settings: Callable[..., Settings]) -> None:
-    settings = make_settings(app_env="production", secret_key="x" * 48)
+def test_production_accepts_strong_keys(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings(app_env="production", secret_key="x" * 48, pii_hash_key="y" * 48)
 
     assert settings.app_env == "production"
 
@@ -86,7 +105,14 @@ def test_secrets_are_hidden_from_repr(make_settings: Callable[..., Settings]) ->
 
     rendered = repr(settings) + str(settings.model_dump())
 
-    for secret in ("db-password-123", "tms-key-abc", "gem-key-xyz", VALID_SETTINGS["secret_key"]):
+    secrets = (
+        "db-password-123",
+        "tms-key-abc",
+        "gem-key-xyz",
+        VALID_SETTINGS["secret_key"],
+        VALID_SETTINGS["pii_hash_key"],
+    )
+    for secret in secrets:
         assert secret not in rendered
 
 
