@@ -41,7 +41,7 @@ class CaseOutcome(StrEnum):
     RTO_REQUESTED = "rto_requested"
     OPTED_OUT = "opted_out"
     ENDED_POLITELY = "ended_politely"  # abuse: no write-back (R-22)
-    SUPPRESSED = "suppressed"  # customer had opted out earlier; never contacted
+    SUPPRESSED = "suppressed"  # on the opt-out list when we would have messaged them
 
 
 class ConversationHandler(StrEnum):

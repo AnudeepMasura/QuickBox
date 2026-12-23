@@ -1,0 +1,42 @@
+"""What the background worker runs, and how often."""
+
+from datetime import timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.integrations.tms.client import TmsClient
+from app.services.ndr_feed import NdrFeedPoller
+from app.services.ndr_ingestion import NdrIngestionService
+from app.services.no_reply import NoReplyService
+from app.services.outreach import OutreachService
+from app.workers.runner import PeriodicJob
+
+SECONDS_PER_MINUTE = 60
+# Outreach only touches the database, so it can run often: a new NDR waits at
+# most one poll plus this before its opener (R-01 allows 30 minutes).
+OUTREACH_INTERVAL_SECONDS = 15.0
+# The no-reply timings are in minutes; a minute's lateness does not matter.
+NO_REPLY_INTERVAL_SECONDS = 60.0
+
+
+def build_jobs(
+    settings: Settings, *, sessions: async_sessionmaker[AsyncSession], tms: TmsClient
+) -> list[PeriodicJob]:
+    feed = NdrFeedPoller(
+        tms,
+        NdrIngestionService(sessions, pii_hash_key=settings.pii_hash_key),
+        full_scan_every_seconds=settings.ndr_full_scan_interval_minutes * SECONDS_PER_MINUTE,
+    )
+    no_reply = NoReplyService(
+        sessions,
+        remind_after=timedelta(minutes=settings.no_reply_reminder_after_minutes),
+        hand_off_after=timedelta(minutes=settings.no_reply_hand_off_after_minutes),
+    )
+    return [
+        PeriodicJob("ndr-feed", settings.ndr_poll_interval_seconds, feed.tick),
+        PeriodicJob(
+            "outreach", OUTREACH_INTERVAL_SECONDS, OutreachService(sessions).open_conversations
+        ),
+        PeriodicJob("no-reply", NO_REPLY_INTERVAL_SECONDS, no_reply.sweep),
+    ]

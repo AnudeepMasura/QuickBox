@@ -12,7 +12,7 @@ import datetime as dt
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.models.enums import Language, ReasonCode, TmsActionType
 
@@ -81,6 +81,23 @@ class NdrPage(_TmsResponse):
     per_page: int
     total: int
     next_page: int | None
+    # Items that failed validation and were dropped. One malformed NDR must not
+    # hide the rest of its page from ingestion on every poll. Counted, never logged
+    # (the item may hold a phone or an address).
+    skipped: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_malformed_items(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+            return raw  # the envelope itself is wrong: let normal validation reject it
+        valid: list[TmsNdr] = []
+        for item in raw["data"]:
+            try:
+                valid.append(TmsNdr.model_validate(item))
+            except ValidationError:
+                continue
+        return {**raw, "data": valid, "skipped": len(raw["data"]) - len(valid)}
 
 
 class NextAttempt(_TmsResponse):

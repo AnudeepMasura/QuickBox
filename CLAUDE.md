@@ -34,14 +34,15 @@ rescueflow-ai/
 │   │   ├── api/             routers + dependencies; api/v1/ is the versioned API
 │   │   ├── core/            config, logging, errors, middleware, DB/Redis clients
 │   │   ├── schemas/         Pydantic request/response models
-│   │   ├── services/        business logic (tms_writes.py: the TMS write executor)
+│   │   ├── services/        business logic: tms_writes (TMS write executor), ndr_feed +
+│   │   │                    ndr_ingestion (polling), outreach (+ templates), no_reply
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window); LLM later
 │   │   ├── agents/          LangGraph agents (Phase 5)
 │   │   ├── workflows/       conversation workflows (Phase 6)
 │   │   ├── security/        pii.py (phone HMAC); auth, redaction, rule guards later
-│   │   └── workers/         background workers (Phase 4)
+│   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app (src/app, src/components, src/lib)
@@ -65,6 +66,7 @@ uv sync                                                    # install deps
 uv run alembic upgrade head                                # apply migrations
 uv run alembic revision --autogenerate -m "what changed"   # after a model change; review it!
 uv run uvicorn app.main:create_app --factory --reload --port 8000
+uv run python -m app.workers                               # background worker (needs TMS_API_KEY)
 
 # Frontend (from frontend/)
 npm install
@@ -136,6 +138,11 @@ bash scripts/check-sensitive-files.sh
   and never log a TMS URL, body or error message: URLs carry AWBs and pincodes.
   Test against the fake TMS in `tests/tms_fakes.py` with synthetic bodies from
   `tests/tms_payloads.py`; never paste a real TMS response into a test.
+- **Workers:** a job is an async callable registered in `app/workers/jobs.py`; the
+  runner holds a per-job advisory lock for each run and logs failures without dying.
+  Jobs do their work in short per-item transactions (one bad item never blocks the
+  rest) and log counts only. Log `extra` keys need a prefix: names like `created`
+  are LogRecord attributes and raise.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
@@ -168,7 +175,8 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
 - **Pincode:** check `GET /v1/pincodes/{pin}` (`valid` and `serviceable`) before an address write.
 - **STOP / opt-out:** TMS opt-out call + our own per-customer suppression; never message again.
 - **Never promise** refunds, discounts or free delivery. Abuse → end politely, no write-back.
-- **No reply:** exactly one reminder, then hand off to the ops desk.
+- **No reply:** exactly one reminder, then hand off to the ops desk (`NoReplyService`).
+- **Every send checks the opt-out list first** (opener, reminder; later every bot message).
 - **No phone numbers or addresses (incl. pincode/landmark) are ever sent to the LLM.**
 - Languages: English, Hindi (Devanagari), Hinglish (Roman script), Tamil; reply in the customer's language and script.
 

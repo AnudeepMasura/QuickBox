@@ -7,7 +7,7 @@
 #
 # Every published port is bound to 127.0.0.1, so nothing is reachable from
 # other machines on the network. Containers talk to each other over the
-# private compose network by service name (postgres, redis, backend).
+# private compose network by service name (postgres, redis, backend, worker).
 
 name: rescueflow
 
@@ -91,6 +91,21 @@ services:
       timeout: 3s
       retries: 5
       start_period: 15s
+
+  # Background jobs: NDR feed polling, outreach, the no-reply sweep
+  # (python -m app.workers). No ports: it only talks to postgres, redis and the
+  # TMS. Run one: each job run is locked, so a second is safe but only adds load.
+  worker:
+    <<: *backend-base
+    command: ["python", "-m", "app.workers"]
+    restart: unless-stopped
+    # SIGTERM lets the runs in progress finish before the container stops.
+    stop_grace_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
 
   frontend:
     build:

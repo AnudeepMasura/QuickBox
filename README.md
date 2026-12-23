@@ -80,7 +80,12 @@ cd backend
 uv sync
 uv run alembic upgrade head        # create/upgrade the database tables
 uv run uvicorn app.main:create_app --factory --reload --port 8000
+uv run python -m app.workers       # second terminal: NDR polling, outreach, no-reply sweep
 ```
+
+The worker needs `TMS_API_KEY`. On start it scans the whole open NDR feed (about 40
+requests, a few minutes under the shared budget), then polls the tail every minute.
+It writes cases and first messages to the database you point it at.
 
 Schema changes: edit the models in `app/models/`, then
 `uv run alembic revision --autogenerate -m "what changed"`, review the file in
@@ -129,6 +134,8 @@ Documented in [`.env.example`](.env.example) (root) and
 | `TMS_REQUESTS_PER_MINUTE` | no (`28`) | Shared request budget per TMS key, all processes together (max 30, the TMS limit) |
 | `TMS_LOW_PRIORITY_REQUESTS_PER_MINUTE` | no (`20`) | Share background polling may use; the rest is kept for customer-facing calls |
 | `TMS_MAX_ATTEMPTS` / `TMS_TIMEOUT_SECONDS` / `TMS_MAX_WAIT_SECONDS` | no (`3` / `10` / `15`) | Retries per call, per-request timeout, longest wait for a rate-limit slot |
+| `NDR_POLL_INTERVAL_SECONDS` / `NDR_FULL_SCAN_INTERVAL_MINUTES` | no (`60` / `30`) | Worker: tail poll interval, full-feed reconciliation interval |
+| `NO_REPLY_REMINDER_AFTER_MINUTES` / `NO_REPLY_HAND_OFF_AFTER_MINUTES` | no (`30` / `30`) | Worker: the one reminder, then the ops desk (R-04; Q2 defaults) |
 | `LLM_PROVIDER` | no (`gemini`) | LLM provider behind the abstraction |
 | `GEMINI_API_KEY` | from Phase 5 | Gemini API key |
 | `LLM_MODEL` | from Phase 5 | Gemini Flash model id |

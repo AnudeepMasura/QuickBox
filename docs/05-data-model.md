@@ -85,8 +85,18 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | An outbox row only moves `pending → succeeded` or `pending → failed`, never back | `UPDATE … WHERE status = 'pending'` in `TmsActionRepository.finish()` (Phase 3) | a late or conflicting result cannot rewrite history |
 | `attempts` is counted **before** each send | `TmsActionRepository.start_attempt()`, committed before the HTTP call (Phase 3) | after a crash, `attempts > 0` tells the retry the TMS may already have it |
 
-Not enforceable in the schema (code must do it, later phases): "exactly one reminder"
-(R-04) is a timestamp the workflow checks; "confirm before writing" (R-15) is workflow logic.
+Not enforceable in the schema (code must do it): "exactly one reminder" (R-04) is
+`reminder_sent_at`, checked under a row lock by `NoReplyService` (Phase 4); "confirm before
+writing" (R-15) is workflow logic (Phase 6).
+
+Conventions from Phase 4:
+
+- `pending` = ingested, not contacted. Outreach opens the conversation with one bot
+  message and moves the case to `in_progress` in the same transaction.
+- `suppressed` = the customer is on the opt-out list at a moment we would message them
+  (opener or reminder): the case is closed and nothing is sent.
+- No-reply hand-off: `handler = desk`, case `handed_off`, plus a `system` message
+  (internal note for the desk, not sent to the customer).
 
 ## PII policy
 

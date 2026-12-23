@@ -9,7 +9,7 @@ verified. Never record a result that was not observed.
 | 1 | Discovery and pilot pack analysis | **Done**: 5 questions for the user open (see below) |
 | 2 | Database and backend foundation | **Done**: Docker run of the new `migrate` service unverified (no Docker) |
 | 3 | TMS integration | **Done**: write endpoints observed live; client, shared rate limiter and write executor built test-first |
-| 4 | NDR ingestion and workers | Not started |
+| 4 | NDR ingestion and workers | **Done**: feed poller, ingestion, outreach, no-reply sweep, worker process; ran live against the sandbox. Compose `worker` service unverified (no Docker) |
 | 5 | AI agent foundation | Not started |
 | 6 | Conversation workflows | Not started |
 | 7 | Business rules and security | Not started |
@@ -426,6 +426,94 @@ A second automated review (of that fix) flagged two more; both real, fixed test-
 
 **Result:** 298 passed, 1 skipped; ruff clean.
 
+## Phase 4: NDR ingestion and workers
+
+**Date:** 2026-12-23. Scope: find every NDR (R-03), contact each customer quickly (R-01),
+one reminder then the desk (R-04), all inside the shared TMS budget (K3). No LLM: the
+opener and reminder are templates. Conversations themselves are Phase 6.
+
+### Step 1: observe before coding
+
+One question mattered for the tail poller: what a page past the end returns. 4 reads on
+the dev tenant (paging metadata printed only): **200, `data: []`, `next_page: null`,
+current `total`** (recorded as OBS in `docs/03-tms-api.md`).
+
+### Completed
+
+- `services/ndr_feed.py` (`NdrFeedPoller`): full scan at start and every 30 min, read
+  **tail → head** (closures only shift NDRs onto pages not read yet, so none is missed; a
+  head → tail scan provably misses them, see mutation below); the last two pages every
+  60 s in between; a tail that moved back before our pages is found again; out of budget →
+  the tick pauses and the scan resumes where it stopped. State in memory: a restart rescans.
+- `NdrPage` drops and counts malformed items (`skipped`) instead of failing the page.
+- `services/ndr_ingestion.py`: NDR → case (phone → HMAC, no address), `add_if_new`;
+  unusable NDRs (bad phone, oversize field) skipped and counted, never logged.
+- `services/outreach.py` + `outreach_templates.py`: each pending case gets a conversation
+  and one templated opener in its language (preferred, else the city default, A9), newest
+  attempt first (A7), opt-out list checked at the send (K5) → `suppressed`. Openers: all
+  5 reasons × 4 languages, in the language's own script, with "reply STOP", no promises.
+- `services/no_reply.py`: one reminder 30 min after the opener if the customer never
+  wrote; 30 min later the desk takes over (`handler = desk`, case `handed_off`, internal
+  system note, nothing sent to the customer). Desk-handled, closed and suppressed cases are
+  left alone; every step re-checked under a row lock.
+- Worker: `python -m app.workers` (`workers/jobs.py`, `workers/runner.py`): three periodic
+  jobs (`ndr-feed` 60 s, `outreach` 15 s, `no-reply` 60 s), each run under a per-job advisory
+  lock, failures logged without stopping the loop, SIGTERM finishes the runs in progress.
+  Compose service `worker`.
+- Repositories: `CaseRepository.close()`, new `ConversationRepository`;
+  `core/database.create_session_factory()`.
+- Settings: `NDR_POLL_INTERVAL_SECONDS` (60), `NDR_FULL_SCAN_INTERVAL_MINUTES` (30),
+  `NO_REPLY_REMINDER_AFTER_MINUTES` (30), `NO_REPLY_HAND_OFF_AFTER_MINUTES` (30) (Q2 defaults).
+- Docs: `docs/03` (feed OBS, code map), `docs/04` (Q2, K3), `docs/05` (status conventions),
+  README, CLAUDE.md, `.env.example`.
+
+### Verification (all observed 2026-12-23)
+
+| Check | Result |
+|---|---|
+| TDD: every new test seen failing first | ✅ ImportError for new modules, AssertionError / KeyError for behaviour. Where red was only an import error, the key rules were **mutation-checked**: forward scan → 4 failed; no suppression check → 1; oldest first → 1; second reminder allowed → 2; customer reply ignored → 2; worker error isolation removed → 1 (after tightening a test that first let it survive, see below) |
+| Backend tests (`uv run pytest`) | ✅ **390 passed** (286 unit + 104 integration), 1 skipped (opt-in live test) |
+| Unit tests alone (`-m "not integration"`) | ✅ 286 passed |
+| Live TMS smoke test (`--run-tms-live`) | ✅ 1 passed |
+| ruff check / format, `alembic check` | ✅ clean (95 files); no new operations (no schema change) |
+| **Worker run against the real sandbox** (dev tenant, dev DB, ~5 min) | ✅ full scan = 41 requests over 3 ticks (19 + 17 + 5 pages); **2,001 cases** (2,000 seed + 1 sandbox), 0 skipped; **0 × 429**; 5 random 500s, all retried; all 2,001 customers had exactly one opener after ~5 min (100 per 15 s) |
+| R-01 end to end | ✅ a sandbox NDR created mid-backlog became a case after **115 s** and had its opener (Hinglish, its own language) after **120 s**, ahead of ~1,000 older pending cases. That was during the first full scan, the slowest case; between scans the tail poll runs every 60 s |
+| Worker log | ✅ 27 lines: counts and path templates only; no phone, name, address or pincode |
+| Leftovers | ✅ 0 `rf_test_*` schemas, 0 advisory locks, 0 `rf:*` Redis keys after the run |
+| Secrets | ✅ guard script OK (138 tracked files) |
+| Frontend regression | ✅ 25 tests, typecheck 0, lint 0 (frontend unchanged) |
+
+Bugs found by the tests:
+- `logger.info(..., extra={"created": n})` raises `KeyError`: `created` is a `LogRecord`
+  attribute. Tests missed it at first because INFO is off by default in tests; it would
+  have crashed every production tick that found a new NDR. Extras are now prefixed
+  (`ndr_created`) and a test logs at INFO.
+- A worker test counted "log records with a traceback", so it passed even when a job's
+  own failure was reported as "lock unavailable". It now asserts the message.
+- `Row.tuple()` is deprecated in SQLAlchemy 2.1; rows unpack directly.
+
+### Decisions
+
+| Decision | Why |
+|---|---|
+| Polling only, no webhook | A8 / CALL:5: the webhook drops events and needs a public URL; the tail poll already finds a new NDR within ~1 minute |
+| Scan tail → head | The only order in which "closed NDRs shift left" cannot hide an NDR |
+| Opener and reminder are templates | Every customer gets them: cheap (K8), predictable, reviewable; the LLM starts with the reply (Phase 5/6) |
+| Hand-off note as a `system` message, no new column | The desk sees why; no schema change. A `handoff_reason` column can come with the dashboard (Phase 9) if needed |
+| `suppressed` also covers "opted out before the reminder" | One rule at every send: on the list → close, send nothing |
+| Outbox retry worker **moved to Phase 6** | It must also close the case on success, and those outcome rules are Phase 6's; nothing in Phase 4 creates TMS writes |
+
+### Open items
+
+- Opener / reminder wording in Hindi, Hinglish and Tamil needs a native speaker's review.
+- Silence *after* the customer has replied is Phase 6 (the sweeper only handles "never replied").
+- NDRs closed in the TMS by someone else are not noticed (the feed drops them); Phase 6
+  re-reads the shipment before acting.
+- The dev DB now holds the dev tenant's 2,001 cases with openers (local only). If the
+  worker runs again more than 30 min later, they all get their one reminder, then go to the desk.
+- One more NDR on the dev sandbox tenant (created for the R-01 check; no delete endpoint).
+- Docker runtime still unverified, so the new `worker` service is too; Q1, Q3–Q5 open.
+
 ### Next phase
 
-Phase 4: NDR ingestion and workers. **Approved; in progress.**
+Phase 5: AI agent foundation. **Waiting for approval.**

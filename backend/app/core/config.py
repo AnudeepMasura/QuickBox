@@ -61,6 +61,14 @@ class Settings(BaseSettings):
     # customer is usually waiting on the other end).
     tms_max_wait_seconds: float = Field(default=15.0, ge=0)
 
+    # Workers (Phase 4). New NDRs are found within one poll interval (R-01: first
+    # contact within 30 minutes); the full scan is the safety net (R-03).
+    ndr_poll_interval_seconds: float = Field(default=60.0, gt=0)
+    ndr_full_scan_interval_minutes: int = Field(default=30, ge=1)
+    # R-04 timings: Q2's proposed defaults until the client decides.
+    no_reply_reminder_after_minutes: int = Field(default=30, ge=1)
+    no_reply_hand_off_after_minutes: int = Field(default=30, ge=1)
+
     llm_provider: Literal["gemini"] = "gemini"
     gemini_api_key: SecretStr | None = None
     llm_model: str | None = None

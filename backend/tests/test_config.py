@@ -165,3 +165,39 @@ def test_tms_client_settings_reject_nonsense(
 ) -> None:
     with pytest.raises(ValidationError):
         make_settings(**override)
+
+
+def test_worker_timing_defaults(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+
+    # R-01 allows 30 minutes to first contact; polling every minute leaves room.
+    assert settings.ndr_poll_interval_seconds == 60.0
+    assert settings.ndr_full_scan_interval_minutes == 30
+    # Q2's proposed defaults until the client decides.
+    assert settings.no_reply_reminder_after_minutes == 30
+    assert settings.no_reply_hand_off_after_minutes == 30
+
+
+def test_worker_timings_can_be_tuned(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings(no_reply_reminder_after_minutes=45, ndr_poll_interval_seconds=30)
+
+    assert (settings.no_reply_reminder_after_minutes, settings.ndr_poll_interval_seconds) == (
+        45,
+        30.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"ndr_poll_interval_seconds": 0},
+        {"ndr_full_scan_interval_minutes": 0},
+        {"no_reply_reminder_after_minutes": 0},
+        {"no_reply_hand_off_after_minutes": 0},
+    ],
+)
+def test_worker_timings_reject_nonsense(
+    make_settings: Callable[..., Settings], override: dict[str, float]
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**override)

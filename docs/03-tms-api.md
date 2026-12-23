@@ -121,7 +121,8 @@ NDR (OBS):
 |---|---|
 | `?awb=X` | same envelope, one item, `per_page: 1`; works for **open and closed** NDRs |
 | Order | **seed order**, not sorted by `attempted_at`. Closed NDRs drop out; the rest keep their relative order. |
-| New NDRs (`POST /v1/sandbox/ndr`) | **appended at the tail** (last positions of the last page) |
+| New NDRs (`POST /v1/sandbox/ndr`) | **appended at the tail** (last positions of the last page); `attempted_at` is the creation time |
+| Page past the end | **200**, `data: []`, `next_page: null`, `total` still the current total (page 41 and 9999 of 40, 2026-12-23) |
 | Which writes **close** an NDR | **re-attempt** and **RTO** move it from `open` to `closed` (total 2000 + 2 created − 5 closed = 1997 open). **Address, prepaid and opt-out leave it open.** |
 | Closed list order | seed order as well |
 | IDs | seed AWB `AAA9A99999999`-like, sandbox AWB/NDR id 12 random letters+digits: only "alphanumeric" is safe to assume |
@@ -212,16 +213,18 @@ an answer about the request.
 Local validation always runs before the TMS: IST date window (today … +3, never Sunday),
 slot enum, 6-digit ASCII pincode, then the TMS pincode check before any address write.
 
-## How our code uses this (Phase 3)
+## How our code uses this (Phases 3–4)
 
 | Observation | Code |
 |---|---|
 | 30 requests/window per key, 5xx count, 429 + `Retry-After` | `integrations/tms/rate_limiter.py`: one sliding-window budget in Redis shared by every process; background polling (LOW) may use only part of it; a 429 pauses every caller for `Retry-After` (capped at 120 s) |
 | Random fast 500s | `integrations/tms/client.py`: retries 5xx, timeouts and network errors with exponential backoff + full jitter (`TMS_MAX_ATTEMPTS`), each attempt spending a slot; any other 4xx → `TmsRejectedError` with the error `code` only |
-| Keys global per tenant; reused key replays silently | `integrations/tms/idempotency.py`: key = hash of (NDR id, action, exact payload); the client rejects a write answer for another AWB (`TmsProtocolError`) |
+| Keys global per tenant; reused key replays silently | `integrations/tms/idempotency.py`: key = hash of (NDR id, action, intent id); a new intent supersedes older pending ones of its type; the client rejects a write answer for another AWB (`TmsProtocolError`) |
 | TMS double-books, undoes RTO, messages opted-out customers | `services/tms_writes.py`: per-case advisory lock, outbox row first, IST date check, shipment re-read before every write except opt-out, same key on every retry |
 | Response shapes | `integrations/tms/schemas.py`: only DOC/OBS fields; unknown response fields ignored, unknown request fields refused; PII hidden from reprs and validation errors |
 | URLs carry AWBs/pincodes | `httpx2`/`httpcore2` request logs silenced; their exception text redacted in tracebacks; retry warnings log the path template only |
+| Feed: seed order, closures shift left, new NDRs at the tail, no `since` filter | `services/ndr_feed.py`: full scan **tail → head** at start and every 30 min (closures only move NDRs onto pages not read yet); last two pages every 60 s in between; an empty page past the end → re-read the real tail; out of budget → pause, resume next tick |
+| One malformed NDR in a page | `NdrPage` drops and counts it (`skipped`), so the other items still reach ingestion |
 | Live check | `tests/integration/test_tms_live.py` (opt-in `--run-tms-live`): real list/read/pincode/write/replay/wrong-AWB/`BAD_DATE` on a throwaway tenant |
 
 ## Verbatim docs (`GET /`, text/plain, 1,034 bytes, fetched 2026-12-23)

@@ -1,0 +1,126 @@
+"""OutreachService: every pending case gets one opener, newest first (R-01, A7, K5)."""
+
+import uuid
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.models import Conversation, Message, NdrCase
+from app.models.enums import (
+    CaseOutcome,
+    CaseStatus,
+    ConversationHandler,
+    Language,
+    MessageSender,
+    ReasonCode,
+)
+from app.repositories.cases import CaseRepository
+from app.repositories.suppressions import SuppressionRepository
+from app.services.outreach import OutreachResult, OutreachService
+from app.services.outreach_templates import opener
+from tests.factories import FIXED_ATTEMPT_TIME, make_new_case
+
+pytestmark = [pytest.mark.integration, pytest.mark.anyio]
+
+Sessions = async_sessionmaker[AsyncSession]
+
+
+async def add_case(sessions: Sessions, **overrides: Any) -> NdrCase:
+    async with sessions.begin() as session:
+        case, _ = await CaseRepository(session).add_if_new(make_new_case(**overrides))
+        return case
+
+
+async def load(sessions: Sessions, case_id: uuid.UUID) -> NdrCase:
+    async with sessions() as session:
+        case = await session.get(NdrCase, case_id)
+        assert case is not None
+        return case
+
+
+async def conversations(sessions: Sessions) -> dict[uuid.UUID, Conversation]:
+    async with sessions() as session:
+        return {c.case_id: c for c in (await session.scalars(select(Conversation))).all()}
+
+
+async def messages(sessions: Sessions, conversation_id: uuid.UUID) -> list[tuple[str, str]]:
+    async with sessions() as session:
+        query = (
+            select(Message).where(Message.conversation_id == conversation_id).order_by(Message.id)
+        )
+        return [(m.sender, m.body) for m in (await session.scalars(query)).all()]
+
+
+async def test_a_pending_case_gets_one_opener_in_its_language(db_sessions: Sessions) -> None:
+    case = await add_case(
+        db_sessions,
+        preferred_language=None,
+        city="Chennai",
+        reason_code=ReasonCode.ADDRESS_ISSUE,
+        customer_name="Test Customer",
+        brand="Test Brand",
+    )
+
+    result = await OutreachService(db_sessions).open_conversations()
+
+    assert result == OutreachResult(opened=1, suppressed=0)
+    conversation = (await conversations(db_sessions))[case.id]
+    assert (conversation.language, conversation.handler, conversation.reminder_sent_at) == (
+        Language.TA,
+        ConversationHandler.BOT,
+        None,
+    )
+    assert await messages(db_sessions, conversation.id) == [
+        (
+            MessageSender.BOT,
+            opener(Language.TA, ReasonCode.ADDRESS_ISSUE, name="Test Customer", brand="Test Brand"),
+        )
+    ]
+    assert (await load(db_sessions, case.id)).status is CaseStatus.IN_PROGRESS
+
+
+async def test_the_newest_failed_attempts_are_contacted_first(db_sessions: Sessions) -> None:
+    oldest, middle, newest = [
+        await add_case(db_sessions, attempted_at=FIXED_ATTEMPT_TIME + timedelta(hours=h))
+        for h in (0, 1, 2)
+    ]
+    service = OutreachService(db_sessions, batch_size=2)
+
+    await service.open_conversations()
+    assert set(await conversations(db_sessions)) == {middle.id, newest.id}
+
+    await service.open_conversations()
+    assert oldest.id in await conversations(db_sessions)
+
+
+async def test_a_suppressed_customer_is_never_messaged(db_sessions: Sessions) -> None:
+    case = await add_case(db_sessions)
+    async with db_sessions.begin() as session:
+        await SuppressionRepository(session).add(case.customer_phone_hash)
+
+    result = await OutreachService(db_sessions).open_conversations()
+
+    assert result == OutreachResult(opened=0, suppressed=1)
+    assert await conversations(db_sessions) == {}
+    closed = await load(db_sessions, case.id)
+    assert (closed.status, closed.outcome) == (CaseStatus.CLOSED, CaseOutcome.SUPPRESSED)
+    assert closed.closed_at is not None
+
+
+async def test_only_pending_cases_are_contacted_and_only_once(db_sessions: Sessions) -> None:
+    pending = await add_case(db_sessions)
+    already_handled = await add_case(db_sessions)
+    async with db_sessions.begin() as session:
+        handled = await session.get(NdrCase, already_handled.id)
+        assert handled is not None
+        handled.status = CaseStatus.HANDED_OFF
+    service = OutreachService(db_sessions)
+
+    first = await service.open_conversations()
+    second = await service.open_conversations()
+
+    assert (first.opened, second.opened) == (1, 0)
+    assert set(await conversations(db_sessions)) == {pending.id}

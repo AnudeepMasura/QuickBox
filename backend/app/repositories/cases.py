@@ -1,10 +1,13 @@
 """Data access for NDR cases."""
 
-from sqlalchemy import select
+import uuid
+
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import NdrCase
+from app.models.enums import CaseOutcome, CaseStatus
 from app.schemas.cases import NewCase
 
 
@@ -35,3 +38,13 @@ class CaseRepository:
             select(NdrCase).where(NdrCase.tms_ndr_id == new_case.tms_ndr_id)
         )
         return existing.scalar_one(), False
+
+    async def close(self, case_id: uuid.UUID, outcome: CaseOutcome) -> bool:
+        """Close an open case. Returns False if it was already closed (outcomes are final)."""
+        statement = (
+            update(NdrCase)
+            .where(NdrCase.id == case_id, NdrCase.status != CaseStatus.CLOSED)
+            .values(status=CaseStatus.CLOSED, outcome=outcome, closed_at=func.now())
+            .returning(NdrCase.id)
+        )
+        return (await self._session.execute(statement)).scalar_one_or_none() is not None

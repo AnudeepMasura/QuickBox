@@ -8,7 +8,12 @@ from typing import Any, Final
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.core.config import Settings
 
@@ -31,6 +36,12 @@ def create_db_engine(settings: Settings) -> AsyncEngine:
         connect_args={"timeout": DB_CONNECT_TIMEOUT_SECONDS},
         **ENGINE_OPTIONS,
     )
+
+
+def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    # expire_on_commit=False: async code cannot lazy-load, so attributes must stay
+    # readable after a commit (the services read ids and fields afterwards).
+    return async_sessionmaker(engine, expire_on_commit=False)
 
 
 async def ping_database(engine: AsyncEngine) -> None:

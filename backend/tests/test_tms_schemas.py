@@ -93,6 +93,24 @@ def test_parses_an_ndr_page() -> None:
     page = NdrPage.model_validate(fake.ndr_page([fake.ndr()], total=2000, next_page=2))
 
     assert (len(page.data), page.total, page.next_page) == (1, 2000, 2)
+    assert page.skipped == 0
+
+
+def test_a_malformed_ndr_is_skipped_and_counted_not_fatal_for_its_page() -> None:
+    # One bad item must not hide the other 49 from ingestion, on every poll, forever.
+    good = fake.ndr(ndr_id="NDRGOOD1")
+    bad = fake.ndr(ndr_id="NDRBAD1", reason_code="SOMETHING_NEW")
+    no_customer = {k: v for k, v in fake.ndr(ndr_id="NDRBAD2").items() if k != "customer"}
+
+    page = NdrPage.model_validate(fake.ndr_page([bad, good, no_customer, "not an object"]))
+
+    assert [n.ndr_id for n in page.data] == ["NDRGOOD1"]
+    assert page.skipped == 3
+
+
+def test_a_page_without_a_data_list_is_still_rejected() -> None:
+    with pytest.raises(ValidationError):
+        NdrPage.model_validate(fake.ndr_page([]) | {"data": None})
 
 
 def test_parses_the_write_response_with_a_booked_reattempt() -> None:
