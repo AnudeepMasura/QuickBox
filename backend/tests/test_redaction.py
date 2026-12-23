@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from app.security.redaction import redact
+from app.security.redaction import PINCODE, looks_like_address, redact
 
 # (message, the private values that must not survive)
 ADDRESS_MESSAGES = [
@@ -141,6 +141,9 @@ def test_redacting_twice_changes_nothing_more() -> None:
         ("Lotus Park 3 / 21, can I pay online", "Lotus Park"),
         # A landmark cue in any clause, even one the address parser cut as a lead-in.
         ("Near City Mall. Come at 5 pm", "City Mall"),
+        # ... and when the cue is abbreviated: its full stop is not a clause break.
+        ("Opp. City Mall. Come at 5 pm", "City Mall"),
+        ("Nr. City Mall. Come at 5 pm", "City Mall"),
     ],
 )
 def test_the_wider_net(text: str, private: str) -> None:
@@ -177,10 +180,45 @@ def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
         "a" * 20000,
         "x. " * 5000 + "Flat 9, 799034",
         "a@" * 10000,
+        "a" * 20000 + "@okaxis",
+        "a." * 10000,
     ],
-    ids=["whitespace-run", "long-word", "many-sentences", "many-at-signs"],
+    ids=["whitespace-run", "long-word", "many-sentences", "many-at-signs", "long-handle", "dots"],
 )
 def test_hostile_input_stays_fast(text: str) -> None:
     started = time.perf_counter()
     redact(text)
     assert time.perf_counter() - started < 1.0
+
+
+# ---------- security review 2 (2026-12-23) ----------
+
+
+@pytest.mark.parametrize("text", ["Lotus Park Nashik-799038", "Pin-799038", "pincode799038"])
+def test_a_pincode_glued_to_letters_or_a_hyphen_is_still_a_pincode(text: str) -> None:
+    assert PINCODE in redact(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # The name is part of the handle: the handle must go first, whole.
+        ("Pay to rk.sharma@okaxis please", "Pay to [UPI_ID] please"),
+        ("Mail rk.sharma@example.com", "Mail [EMAIL]"),
+    ],
+)
+def test_a_handle_holding_the_name_is_redacted_whole(text: str, expected: str) -> None:
+    assert redact(text, names=["Ravi Sharma"]) == expected
+
+
+def test_a_handle_longer_than_the_rfc_limit_is_still_redacted() -> None:
+    # Customers do not follow RFC 5321; a length limit must not let a handle through.
+    assert redact("pay to " + "a" * 100 + "@okaxis") == "pay to [UPI_ID]"
+
+
+def test_customer_brackets_cannot_pass_for_our_placeholders() -> None:
+    # Only our own placeholders are ignored when looking for an address, so a
+    # customer's "[CITYMALL]" must not look like one.
+    assert "CITYMALL" not in redact("near [CITYMALL]. Come at 5 pm")
+    assert looks_like_address("near [CITYMALL]")
+    assert redact("[CITYMALL] [x]") == "(CITYMALL) (x)"

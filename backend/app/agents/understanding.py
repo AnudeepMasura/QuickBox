@@ -37,7 +37,7 @@ from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
 from app.nlu.schedule import day_offset, slot
 from app.nlu.text import clauses, words
-from app.security.redaction import ADDRESS, LANDMARK, redact
+from app.security.redaction import ADDRESS, LANDMARK, PINCODE, redact
 
 logger = logging.getLogger(__name__)
 
@@ -188,10 +188,10 @@ class UnderstandingAgent:
 
     async def _classify(self, state: _State) -> _State:
         signals, redacted = state["signals"], state["redacted"]
-        if ADDRESS in redacted or LANDMARK in redacted:
-            # The redactor's wider net found an address the parser did not; the
-            # words around it may be the rest of that address. Checked on the whole
-            # text: the cut below must not hide a late address.
+        if any(placeholder in redacted for placeholder in (ADDRESS, LANDMARK, PINCODE)):
+            # The redactor's wider net found an address sign the parser did not;
+            # the words around it may be the rest of that address. Checked on the
+            # whole text: the cut below must not hide a late address.
             return {"understanding": _withheld(signals)}
         redacted = redacted[:LLM_MESSAGE_MAX_CHARS]
         if self._llm is None or not redacted.strip():

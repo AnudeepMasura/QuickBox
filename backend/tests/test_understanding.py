@@ -167,6 +167,10 @@ async def test_no_private_data_reaches_the_llm() -> None:
         "Deliver to Lotus Park, Tulsinagar",
         # A pincode-sized number: it may be one, so the words around it may be an address.
         "My order 123456 has not arrived yet",
+        # ... even glued to a city name.
+        "Lotus Park Nashik-799038, can I pay online",
+        # An abbreviated landmark cue in a lead-in.
+        "Opp. City Mall. Come at 5 pm",
     ],
 )
 async def test_a_message_holding_an_address_never_reaches_the_llm(message: str) -> None:

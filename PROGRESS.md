@@ -654,6 +654,34 @@ Mysore"), still reaches the LLM redacted of nothing. Verified by hand, not hidde
 clean; `alembic check` clean. Rules eval unchanged on all 28 metrics (redaction 121/121
 no leak, 378/378 untouched, so no ordinary gold message is withheld).
 
+### Follow-up: second security review (of `c2a25f2`, 2026-12-23)
+
+A second automated review found 5 more ways text could reach the LLM. **All 5 reproduced
+first** (synthetic text): "Lotus Park Nashik-799038" went out as `Nashik-[NUMBER]`; "Opp. City
+Mall. Come at 5 pm" went out whole; `rk.sharma@okaxis` became `rk.[NAME]@okaxis` (the
+handle no longer matched); a 70-character UPI handle went out whole; a customer's
+"[CITYMALL]" passed for our placeholder, so its landmark cue was not seen.
+
+| Finding | Fix | Tests (red first) |
+|---|---|---|
+| 1. Pincode glued to letters or a hyphen | Exactly 6 digits glued to letters or a hyphen → `[PINCODE]`; `[PINCODE]` now withholds the message too | glued-pincode test (3), withheld test (+2 cases) |
+| 2. "Opp." / "Nr.": the abbreviation's full stop split the cue from its landmark | Shared `NOT_AFTER_ABBREVIATION` lookbehinds in the cue check and the redactor's clause split | `test_the_wider_net` (+2) |
+| 3. Name replaced inside a handle, so the handle no longer matched | Handles redacted right after phones, before the address and names | handle-holding-name test (2) |
+| 4. Handle length limits failed open | Limits removed; the lookbehind alone keeps the scan linear | over-long handle test; hostile `long-handle` and `dots` timing cases |
+| 5. Customer text could pass for a placeholder | Customer square brackets become round; only our exact placeholders are ignored | bracket test |
+
+One test of mine was wrong while red: it expected a customer-typed `[ADDRESS]` to become
+`(ADDRESS)`, which breaks the older "redacting twice changes nothing more" test. Our exact
+placeholders now stay as typed (the agent then withholds: the safe side), and the test
+checks a non-placeholder bracket instead.
+
+Mutation checks: 9 of 9 caught (no `[PINCODE]` withhold, no glued pincode, no handle
+redaction, handles moved after names, bounded handle, generic placeholder, no bracket
+rounding, cue split at an abbreviation, clause split at an abbreviation).
+
+**Result:** 667 passed (563 unit + 104 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean. Rules eval unchanged on all 28 metrics.
+
 ### Next phase
 
 Phase 6: Conversation workflows. **Waiting for approval.**

@@ -38,6 +38,11 @@ _ABBREVIATIONS = frozenset(
 )
 # Longer than the longest abbreviation ("h.no", "shri").
 _ABBREVIATION_LOOKBACK = 8
+# Put before a full-stop pattern: the stop of an abbreviation ends nothing. Splitting
+# "Opp. City Mall" there would part the landmark from its cue.
+NOT_AFTER_ABBREVIATION = "".join(rf"(?<!\b{re.escape(a)})" for a in sorted(_ABBREVIATIONS))
+# Pieces checked for a landmark cue: any full stop counts ("Mall.Come" too).
+_CUE_PIECE_BREAK = re.compile(rf"[,!?\n\u0964]|{NOT_AFTER_ABBREVIATION}\.", re.IGNORECASE)
 _STARTER = re.compile(
     r"^(?:it\s+is|it['\u2019]?s|this\s+is"
     r"|(?:my\s+|the\s+)?(?:new\s+|correct\s+|full\s+|right\s+)?address\s+is)\s+",
@@ -107,7 +112,7 @@ def has_landmark_cue(text: str) -> bool:
     "X ke paas"). For redaction, which must see cues the parser skips as lead-in."""
     return any(
         _landmark(piece.strip(_SEGMENT_EDGES)) is not None
-        for piece in re.split(r"[,.!?\n\u0964]", tidy(text))
+        for piece in _CUE_PIECE_BREAK.split(tidy(text))
     )
 
 

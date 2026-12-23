@@ -12,7 +12,12 @@ then the parsed address, then wider nets for what the parser could not see.
 import re
 from collections.abc import Iterable
 
-from app.nlu.address import LINE1_SEPARATOR, has_landmark_cue, parse_address
+from app.nlu.address import (
+    LINE1_SEPARATOR,
+    NOT_AFTER_ABBREVIATION,
+    has_landmark_cue,
+    parse_address,
+)
 from app.nlu.text import PHONE_NUMBER, has_phrase, normalize, tidy
 
 PHONE = "[PHONE]"
@@ -28,21 +33,32 @@ NUMBER = "[NUMBER]"
 # Name parts shorter than this ("Al", "Om") also occur inside ordinary words.
 NAME_PART_MIN_LENGTH = 3
 
+_OUR_PLACEHOLDERS = (PHONE, ADDRESS, LANDMARK, PINCODE, EMAIL, UPI_ID, NAME, IDENTIFIER, NUMBER)
+_PLACEHOLDER = re.compile("|".join(re.escape(p) for p in _OUR_PLACEHOLDERS))
+# A customer's square bracket becomes a round one, so only our exact placeholders
+# keep theirs (they stay, so that redacting twice changes nothing more).
+_PLACEHOLDER_OR_BRACKET = re.compile(rf"{_PLACEHOLDER.pattern}|[\[\]]")
+_ROUND_BRACKET = {"[": "(", "]": ")"}
+
 # handle@provider: an e-mail when the provider part has a dot, else a UPI id
-# ("name@okaxis"). Bounded lengths (RFC limits) keep the scan linear on long words.
-_HANDLE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})*")
-_PLACEHOLDER = re.compile(r"\[[A-Z_]+\]")
+# ("name@okaxis"). No length limit: customers ignore RFC limits, and a limit lets a
+# long handle through. The lookbehind lets a match start only where a run of handle
+# characters starts, which keeps the scan linear on long words.
+_HANDLE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*")
 # House numbers: "B-14", "#42", "12/4". A date written 12/4 also matches; it is
 # withheld from the LLM too (fail closed), and the customer's read-back corrects it.
 # Spaces were collapsed by tidy(), so " ?" is enough around the slash.
 _HOUSE_NUMBER = re.compile(
     r"(?<!\w)(?:[A-Za-z]{1,3}-\d{1,5}|#\s?\d{1,5}|\d{1,5} ?/ ?\d{1,5})(?!\w)"
 )
-_PINCODE_LIKE = re.compile(r"(?<![\w-])(?:\d{3} \d{3}|\d{5,7})(?![\w-])")
+# Stand-alone 5 to 7 digits (as the parser reads a pincode), or exactly 6 glued to
+# letters or a hyphen ("Nashik-411038", "pincode411038").
+_PINCODE_LIKE = re.compile(r"(?<![\w-])(?:\d{3} \d{3}|\d{5,7})(?![\w-])|(?<!\d)\d{3} ?\d{3}(?!\d)")
 # House numbers, amounts, ids: none of them help the LLM understand the request.
 _LONG_NUMBER = re.compile(r"\d{3,}")
-# Sentence and clause breaks; the delimiters are kept when splitting.
-_CLAUSE_BREAK = re.compile(r"([,\n!?\u0964]|\.(?=\s|$))")
+# Sentence and clause breaks; the delimiters are kept when splitting. An
+# abbreviation's full stop ("Opp. City Mall") is not one.
+_CLAUSE_BREAK = re.compile(rf"([,\n!?\u0964]|{NOT_AFTER_ABBREVIATION}\.(?=\s|$))", re.IGNORECASE)
 
 # Words that only occur in addresses: the clause holding one is removed whole.
 _LOCALITY_WORDS = (
@@ -132,7 +148,10 @@ _STRUCTURE_WORDS = (
 
 def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] = ()) -> str:
     """`names`: the customer's name as the TMS has it. `identifiers`: AWB, NDR id."""
-    text = PHONE_NUMBER.sub(PHONE, tidy(text))
+    text = _PLACEHOLDER_OR_BRACKET.sub(_round_bracket, tidy(text))
+    text = PHONE_NUMBER.sub(PHONE, text)
+    # Before names: a handle may hold the name ("rk.sharma@okaxis") and must go whole.
+    text = _HANDLE.sub(_handle_placeholder, text)
 
     parsed = parse_address(text)
     if parsed is not None:
@@ -143,10 +162,13 @@ def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] =
 
     text = _replace_whole(text, identifiers, IDENTIFIER)
     text = _replace_whole(text, _name_variants(names), NAME)
-    text = _HANDLE.sub(_handle_placeholder, text)
     text = _redact_address_clauses(text)
     text = _PINCODE_LIKE.sub(PINCODE, text)
     return _LONG_NUMBER.sub(NUMBER, text)
+
+
+def _round_bracket(match: re.Match[str]) -> str:
+    return _ROUND_BRACKET.get(match.group(), match.group())
 
 
 def _handle_placeholder(match: re.Match[str]) -> str:
