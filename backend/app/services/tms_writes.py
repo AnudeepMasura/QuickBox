@@ -2,16 +2,18 @@
 
 Facts behind each rule: docs/03-tms-api.md ("Idempotency", "Write guards").
 
-Flow of execute():
+Flow of execute(), all under a per-case advisory lock (one write flow per case,
+across every process; Postgres drops the lock if the holder dies):
 1. Record the intent (or find it): one row per Idempotency-Key, committed
    before any HTTP call. A finished row is returned as is, never re-sent.
-2. Re-attempts only: refuse a date outside the IST window (no TMS call), then
-   re-read the shipment and refuse if it is already booked, RTO'd or opted out.
-   The TMS double-books and reverses RTOs on its own (OBS), so this is our job.
-3. Count the attempt (committed), then send. No DB transaction is held open
+2. Re-attempts: refuse a date outside the IST window (no TMS call).
+3. Every write except opt-out: re-read the shipment and refuse what its state
+   forbids. The TMS double-books, reverses RTOs and messages opted-out
+   customers on its own (OBS), so these guards are ours.
+4. Count the attempt (committed), then send. No DB transaction is held open
    while waiting on the network.
-4. Record the result: success/rejection finish the row; a transient failure
-   leaves it pending, and the next execute() re-sends the same key.
+5. Record the result: success/rejection finish the row; a transient or key
+   failure leaves it pending, and the next run re-sends the same key.
 """
 
 import uuid
@@ -19,8 +21,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.core.locks import LockNamespace, advisory_lock
 from app.integrations.tms.client import TmsClient
 from app.integrations.tms.errors import TmsProtocolError, TmsRejectedError, TmsTransientError
 from app.integrations.tms.idempotency import derive_idempotency_key
@@ -34,7 +37,7 @@ from app.integrations.tms.schemas import (
     TmsWriteRequest,
 )
 from app.models import NdrCase
-from app.models.enums import TmsActionStatus
+from app.models.enums import TmsActionStatus, TmsActionType
 from app.repositories.tms_actions import TmsActionRepository
 
 # Our own codes, stored in tms_actions.last_error_code. The GUARD_ prefix keeps
@@ -49,9 +52,34 @@ REJECTED_WITHOUT_CODE = "REJECTED"
 # OBS: every successful write answered 200.
 WRITE_SUCCESS_HTTP_STATUS = 200
 
+# Every action type must appear here to be writable at all (fail closed).
+GUARDED_ACTIONS = frozenset(
+    {
+        TmsActionType.REATTEMPT,
+        TmsActionType.ADDRESS_UPDATE,
+        TmsActionType.PAYMENT_MODE,
+        TmsActionType.RTO,
+        TmsActionType.OPT_OUT,
+    }
+)
+# A booked re-attempt conflicts with another booking and with a return.
+_BLOCKED_BY_A_BOOKING = frozenset({TmsActionType.REATTEMPT, TmsActionType.RTO})
+
 
 class CaseNotFoundError(LookupError):
     pass
+
+
+class WriteInProgressError(TmsTransientError):
+    """Another write flow holds this case right now. Nothing was recorded: try later."""
+
+
+class ActionStateConflictError(RuntimeError):
+    """The row was finished by someone else while our send was in flight.
+
+    Should be impossible under the per-case lock; raised loudly instead of
+    silently keeping whichever outcome landed first.
+    """
 
 
 class WriteOutcome(BaseModel):
@@ -64,21 +92,37 @@ class WriteOutcome(BaseModel):
     shipment: ShipmentState | None = None
 
 
-def reattempt_refusal(
-    shipment: ShipmentState, request: ReattemptRequest, *, resend: bool
-) -> str | None:
-    """Why this re-attempt must not be sent, or None if it may.
+def needs_shipment_read(request: TmsWriteRequest) -> bool:
+    # Opt-out is the safety action: always allowed, so its state does not matter.
+    return request.action is not TmsActionType.OPT_OUT
 
-    `resend` means an earlier attempt may already have reached the TMS.
+
+def _shows_our_earlier_write(shipment: ShipmentState, request: TmsWriteRequest) -> bool:
+    if isinstance(request, ReattemptRequest):
+        return shipment.next_attempt == NextAttempt(date=request.date, slot=request.slot)
+    if request.action is TmsActionType.RTO:
+        return shipment.status == STATUS_RTO_CONFIRMED
+    return False
+
+
+def write_refusal(shipment: ShipmentState, request: TmsWriteRequest, *, resend: bool) -> str | None:
+    """Why this write must not be sent, or None if it may.
+
+    `resend` means an earlier attempt of this same row may already have reached
+    the TMS; if the shipment shows exactly that effect, the replay is harmless.
     """
-    if resend and shipment.next_attempt == NextAttempt(date=request.date, slot=request.slot):
-        # Our own earlier send got through; the same key replays it harmlessly.
+    if request.action not in GUARDED_ACTIONS:
+        raise ValueError(f"no write guard for action {request.action}")
+    if not needs_shipment_read(request):
+        return None
+    if resend and _shows_our_earlier_write(shipment, request):
         return None
     if shipment.opted_out:
         return GUARD_OPTED_OUT
     if shipment.status == STATUS_RTO_CONFIRMED:
         return GUARD_RTO_CONFIRMED
-    if shipment.next_attempt is not None or shipment.status == STATUS_REATTEMPT_SCHEDULED:
+    is_booked = shipment.next_attempt is not None or shipment.status == STATUS_REATTEMPT_SCHEDULED
+    if request.action in _BLOCKED_BY_A_BOOKING and is_booked:
         return GUARD_ALREADY_SCHEDULED
     return None
 
@@ -89,25 +133,46 @@ class TmsWriteService:
         sessions: async_sessionmaker[AsyncSession],
         tms: TmsClient,
         *,
+        lock_engine: AsyncEngine,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._sessions = sessions
         self._tms = tms
+        self._lock_engine = lock_engine
         self._clock = clock
 
-    async def execute(self, case_id: uuid.UUID, request: TmsWriteRequest) -> WriteOutcome:
-        """Send `request` for the case at most once.
+    async def execute(
+        self, case_id: uuid.UUID, request: TmsWriteRequest, *, intent_id: str
+    ) -> WriteOutcome:
+        """Send `request` for the case at most once per intent.
 
-        Raises TmsTransientError (row stays pending: call again later),
-        TmsProtocolError (row failed: needs a human), DuplicateReattemptError,
-        CaseNotFoundError.
+        `intent_id` names one decision to write (in Phase 6: the customer's
+        confirming message). Re-running the same intent never writes twice.
+
+        Raises TmsTransientError (incl. WriteInProgressError and
+        TmsConfigurationError: row stays pending or was never created, so call
+        again later), TmsProtocolError (row failed: needs a human),
+        DuplicateReattemptError, IdempotencyKeyReuseError, CaseNotFoundError,
+        ActionStateConflictError.
         """
+        if request.action not in GUARDED_ACTIONS:
+            raise ValueError(f"no write guard for action {request.action}")
+        async with advisory_lock(self._lock_engine, LockNamespace.TMS_WRITE, str(case_id)) as held:
+            if not held:
+                raise WriteInProgressError("another TMS write for this case is in progress")
+            return await self._execute_locked(case_id, request, intent_id)
+
+    async def _execute_locked(
+        self, case_id: uuid.UUID, request: TmsWriteRequest, intent_id: str
+    ) -> WriteOutcome:
         async with self._sessions.begin() as session:
             case = await session.get(NdrCase, case_id)
             if case is None:
                 raise CaseNotFoundError("no such case")
             awb = case.awb
-            key = derive_idempotency_key(tms_ndr_id=case.tms_ndr_id, request=request)
+            key = derive_idempotency_key(
+                tms_ndr_id=case.tms_ndr_id, action=request.action, intent_id=intent_id
+            )
             action, _ = await TmsActionRepository(session).create_pending(
                 case_id=case_id,
                 action_type=request.action,
@@ -121,10 +186,9 @@ class TmsWriteService:
             return WriteOutcome(action_id=action_id, status=status, error_code=error_code)
 
         try:
-            if isinstance(request, ReattemptRequest):
-                refusal = await self._reattempt_refusal(awb, request, resend=attempts > 0)
-                if refusal is not None:
-                    return await self._fail(action_id, http_status=None, error_code=refusal)
+            refusal = await self._refusal(awb, request, resend=attempts > 0)
+            if refusal is not None:
+                return await self._fail(action_id, http_status=None, error_code=refusal)
             async with self._sessions.begin() as session:
                 await TmsActionRepository(session).start_attempt(action_id)
             shipment = await self._tms.write(awb, request, idempotency_key=key)
@@ -149,14 +213,16 @@ class TmsWriteService:
             action_id=action_id, status=TmsActionStatus.SUCCEEDED, shipment=shipment
         )
 
-    async def _reattempt_refusal(
-        self, awb: str, request: ReattemptRequest, *, resend: bool
-    ) -> str | None:
+    async def _refusal(self, awb: str, request: TmsWriteRequest, *, resend: bool) -> str | None:
         # The date check needs no TMS call: never spend a rate-limited request on it.
-        if not is_bookable(request.date, today=ist_today(self._clock())):
+        if isinstance(request, ReattemptRequest) and not is_bookable(
+            request.date, today=ist_today(self._clock())
+        ):
             return GUARD_DATE_NOT_BOOKABLE
+        if not needs_shipment_read(request):
+            return None
         shipment = await self._tms.get_shipment(awb)
-        return reattempt_refusal(shipment, request, resend=resend)
+        return write_refusal(shipment, request, resend=resend)
 
     async def _fail(
         self, action_id: uuid.UUID, *, http_status: int | None, error_code: str
@@ -174,6 +240,8 @@ class TmsWriteService:
         error_code: str | None,
     ) -> None:
         async with self._sessions.begin() as session:
-            await TmsActionRepository(session).finish(
+            finished = await TmsActionRepository(session).finish(
                 action_id, status=status, http_status=http_status, error_code=error_code
             )
+        if not finished:
+            raise ActionStateConflictError("TMS action was finished by another flow")

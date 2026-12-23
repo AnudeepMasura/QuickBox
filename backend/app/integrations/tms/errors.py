@@ -24,6 +24,11 @@ class TmsTransientError(TmsError):
         self.retry_after = retry_after
 
 
+class TmsConfigurationError(TmsTransientError):
+    """401/403: our key is missing, wrong or expired. Not an answer about the request:
+    once the key is fixed, the same write must still go through, so it stays retryable."""
+
+
 class TmsRejectedError(TmsError):
     """The TMS refused the request (4xx other than 429). The same request will fail again."""
 

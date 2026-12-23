@@ -1,68 +1,121 @@
-"""When may a re-attempt be sent? The TMS itself double-books and undoes RTOs (OBS)."""
+"""May this write be sent, given the shipment's current state? (docs/03-tms-api.md)
+
+OBS: the TMS double-books re-attempts and reverses RTOs on its own, and a prepaid
+switch makes it send the customer a payment link. So every write except opt-out
+is checked against a fresh shipment read first.
+"""
 
 from datetime import date
 from typing import Any
 
 import pytest
 
-from app.integrations.tms.schemas import ReattemptRequest, ShipmentState, Slot
+from app.integrations.tms.schemas import (
+    AddressRequest,
+    OptOutRequest,
+    PaymentModeRequest,
+    ReattemptRequest,
+    RtoRequest,
+    ShipmentState,
+    Slot,
+    TmsWriteRequest,
+)
+from app.models.enums import TmsActionType
 from app.services.tms_writes import (
     GUARD_ALREADY_SCHEDULED,
     GUARD_OPTED_OUT,
     GUARD_RTO_CONFIRMED,
-    reattempt_refusal,
+    GUARDED_ACTIONS,
+    needs_shipment_read,
+    write_refusal,
 )
 from tests import tms_payloads as fake
 
-OURS = ReattemptRequest(date=date(2026, 12, 24), slot=Slot.MORNING)
+REATTEMPT = ReattemptRequest(date=date(2026, 12, 24), slot=Slot.MORNING)
+ADDRESS = AddressRequest(line1="Flat 1", pincode="560001")
+PREPAID = PaymentModeRequest()
+RTO = RtoRequest()
+OPT_OUT = OptOutRequest()
 
 
 def state(**overrides: Any) -> ShipmentState:
     return ShipmentState.model_validate(fake.shipment_state(**overrides))
 
 
-def booked(day: str, slot: str, **overrides: Any) -> ShipmentState:
+def booked(day: str = "2026-12-25", slot: str = "evening", **overrides: Any) -> ShipmentState:
     return ShipmentState.model_validate(fake.scheduled(day, slot, **overrides))
 
 
-@pytest.mark.parametrize("resend", [False, True])
-def test_an_open_ndr_may_be_booked(resend: bool) -> None:
-    assert reattempt_refusal(state(), OURS, resend=resend) is None
+OPEN = state()
+OPTED_OUT = state(opted_out=True)
+RTO_DONE = state(status="RTO_CONFIRMED")
+BOOKED = booked()
+SCHEDULED_NO_DATE = state(status="REATTEMPT_SCHEDULED")  # inconsistent: refuse, don't guess
+
+# (request, shipment) → refusal on a first send. None = may be sent.
+FIRST_SEND = [
+    (REATTEMPT, OPEN, None),
+    (REATTEMPT, OPTED_OUT, GUARD_OPTED_OUT),
+    (REATTEMPT, RTO_DONE, GUARD_RTO_CONFIRMED),
+    (REATTEMPT, BOOKED, GUARD_ALREADY_SCHEDULED),
+    (REATTEMPT, SCHEDULED_NO_DATE, GUARD_ALREADY_SCHEDULED),
+    (ADDRESS, OPEN, None),
+    (ADDRESS, BOOKED, None),  # fixing the address for an upcoming attempt is the point
+    (ADDRESS, OPTED_OUT, GUARD_OPTED_OUT),
+    (ADDRESS, RTO_DONE, GUARD_RTO_CONFIRMED),
+    (PREPAID, OPEN, None),
+    (PREPAID, OPTED_OUT, GUARD_OPTED_OUT),  # the TMS would message them a payment link
+    (PREPAID, RTO_DONE, GUARD_RTO_CONFIRMED),
+    (RTO, OPEN, None),
+    (RTO, OPTED_OUT, GUARD_OPTED_OUT),
+    (RTO, RTO_DONE, GUARD_RTO_CONFIRMED),
+    (RTO, BOOKED, GUARD_ALREADY_SCHEDULED),  # a booked attempt and a return conflict
+    (OPT_OUT, OPTED_OUT, None),  # opt-out is always allowed: it is the safety action
+    (OPT_OUT, RTO_DONE, None),
+]
+
+
+@pytest.mark.parametrize(("request_model", "shipment", "refusal"), FIRST_SEND)
+def test_first_send(
+    request_model: TmsWriteRequest, shipment: ShipmentState, refusal: str | None
+) -> None:
+    assert write_refusal(shipment, request_model, resend=False) == refusal
 
 
 @pytest.mark.parametrize(
-    ("shipment", "refusal"),
+    ("request_model", "shipment"),
     [
-        (state(opted_out=True), GUARD_OPTED_OUT),
-        (state(status="RTO_CONFIRMED"), GUARD_RTO_CONFIRMED),
-        (booked("2026-12-24", "morning"), GUARD_ALREADY_SCHEDULED),
-        (booked("2026-12-25", "evening"), GUARD_ALREADY_SCHEDULED),
-        # Inconsistent answer: scheduled but no date. Refuse rather than guess.
-        (state(status="REATTEMPT_SCHEDULED"), GUARD_ALREADY_SCHEDULED),
+        (REATTEMPT, booked("2026-12-24", "morning")),
+        (REATTEMPT, booked("2026-12-24", "morning", opted_out=True)),
+        (RTO, RTO_DONE),
+        (RTO, state(status="RTO_CONFIRMED", opted_out=True)),
     ],
-    ids=["opted-out", "rto", "same-slot-booked-by-someone", "other-slot", "scheduled-no-date"],
+    ids=["reattempt", "reattempt-then-opted-out", "rto", "rto-then-opted-out"],
 )
-def test_a_first_send_is_refused_when_the_shipment_is_not_bookable(
-    shipment: ShipmentState, refusal: str
+def test_a_resend_proceeds_when_the_shipment_shows_our_own_earlier_write(
+    request_model: TmsWriteRequest, shipment: ShipmentState
 ) -> None:
-    assert reattempt_refusal(shipment, OURS, resend=False) == refusal
-
-
-def test_a_resend_proceeds_when_the_booking_on_file_is_exactly_ours() -> None:
-    # Our earlier send reached the TMS but the answer was lost. Re-sending the
-    # same key is a harmless replay, and marks our action as done.
-    assert reattempt_refusal(booked("2026-12-24", "morning"), OURS, resend=True) is None
+    # Our earlier send got through but its answer was lost. The same key replays
+    # it harmlessly, and our records end up matching the TMS.
+    assert write_refusal(shipment, request_model, resend=True) is None
 
 
 def test_a_resend_is_refused_when_someone_else_booked_meanwhile() -> None:
-    assert (
-        reattempt_refusal(booked("2026-12-25", "evening"), OURS, resend=True)
-        == GUARD_ALREADY_SCHEDULED
+    assert write_refusal(booked("2026-12-25", "evening"), REATTEMPT, resend=True) == (
+        GUARD_ALREADY_SCHEDULED
     )
 
 
-def test_a_resend_of_our_own_booking_proceeds_even_if_the_customer_opted_out_since() -> None:
-    # The booking exists either way; the replay only lets our records match the TMS.
-    shipment = booked("2026-12-24", "morning", opted_out=True)
+def test_only_opt_out_skips_the_shipment_read() -> None:
+    assert [needs_shipment_read(r) for r in (REATTEMPT, ADDRESS, PREPAID, RTO, OPT_OUT)] == [
+        True,
+        True,
+        True,
+        True,
+        False,
+    ]
 
-    assert reattempt_refusal(shipment, OURS, resend=True) is None
+
+def test_every_action_type_has_a_guard_rule() -> None:
+    # Fail closed: a new action type must get a rule before it can be written.
+    assert set(TmsActionType) == GUARDED_ACTIONS

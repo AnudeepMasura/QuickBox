@@ -70,8 +70,11 @@ so no Sunday falls inside the window. "Not Sunday" is DOC; we enforce it locally
 
 Consequences, all enforced in our code:
 
-1. A key must be **unique across every shipment and action**, so we derive it from the NDR id,
-   the action and the exact payload (`app/integrations/tms/idempotency.py`).
+1. A key must be **unique across every shipment, action and decision**, so we derive it from
+   the NDR id, the action and an **intent id** supplied by the caller (one per decision to
+   write, e.g. the customer's confirming message; `app/integrations/tms/idempotency.py`).
+   A retry of that intent re-sends the same key; a new decision gets a new key even if its
+   content repeats an earlier one.
 2. Because a reused key "succeeds" without writing, the client **rejects a write response
    whose `awb` is not the AWB we wrote to** (`TmsProtocolError`).
 3. The TMS will not stop a double booking, so we do: a DB constraint (one live re-attempt
@@ -188,17 +191,20 @@ Every write answers **200** with the same **shipment-state** body:
 
 ## Write guards (our rules, from the observations)
 
-Before the **first** send of a re-attempt we re-read the shipment and refuse when:
+Only one write flow per case runs at a time (Postgres advisory lock, across all processes).
+Before every write **except opt-out** we re-read the shipment and refuse when:
 
-| Shipment state | Why |
-|---|---|
-| `opted_out: true` | the TMS would answer 409 anyway; never act for an opted-out customer |
-| `status: RTO_CONFIRMED` | the TMS would silently reverse the RTO |
-| `next_attempt` set / `REATTEMPT_SCHEDULED` | the TMS would double-book |
+| Shipment state | Refuses | Why |
+|---|---|---|
+| `opted_out: true` | re-attempt, address, prepaid, RTO | never act for a customer who said STOP; a prepaid switch would make the TMS **message** them a payment link |
+| `status: RTO_CONFIRMED` | re-attempt, address, prepaid, RTO | the TMS would silently reverse the return |
+| `next_attempt` set / `REATTEMPT_SCHEDULED` | re-attempt, RTO | the TMS would double-book; a booked attempt and a return conflict |
 
-On a **resend** (a previous attempt may have reached the TMS), a scheduled `next_attempt`
-equal to our own date + slot is our own booking, and the resend with the same key is a
-harmless replay. Any other booking still refuses.
+Opt-out is never refused (it is the safety action). An action type without a rule cannot be
+written at all (fail closed). On a **resend** (an earlier attempt of the same row may have
+reached the TMS), a shipment that shows exactly our effect (our date + slot, or our RTO) is
+a harmless replay and proceeds. A 401/403 leaves the row pending: it is a key problem, not
+an answer about the request.
 
 Local validation always runs before the TMS: IST date window (today … +3, never Sunday),
 slot enum, 6-digit ASCII pincode, then the TMS pincode check before any address write.
@@ -210,7 +216,7 @@ slot enum, 6-digit ASCII pincode, then the TMS pincode check before any address 
 | 30 requests/window per key, 5xx count, 429 + `Retry-After` | `integrations/tms/rate_limiter.py`: one sliding-window budget in Redis shared by every process; background polling (LOW) may use only part of it; a 429 pauses every caller for `Retry-After` (capped at 120 s) |
 | Random fast 500s | `integrations/tms/client.py`: retries 5xx, timeouts and network errors with exponential backoff + full jitter (`TMS_MAX_ATTEMPTS`), each attempt spending a slot; any other 4xx → `TmsRejectedError` with the error `code` only |
 | Keys global per tenant; reused key replays silently | `integrations/tms/idempotency.py`: key = hash of (NDR id, action, exact payload); the client rejects a write answer for another AWB (`TmsProtocolError`) |
-| TMS double-books, undoes RTO | `services/tms_writes.py`: outbox row first, IST date check, shipment re-read before the first send, same key on every retry |
+| TMS double-books, undoes RTO, messages opted-out customers | `services/tms_writes.py`: per-case advisory lock, outbox row first, IST date check, shipment re-read before every write except opt-out, same key on every retry |
 | Response shapes | `integrations/tms/schemas.py`: only DOC/OBS fields; unknown response fields ignored, unknown request fields refused; PII hidden from reprs and validation errors |
 | URLs carry AWBs/pincodes | `httpx2`/`httpcore2` request logs silenced; their exception text redacted in tracebacks; retry warnings log the path template only |
 | Live check | `tests/integration/test_tms_live.py` (opt-in `--run-tms-live`): real list/read/pincode/write/replay/wrong-AWB/`BAD_DATE` on a throwaway tenant |

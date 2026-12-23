@@ -27,6 +27,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.tms_live, pytest.mark.anyio]
 SEED_NDR_COUNT = 2000  # OBS: every new tenant starts with 2,000 open NDRs
 TENANT_CREATED = 201
 BEYOND_WINDOW_DAYS = 5
+LIVE_INTENT = "live-smoke-test"  # each run has its own tenant, so one intent suffices
 
 
 @pytest.fixture
@@ -59,7 +60,9 @@ async def test_reads_writes_replays_and_rejects_against_the_real_sandbox(
 
     today = ist_today(datetime.now(UTC))
     request = ReattemptRequest(date=bookable_dates(today)[-1], slot=Slot.AFTERNOON)
-    key = derive_idempotency_key(tms_ndr_id=first.ndr_id, request=request)
+    key = derive_idempotency_key(
+        tms_ndr_id=first.ndr_id, action=request.action, intent_id=LIVE_INTENT
+    )
 
     booked = await live_tms.write(first.awb, request, idempotency_key=key)
     assert booked.status == "REATTEMPT_SCHEDULED"
@@ -79,6 +82,8 @@ async def test_reads_writes_replays_and_rejects_against_the_real_sandbox(
         await live_tms.write(
             third.awb,
             too_late,
-            idempotency_key=derive_idempotency_key(tms_ndr_id=third.ndr_id, request=too_late),
+            idempotency_key=derive_idempotency_key(
+                tms_ndr_id=third.ndr_id, action=too_late.action, intent_id=LIVE_INTENT
+            ),
         )
     assert (caught.value.status_code, caught.value.code) == (422, "BAD_DATE")

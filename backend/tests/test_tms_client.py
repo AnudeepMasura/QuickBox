@@ -15,7 +15,12 @@ from redis.asyncio import Redis
 
 from app.core.config import Settings
 from app.integrations.tms.client import create_tms_client
-from app.integrations.tms.errors import TmsProtocolError, TmsRejectedError, TmsTransientError
+from app.integrations.tms.errors import (
+    TmsConfigurationError,
+    TmsProtocolError,
+    TmsRejectedError,
+    TmsTransientError,
+)
 from app.integrations.tms.rate_limiter import Priority
 from app.integrations.tms.schemas import ReattemptRequest, Slot
 from tests import tms_payloads as fake
@@ -195,7 +200,7 @@ async def test_a_huge_retry_after_is_capped() -> None:
 
 @pytest.mark.parametrize(
     ("status", "code"),
-    [(401, "UNAUTHORIZED"), (404, "NOT_FOUND"), (409, "OPTED_OUT"), (422, "NOT_SERVICEABLE")],
+    [(404, "NOT_FOUND"), (409, "OPTED_OUT"), (422, "NOT_SERVICEABLE")],
 )
 async def test_a_4xx_is_a_rejection_and_is_not_retried(status: int, code: str) -> None:
     h = Harness(err(status, code))
@@ -332,5 +337,22 @@ async def test_any_other_http_client_error_is_a_protocol_error() -> None:
     with pytest.raises(TmsProtocolError) as caught:
         await h.client.get_shipment(fake.SYNTHETIC_AWB)
 
+    assert len(h.tms.requests) == 1
+    assert_message_is_clean(caught.value)
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, "UNAUTHORIZED"), (403, "FORBIDDEN")])
+async def test_an_auth_failure_is_a_configuration_error_not_a_final_answer(
+    status: int, code: str
+) -> None:
+    # A wrong or expired key says nothing about the request itself: once the key
+    # is fixed, the same write must still be possible. Retrying now won't help.
+    h = Harness(err(status, code))
+
+    with pytest.raises(TmsConfigurationError) as caught:
+        await h.client.get_shipment(fake.SYNTHETIC_AWB)
+
+    assert isinstance(caught.value, TmsTransientError)
+    assert caught.value.status_code == status
     assert len(h.tms.requests) == 1
     assert_message_is_clean(caught.value)

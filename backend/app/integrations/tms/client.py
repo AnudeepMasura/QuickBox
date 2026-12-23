@@ -8,6 +8,7 @@ Behaviour, and the observation behind each rule (docs/03-tms-api.md):
   full jitter ("The service is flaky; retry 5xx").
 - 429: the limiter is paused for Retry-After, so every caller backs off, not
   just this one; the next acquire() does the waiting.
+- 401/403 raise TmsConfigurationError at once: a key problem, retryable once fixed.
 - Any other 4xx raises TmsRejectedError at once: the same request fails again.
 - Writes always carry the caller's Idempotency-Key, and a retry re-sends the same
   key and body. A write answered for a different AWB means the key was already
@@ -28,7 +29,12 @@ from pydantic import BaseModel, Field, ValidationError
 from redis.asyncio import Redis
 
 from app.core.config import Settings
-from app.integrations.tms.errors import TmsProtocolError, TmsRejectedError, TmsTransientError
+from app.integrations.tms.errors import (
+    TmsConfigurationError,
+    TmsProtocolError,
+    TmsRejectedError,
+    TmsTransientError,
+)
 from app.integrations.tms.rate_limiter import (
     Priority,
     RateLimiter,
@@ -64,6 +70,7 @@ MAX_RETRY_AFTER_SECONDS = 120.0
 HTTP_OK_MIN = 200
 HTTP_REDIRECT_MIN = 300
 HTTP_CLIENT_ERROR_MIN = 400
+HTTP_AUTH_FAILURES = frozenset({401, 403})
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_SERVER_ERROR_MIN = 500
 
@@ -218,6 +225,11 @@ class TmsClient:
             await self._limiter.pause(retry_after)
             return TmsTransientError(
                 "TMS rate limit reached", status_code=status, retry_after=retry_after
+            )
+        if status in HTTP_AUTH_FAILURES:
+            # Retrying with the same key cannot help; fixing the key can.
+            raise TmsConfigurationError(
+                f"TMS refused our API key: HTTP {status}", status_code=status
             )
         if status >= HTTP_SERVER_ERROR_MIN:
             return TmsTransientError(f"TMS server error: HTTP {status}", status_code=status)

@@ -1,9 +1,9 @@
 """TmsWriteService: the outbox flow against the real database and a scripted fake TMS.
 
 What must hold (docs/03-tms-api.md): an action row exists before any send; a
-retry re-sends the same Idempotency-Key; a finished action is never sent again;
-a re-attempt is never sent onto a shipment that is already booked, RTO'd or
-opted out.
+retry of an intent re-sends the same Idempotency-Key; a finished intent is never
+sent again; no write (except opt-out) goes onto a shipment whose state forbids
+it; only one write flow per case runs at a time.
 """
 
 import uuid
@@ -12,21 +12,32 @@ from typing import Any
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.integrations.tms.errors import TmsProtocolError, TmsTransientError
+from app.core.locks import LockNamespace, advisory_lock
+from app.integrations.tms.errors import (
+    TmsConfigurationError,
+    TmsProtocolError,
+    TmsTransientError,
+)
 from app.integrations.tms.idempotency import derive_idempotency_key
 from app.integrations.tms.schemas import (
     AddressRequest,
     OptOutRequest,
+    PaymentModeRequest,
     ReattemptRequest,
+    ShipmentState,
     Slot,
     TmsWriteRequest,
 )
 from app.models import TmsAction
-from app.models.enums import TmsActionStatus
+from app.models.enums import TmsActionStatus, TmsActionType
 from app.repositories.cases import CaseRepository
-from app.repositories.tms_actions import DuplicateReattemptError
+from app.repositories.tms_actions import (
+    DuplicateReattemptError,
+    IdempotencyKeyReuseError,
+    TmsActionRepository,
+)
 from app.services.tms_writes import (
     GUARD_ALREADY_SCHEDULED,
     GUARD_DATE_NOT_BOOKABLE,
@@ -34,8 +45,10 @@ from app.services.tms_writes import (
     GUARD_RTO_CONFIRMED,
     PROTOCOL_ERROR,
     TRANSIENT_ERROR,
+    ActionStateConflictError,
     CaseNotFoundError,
     TmsWriteService,
+    WriteInProgressError,
 )
 from tests import tms_payloads as fake
 from tests.factories import make_new_case
@@ -49,14 +62,19 @@ WEDNESDAY_10_IST = datetime(2026, 12, 23, 4, 30, tzinfo=UTC)
 TOMORROW_MORNING = ReattemptRequest(date=date(2026, 12, 24), slot=Slot.MORNING)
 GET_SHIPMENT = f"GET /v1/shipments/{fake.SYNTHETIC_AWB}"
 POST_REATTEMPT = f"POST /v1/shipments/{fake.SYNTHETIC_AWB}/reattempt"
+POST_ADDRESS = f"POST /v1/shipments/{fake.SYNTHETIC_AWB}/address"
+INTENT = "msg-1"
 
 
 class World:
-    def __init__(self, sessions: Sessions) -> None:
+    def __init__(self, sessions: Sessions, engine: AsyncEngine) -> None:
         self.sessions = sessions
+        self.engine = engine
         self.tms = FakeTms()
-        client = make_client(self.tms, FakeLimiter(), Recorder(), max_attempts=3)
-        self.service = TmsWriteService(sessions, client, clock=lambda: WEDNESDAY_10_IST)
+        self.client = make_client(self.tms, FakeLimiter(), Recorder(), max_attempts=3)
+        self.service = TmsWriteService(
+            sessions, self.client, lock_engine=engine, clock=lambda: WEDNESDAY_10_IST
+        )
         self.case_id: uuid.UUID
         self.ndr_id: str
 
@@ -70,8 +88,8 @@ class World:
     def answers(self, *responses: Any) -> None:
         self.tms.script.extend(responses)
 
-    async def run(self, request: TmsWriteRequest = TOMORROW_MORNING) -> Any:
-        return await self.service.execute(self.case_id, request)
+    async def run(self, request: TmsWriteRequest = TOMORROW_MORNING, intent: str = INTENT) -> Any:
+        return await self.service.execute(self.case_id, request, intent_id=intent)
 
     async def actions(self) -> list[TmsAction]:
         async with self.sessions() as session:
@@ -83,8 +101,8 @@ class World:
 
 
 @pytest.fixture
-async def world(db_sessions: Sessions) -> World:
-    w = World(db_sessions)
+async def world(db_sessions: Sessions, db_engine: AsyncEngine) -> World:
+    w = World(db_sessions, db_engine)
     await w.add_case()
     return w
 
@@ -107,7 +125,9 @@ async def test_a_reattempt_is_checked_then_sent_with_the_derived_key(world: Worl
 
     assert world.tms.calls() == [GET_SHIPMENT, POST_REATTEMPT]
     assert world.sent_keys() == {
-        derive_idempotency_key(tms_ndr_id=world.ndr_id, request=TOMORROW_MORNING)
+        derive_idempotency_key(
+            tms_ndr_id=world.ndr_id, action=TmsActionType.REATTEMPT, intent_id=INTENT
+        )
     }
     assert outcome.status is TmsActionStatus.SUCCEEDED
     assert outcome.shipment is not None
@@ -121,13 +141,47 @@ async def test_a_reattempt_is_checked_then_sent_with_the_derived_key(world: Worl
     assert action.payload == TOMORROW_MORNING.payload()
 
 
-async def test_writes_other_than_reattempt_need_no_guard_read(world: World) -> None:
+async def test_opt_out_is_sent_without_a_guard_read(world: World) -> None:
     world.answers(ok(fake.shipment_state(opted_out=True)))
 
     outcome = await world.run(OptOutRequest())
 
     assert world.tms.calls() == [f"POST /v1/shipments/{fake.SYNTHETIC_AWB}/opt-out"]
     assert outcome.status is TmsActionStatus.SUCCEEDED
+
+
+async def test_a_prepaid_switch_for_an_opted_out_customer_is_never_sent(world: World) -> None:
+    # OBS: the TMS would message them a payment link after they said STOP.
+    world.answers(ok(open_shipment(opted_out=True)))
+
+    outcome = await world.run(PaymentModeRequest())
+
+    assert world.tms.calls() == [GET_SHIPMENT]
+    assert (outcome.status, outcome.error_code) == (TmsActionStatus.FAILED, GUARD_OPTED_OUT)
+
+
+async def test_a_new_intent_with_repeated_content_is_written_again(world: World) -> None:
+    # Address A → B → A: the third is a new decision, not a replay of the first.
+    first, second = (
+        AddressRequest(line1="Flat 1", pincode="560001"),
+        AddressRequest(line1="Flat 2", pincode="560001"),
+    )
+    for _ in range(3):
+        world.answers(ok(open_shipment()), ok(fake.shipment_state()))
+
+    for intent, request in (("msg-1", first), ("msg-2", second), ("msg-3", first)):
+        assert (await world.run(request, intent=intent)).status is TmsActionStatus.SUCCEEDED
+
+    assert world.tms.calls().count(POST_ADDRESS) == 3
+    assert len(world.sent_keys()) == 3
+
+
+async def test_an_intent_reused_with_another_payload_fails_loudly(world: World) -> None:
+    world.answers(ok(open_shipment()), ok(fake.shipment_state()))
+    await world.run(AddressRequest(line1="Flat 1", pincode="560001"), intent="msg-1")
+
+    with pytest.raises(IdempotencyKeyReuseError):
+        await world.run(AddressRequest(line1="Flat 9", pincode="560001"), intent="msg-1")
 
 
 async def test_a_finished_action_is_never_sent_again(world: World) -> None:
@@ -146,14 +200,14 @@ async def test_a_finished_action_is_never_sent_again(world: World) -> None:
 
 async def test_a_rejection_fails_the_action_and_is_not_repeated(world: World) -> None:
     address = AddressRequest(line1="Flat 1", pincode="999999")
-    world.answers(err(422, "NOT_SERVICEABLE"))
+    world.answers(ok(open_shipment()), err(422, "NOT_SERVICEABLE"))
 
     outcome = await world.run(address)
     again = await world.run(address)
 
     assert (outcome.status, outcome.error_code) == (TmsActionStatus.FAILED, "NOT_SERVICEABLE")
     assert (again.status, again.error_code) == (TmsActionStatus.FAILED, "NOT_SERVICEABLE")
-    assert len(world.tms.requests) == 1
+    assert world.tms.calls() == [GET_SHIPMENT, POST_ADDRESS]
     [action] = await world.actions()
     assert (action.status, action.last_http_status, action.last_error_code) == (
         TmsActionStatus.FAILED,
@@ -221,7 +275,9 @@ async def test_a_second_live_reattempt_for_the_case_is_refused_by_the_database(
     await world.run()
 
     with pytest.raises(DuplicateReattemptError):
-        await world.run(ReattemptRequest(date=date(2026, 12, 25), slot=Slot.EVENING))
+        await world.run(
+            ReattemptRequest(date=date(2026, 12, 25), slot=Slot.EVENING), intent="msg-2"
+        )
 
     assert len(world.tms.requests) == 2
 
@@ -293,8 +349,53 @@ async def test_an_answer_for_another_shipment_fails_the_action(world: World) -> 
     assert (action.status, action.last_error_code) == (TmsActionStatus.FAILED, PROTOCOL_ERROR)
 
 
-async def test_an_unknown_case_is_an_error(db_sessions: Sessions) -> None:
-    w = World(db_sessions)
+async def test_an_auth_failure_leaves_the_action_pending_for_after_the_key_is_fixed(
+    world: World,
+) -> None:
+    world.answers(ok(open_shipment()), err(401, "UNAUTHORIZED"))
+
+    with pytest.raises(TmsConfigurationError):
+        await world.run()
+
+    [action] = await world.actions()
+    assert (action.status, action.last_http_status) == (TmsActionStatus.PENDING, 401)
+
+
+# ---------- one write flow per case ----------
+
+
+async def test_a_second_flow_for_the_same_case_is_turned_away_untouched(world: World) -> None:
+    async with advisory_lock(world.engine, LockNamespace.TMS_WRITE, str(world.case_id)) as held:
+        assert held
+        with pytest.raises(WriteInProgressError):
+            await world.run()
+
+    assert world.tms.requests == []
+    assert await world.actions() == []  # nothing recorded: the caller simply tries later
+
+
+async def test_a_conflicting_outcome_is_surfaced_not_ignored(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Something finished the row behind our back while our send was in flight.
+    world.answers(ok(open_shipment()))
+
+    async def racing_write(*_: Any, **__: Any) -> ShipmentState:
+        [action] = await world.actions()
+        async with world.sessions.begin() as session:
+            await TmsActionRepository(session).finish(
+                action.id, status=TmsActionStatus.FAILED, http_status=None, error_code="OTHER"
+            )
+        return ShipmentState.model_validate(fake.scheduled("2026-12-24", "morning"))
+
+    monkeypatch.setattr(world.client, "write", racing_write)
+
+    with pytest.raises(ActionStateConflictError):
+        await world.run()
+
+
+async def test_an_unknown_case_is_an_error(db_sessions: Sessions, db_engine: AsyncEngine) -> None:
+    w = World(db_sessions, db_engine)
 
     with pytest.raises(CaseNotFoundError):
-        await w.service.execute(uuid.uuid4(), TOMORROW_MORNING)
+        await w.service.execute(uuid.uuid4(), TOMORROW_MORNING, intent_id=INTENT)

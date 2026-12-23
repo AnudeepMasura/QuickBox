@@ -389,7 +389,7 @@ counts its own logger's records.
 | `httpx2` is the runtime HTTP client | Already installed for Starlette's TestClient; Pydantic-maintained successor of HTTPX with `AsyncClient` + `MockTransport`; one HTTP stack instead of two |
 | Sliding-window limiter at 28/30 | A sliding window is never looser than the TMS's window (one sample suggests a fixed, minute-aligned one); 2 spare for latency jitter |
 | Re-attempt guard only (not on address/prepaid/RTO) | Only re-attempt has a proven TMS hazard (double booking, undoing RTO). Business rules for other writes are Phase 7 |
-| Idempotency key from content, not from the row id | Two concurrent "yes" clicks map to one row and one TMS write. Known limit: address A → B → A in one case would replay A's first answer; Phase 6 allows one address change per case, then hand-off |
+| ~~Idempotency key from content~~ → key from (NDR, action, intent id) | Changed in the security follow-up below: content keys replayed address A → B → A |
 | Live test opt-in, own tenant per run | A normal run must not need the internet or spend the TMS budget, and must not write to the dev tenant |
 | Webhooks not used | Need a public URL; the brief says they drop events. Polling the tail is the plan (Phase 4) |
 
@@ -402,6 +402,21 @@ counts its own logger's records.
   Raw probe responses and the probe key were in the scratchpad (outside the repo) and are deleted.
 - Carried over: Docker runtime unverified; `python:3.11-slim` CVEs (Phase 13/14); Q1–Q5.
 
+### Follow-up: security review of the Phase 3 commit (2026-12-23)
+
+An automated review flagged three issues in `services/tms_writes.py`. All three were real,
+and two would have got worse with Phase 4's background workers. Fixed test-first before
+Phase 4 work began:
+
+| Finding | Fix | Tests (red first) |
+|---|---|---|
+| 401/403 permanently failed the write: after fixing the key, the same intent could never be sent | 401/403 → `TmsConfigurationError` (a `TmsTransientError`): not retried at once, row stays **pending** | client + executor tests |
+| Content-derived keys replayed stale answers (address A → B → A wrote nothing the third time) | Key = (NDR, action, **intent id** from the caller); payload left out so a reused intent with another payload fails loudly (`IdempotencyKeyReuseError`) | `test_tms_idempotency.py`, A → B → A executor test |
+| Two flows on one case could race: one marks "already booked" (its sibling's booking) as failed, which frees the DB constraint for a **second** booking. Only re-attempts had guards: a prepaid switch for an opted-out customer makes the TMS message them | Postgres **advisory lock per case** held across guard read and send (`app/core/locks.py`, released by Postgres if the holder dies); guards for **every write except opt-out**, unknown actions fail closed; `finish()`'s result checked (`ActionStateConflictError`) | `test_locks.py` (4), guard table (25 cases), lock and conflict executor tests; both mutation-checked |
+
+**Result:** 292 passed (incl. integration), 1 skipped (opt-in live test, which also passes
+with `--run-tms-live`); ruff clean.
+
 ### Next phase
 
-Phase 4: NDR ingestion and workers. **Waiting for approval.**
+Phase 4: NDR ingestion and workers. **Approved; in progress.**

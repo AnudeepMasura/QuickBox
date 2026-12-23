@@ -130,7 +130,8 @@ bash scripts/check-sensitive-files.sh
   times), never the dev tables.
 - **TMS calls** go only through `TmsClient` (`app/integrations/tms/client.py`): it
   owns the shared Redis rate limiter, retries and error mapping. **Writes** go only
-  through `TmsWriteService.execute()` (outbox row first, guards, same key on retry);
+  through `TmsWriteService.execute()` (per-case advisory lock, outbox row first,
+  guards, same key on retry; `app/core/locks.py` for the lock);
   never call `TmsClient.write()` directly from a feature. Never `raise_for_status()`
   and never log a TMS URL, body or error message: URLs carry AWBs and pincodes.
   Test against the fake TMS in `tests/tms_fakes.py` with synthetic bodies from
@@ -156,8 +157,10 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
   (429 + `Retry-After`); 5xx are random (~4 %), so retry them.
   Every write carries a deterministic `Idempotency-Key`. Keys are **global per tenant**
   and a reused key silently replays the old answer, so keys come from
-  `derive_idempotency_key()` only. **Never double-book a re-attempt**: the TMS itself
-  double-books and reverses RTOs (OBS), so the guards in `TmsWriteService` are ours.
+  `derive_idempotency_key()` only: (NDR, action, **intent id**). An intent is one
+  decision to write (Phase 6: the confirming message); retries of it reuse its id.
+  **Never double-book a re-attempt**: the TMS itself double-books, reverses RTOs and
+  messages opted-out customers (OBS), so the guards in `TmsWriteService` are ours.
   Re-attempt and RTO close the NDR; address, prepaid and opt-out do not.
   Only use fields marked DOC or OBS in `docs/03-tms-api.md`; observe UNVERIFIED ones first.
 - **Re-attempts:** today to +3 days in **IST**, never Sunday, slots `morning|afternoon|evening`.
