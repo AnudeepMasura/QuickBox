@@ -6,7 +6,7 @@ verified. Never record a result that was not observed.
 | # | Phase | Status |
 |---|---|---|
 | 0 | Project initialization | **Done, with 2 open items** (PostgreSQL role, Docker runtime). See below |
-| 1 | Discovery and pilot pack analysis | Not started |
+| 1 | Discovery and pilot pack analysis | **Done**: 5 questions for the user open (see below) |
 | 2 | Database and backend foundation | Not started |
 | 3 | TMS integration | Not started |
 | 4 | NDR ingestion and workers | Not started |
@@ -136,6 +136,69 @@ verified. Never record a result that was not observed.
 | shadcn's `cn` package kept | Official shadcn package (shadcn-ui/cn), replaces clsx + tailwind-merge |
 | Compose ports bound to `127.0.0.1`, Postgres/Redis on 5433/6380 | Not reachable from the network; no clash with native installs |
 
+---
+
+## Phase 1: Discovery and pilot pack analysis
+
+**Date:** 2026-12-23. Documentation only; no application code changed.
+
+### Completed
+
+- Read the client brief and kickoff transcript in full. Catalogued **27 requirements**
+  (R-xx functional, N-xx non-functional), each with a line-level source citation, plus the
+  success metrics → `docs/01-requirements.md`.
+- Profiled both datasets (all 2,300 lines parse; schemas, distributions, cross-tabs,
+  gold-label semantics; aggregates only, no PII) → `docs/02-pilot-data.md`.
+- Read the TMS sandbox docs (complete docs = 1,034 bytes, copied verbatim). Created a
+  sandbox key via the documented self-serve endpoint and made **read-only** calls to
+  observe the real response shapes of the NDR feed, shipment, pincode and error
+  envelope. Every field is labelled DOC / OBS / UNVERIFIED → `docs/03-tms-api.md`.
+- Open questions, assumptions, risk register and plan adjustments → `docs/04-open-questions-and-risks.md`.
+- `CLAUDE.md` gained a "Domain rules" section so every later phase sees the hard rules.
+
+### Key findings
+
+1. **Confirm-before-write is part of the gold standard:** every one of the 224 write cases
+   ends with an explicit customer "yes" before the action.
+2. **The TMS docs have no response schemas.** NDR feed, shipment, pincode and error
+   shapes are now observed. **All write responses are still unverified** and must be
+   observed in Phase 3 before client code relies on them.
+3. **The sandbox serves the same 2,000 seed NDRs** (re-IDed, times regenerated, already
+   hours to days old), so the 30-minute SLA applies to *new* NDRs; the backlog needs a priority order.
+4. **No incremental feed filter:** a full open-NDR scan costs 40 of the 30/min requests.
+5. **"No addresses to the AI" conflicts with the address flow** → deterministic local
+   address parsing + redaction before any LLM call (highest design risk, K1).
+6. `hinglish` (Roman-script Hindi) is 29% of the eval set but never a `preferred_language`
+   in NDR data; the customer's reply language must win.
+7. Pincode check: 5-digit → `valid: false`; unserved 6-digit → `serviceable: false`
+   (both HTTP 200, so the check must read the body, not the status).
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Every count in docs/02 re-checked against profiler output | ✅ (two wordings corrected: "templates" → "distinct strings"; page-1-only time spread) |
+| TMS calls made | 11 total: docs page, 1 tenant creation (POST), 9 GETs. **No shipment writes** |
+| TMS key handling | Stored only in git-ignored `.env`; never printed; `Settings` loads it as `SecretStr` and hides it in `repr` |
+| No PII in committed docs | ✅ aggregates/shapes only; the only addresses mentioned are cue words |
+| Phase 0 regression | ✅ backend 41 unit tests pass, ruff clean; frontend untouched |
+| Phase 0 PostgreSQL item | ❌ still open: integration 1 passed (Redis), 2 failed (role `rescueflow` missing) |
+
+### Open: questions for the user (docs/04, Q1–Q5)
+
+1. **Q1: evaluator endpoint contract (Phase 10)**: not in the pilot pack.
+2. Q2: no-reply reminder / hand-off timing (default 30 min + 30 min).
+3. Q3: definition of "rescued" (default: successful rescue write).
+4. Q4: what counts in cost per rescue (default: LLM tokens + configurable per-message fee).
+5. Q5: ops contact to offer abusive customers.
+
+### Plan adjustments proposed
+
+- Phase 3 begins by observing each write endpoint's real responses on our own sandbox tenant.
+- PII redaction moves into Phase 5 (no LLM call ever exists without it).
+- Phase 10 waits for the evaluator contract (Q1).
+
 ### Next phase
 
-Phase 1: Discovery and pilot pack analysis. **Waiting for approval.**
+Phase 2: Database and backend foundation (needs the Phase 0 PostgreSQL role first).
+**Waiting for approval.**

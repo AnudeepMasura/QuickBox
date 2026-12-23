@@ -125,6 +125,22 @@ bash scripts/check-sensitive-files.sh
 - Next.js 16 differs from older versions: check `frontend/node_modules/next/dist/docs/`
   before using an API you're unsure about.
 
+## Domain rules (from Phase 1 discovery)
+
+Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.md`.
+
+- **TMS:** 30 requests/min per key, shared by every caller (429 + `Retry-After`); retry 5xx.
+  Every write carries a deterministic `Idempotency-Key`. **Never double-book a re-attempt.**
+  Only use fields marked DOC or OBS in `docs/03-tms-api.md`; observe UNVERIFIED ones first.
+- **Re-attempts:** today to +3 days in **IST**, never Sunday, slots `morning|afternoon|evening`.
+- **Confirm before any TMS write**: read the change back, wait for an explicit yes.
+- **Pincode:** check `GET /v1/pincodes/{pin}` (`valid` and `serviceable`) before an address write.
+- **STOP / opt-out:** TMS opt-out call + our own per-customer suppression; never message again.
+- **Never promise** refunds, discounts or free delivery. Abuse → end politely, no write-back.
+- **No reply:** exactly one reminder, then hand off to the ops desk.
+- **No phone numbers or addresses (incl. pincode/landmark) are ever sent to the LLM.**
+- Languages: English, Hindi (Devanagari), Hinglish (Roman script), Tamil; reply in the customer's language and script.
+
 ## Security requirements
 
 - Secrets live only in `.env` / `frontend/.env.local` (git-ignored) or the deploy

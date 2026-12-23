@@ -1,0 +1,48 @@
+# 04. Open questions, assumptions and risks (Phase 1 discovery)
+
+## Questions only the user / challenge can answer
+
+| # | Question | Why it matters | Proposed default until answered |
+|---|---|---|---|
+| Q1 | **What evaluator endpoints must we expose (Phase 10)?** The pilot pack doesn't specify them. | Phase 10 can't start without the contract. Building a guessed API risks rework or a failed evaluation. | Don't guess. Ask for the challenge's evaluator spec / submission rules. |
+| Q2 | **No-reply timing:** how long before the one reminder, and before hand-off? (CALL:23 gives the rule, not the timing.) | Drives the median time-to-resolve (< 2 h) and desk workload. | Reminder after **30 min**, hand-off **30 min** after the reminder. Configurable. |
+| Q3 | **What does "rescued" mean** for the dashboard? A confirmed TMS write (re-attempt / address / prepaid), or a later successful delivery? | The sandbox may never report deliveries; R-32/R-33 need a definition. | "Rescued" = a successful rescue write. Delivered-after-rescue reported separately if the TMS timeline ever shows it. |
+| Q4 | **What counts as cost per rescue?** LLM tokens only, or also messaging fees? | ≤ INR 10 target (CALL:27). | LLM token cost (from provider usage) + a configurable per-message fee (default 0), divided by rescued count. |
+| Q5 | **Which ops contact** do we offer abusive customers (R-22)? | The message needs a real phone/hours. | Configurable text; placeholder until provided. |
+
+## Assumptions (we proceed on these unless told otherwise)
+
+| # | Assumption | Basis |
+|---|---|---|
+| A1 | The customer chat is our own WhatsApp-style **web** page (a link per conversation); no real WhatsApp/SMS. | BRIEF:10 says "on chat"; the challenge asks for a web chat. |
+| A2 | **Opt-out is per customer**, not per shipment: we call the TMS opt-out for the AWB *and* keep our own suppression list keyed by the customer (phone, stored hashed) so no future NDR messages them. | CALL:25 "never message them again"; the TMS endpoint is per AWB. |
+| A3 | Pincode, landmark and street text all count as **"address"** under R-24 and never go to the LLM. Names aren't mentioned by Legal but are also withheld (data minimisation). | BRIEF:17, CALL:29 |
+| A4 | Prepaid conversion: we call payment-mode; **the TMS sends the payment link**. We only tell the customer to expect it. | CALL:19 |
+| A5 | Address update and prepaid don't need a separate re-attempt booking (the gold has no date for them). | DATA |
+| A6 | If a requested day is a **Sunday or outside today..+3 (IST)**, the bot explains and offers the nearest valid options. It never writes an invalid date. | TMS, BRIEF:19 |
+| A7 | **Backlog:** a new sandbox key starts with 2,000 NDRs that are hours to days old (page 1: 4.7 h–5 days), so the 30-minute SLA (R-01) can only hold for new NDRs. Backlog goes out **newest first**, then `attempt_no = 2` first (higher RTO risk). | OBS, BRIEF:10 |
+| A8 | The webhook is optional (it needs a public URL and drops events); polling is the source of truth. | CALL:5 |
+| A9 | Where a language is null, the opening language defaults from the city (02-pilot-data.md); after that the customer's language/script wins. | DATA |
+
+## Risks
+
+| # | Risk | Impact | Mitigation (phase) |
+|---|---|---|---|
+| K1 | **The address flow conflicts with "no addresses to the AI".** The LLM can't read the address it's supposed to understand. | High: violates Legal, or the address flow breaks | Redact phones, pincodes and address spans *before* any LLM call. Parse line1 / landmark / pincode with a **deterministic local parser** (the data has consistent cues: "near X", "X के पास", "X ke paas", "X அருகில்", "landmark X", "pin/pincode/पिनकोड/பின்கோடு NNNNNN"). The LLM only sees `[ADDRESS]` and classifies intent. (5, 7) |
+| K2 | **Double-booked re-attempts** from retries, crashes or duplicate webhook+poll events | High: courier penalties (BRIEF:16) | Deterministic Idempotency-Key persisted before the call (outbox); a single "one rescue write per NDR attempt" state guard; re-read `next_attempt` before writing. (3, 4) |
+| K3 | **30 req/min shared** by polling, pincode checks and writes; a full feed scan costs 40 requests | Medium: missed SLA, 429 storms | Central token bucket per key, priority writes > pincode > poll, honour `Retry-After`, tail-page polling (verify ordering first). (3, 4) |
+| K4 | **The bot promises a refund, discount or free delivery** | High: brand billing (CALL:19) | Prompt rules **plus** an output guard that blocks/rewrites forbidden phrases in all four languages; tested on the 17 `no_promise` cases. (6, 7) |
+| K5 | **Messaging an opted-out customer** | High: legal | Suppression check at every send, not only at conversation start; STOP detection is deterministic (no LLM needed) and multilingual. (6, 7) |
+| K6 | **IST/UTC bugs** in the re-attempt window | Medium: rejected or wrong-day writes | All date logic in `Asia/Kolkata` with unit tests across midnight and Sundays. (6) |
+| K7 | **Over-fitting the templated eval set** (119 distinct customer strings) | Medium: looks great in eval, fails on real chat | Add paraphrased/held-out cases to the harness; don't hard-code template strings. (11) |
+| K8 | **Cost > INR 10 per rescue** | Medium | Deterministic fast paths (STOP, yes/no confirmations, slot words) skip the LLM; small prompts; measure tokens per conversation. (5, 9) |
+| K9 | **Sandbox flakiness** under load | Medium | Retries with backoff and jitter on reads; idempotent retries on writes; circuit-breaker with hand-off on long outages. (3) |
+| K10 | **PostgreSQL role still missing locally** (Phase 0 open item) | Blocks Phase 2 | The user runs the one-time `CREATE ROLE/DATABASE` (PROGRESS.md). |
+
+## Suggested adjustments to the phase plan
+
+1. **Phase 3 starts with observation:** call each write endpoint once on our own sandbox
+   tenant and record the real response/error shapes in `03-tms-api.md` before writing the client.
+2. **PII redaction moves earlier, into Phase 5** (from Phase 7): no LLM call should ever
+   exist without the redaction layer in front of it.
+3. **Phase 10 waits for Q1**, the evaluator contract.

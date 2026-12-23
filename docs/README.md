@@ -1,7 +1,14 @@
 # docs/
 
-Project documentation that outlives a single phase: pilot-pack analysis (Phase 1),
-the TMS API notes (Phase 3, written only from the sandbox's own docs at
-`TMS_BASE_URL/`), architecture decisions and runbooks.
+Long-lived project documentation. Phase status and decisions live in
+[`../PROGRESS.md`](../PROGRESS.md).
 
-Phase status and decisions so far live in [`../PROGRESS.md`](../PROGRESS.md).
+| Doc | Contents |
+|---|---|
+| [01-requirements.md](01-requirements.md) | Requirements catalogue (R-xx, N-xx) with source citations and success metrics |
+| [02-pilot-data.md](02-pilot-data.md) | Pilot dataset profile: schemas, distributions, gold-label semantics (aggregates only, no PII) |
+| [03-tms-api.md](03-tms-api.md) | TMS sandbox API: documented vs observed vs unverified, verbatim docs, design consequences |
+| [04-open-questions-and-risks.md](04-open-questions-and-risks.md) | Questions for the user, working assumptions, risk register, plan adjustments |
+
+Rule for everything in this folder: **no customer PII** (names, phones, addresses).
+Use aggregates, field shapes, or obviously synthetic examples.
