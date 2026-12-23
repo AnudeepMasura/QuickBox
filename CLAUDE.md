@@ -167,8 +167,12 @@ bash scripts/check-sensitive-files.sh
   so every rule is a unit test. A write is recorded (stage `submitting`, intent
   `msg-<id>`) and committed **before** it is sent; `recover()` resends the same intent.
   Every reply checks the opt-out list and the handler first; the desk's conversations
-  and closed cases only honour STOP. Reply text lives in `app/workflows/replies.py`
-  (all 4 languages, no promise words, tested).
+  and closed cases only honour STOP. A bot decision is re-checked under the row lock
+  and dropped if the bot lost the conversation meanwhile (STOP excepted); a "yes"
+  confirms only a read-back it came after (`read_back_id`). **Anything that takes a
+  conversation from the bot must hold the conversation lock** (writes are sent under
+  it). Reply text lives in `app/workflows/replies.py` (all 4 languages, no promise
+  words, tested).
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.

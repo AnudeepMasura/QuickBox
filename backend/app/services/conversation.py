@@ -38,6 +38,7 @@ from app.integrations.tms.reattempt_window import ist_today
 from app.integrations.tms.schemas import TmsWriteRequest
 from app.models import Conversation, Message, NdrCase
 from app.models.enums import (
+    CaseOutcome,
     CaseStatus,
     ConversationHandler,
     ConversationStage,
@@ -62,10 +63,12 @@ from app.workflows.policy import (
     Decision,
     PincodeResult,
     WriteResult,
+    abandon_write,
     after_pincode_check,
     after_write,
     decide,
     opt_out,
+    read_back_sent,
     write_request,
 )
 from app.workflows.replies import render
@@ -79,6 +82,10 @@ STALE_MESSAGE_AFTER = timedelta(minutes=2)
 # Per recover() run; the rest follow on the next run.
 RECOVERY_BATCH_SIZE = 50
 NOTE_BOT_FAILED = "The bot failed on a message: handed to the ops desk."
+NOTE_BOT_FAILED_ON_STOP = (
+    "The bot failed on a STOP message. The customer is on our opt-out list and the case "
+    "is closed; the TMS opt-out is retried automatically. No confirmation was sent."
+)
 # Raised by TmsWriteService for states that need a person, not a retry.
 _NEEDS_A_PERSON = (
     DuplicateReattemptError,
@@ -102,6 +109,10 @@ class _Snapshot:
     bot_answers: bool
     suppressed: bool
     context: MessageContext
+
+    @property
+    def bot_owns(self) -> bool:
+        return self.bot_answers and not self.suppressed
 
 
 class ConversationService:
@@ -189,7 +200,7 @@ class ConversationService:
                 "message handling failed; handed to the desk",
                 extra={"conversation_id": str(conversation_id)},
             )
-            await self._give_up(conversation_id, message_id)
+            await self._give_up(conversation_id, message_id, body)
 
     async def _handle(self, conversation_id: uuid.UUID, message_id: int, body: str) -> None:
         now = self._clock()
@@ -211,8 +222,17 @@ class ConversationService:
             if decision.check_pincode is not None:
                 result = await self._check_pincode(decision.check_pincode)
                 decision = after_pincode_check(decision.state, result)
-        await self._apply(conversation_id, decision, now=now, handled=message_id, usage=usage)
-        if decision.write is not None:
+        applied = await self._apply(
+            conversation_id,
+            decision,
+            now=now,
+            handled=message_id,
+            usage=usage,
+            bot_decided=snapshot.bot_owns,
+        )
+        # Sent under the conversation lock (drain holds it): anything that takes the
+        # conversation from the bot must take that lock too (docs/07).
+        if applied and decision.write is not None:
             await self._send(conversation_id, snapshot.case_id, decision.state, first=True)
 
     async def _resume(self, conversation_id: uuid.UUID) -> bool:
@@ -220,9 +240,18 @@ class ConversationService:
             if not held:
                 return False  # a message is being handled; it may be sending this write
             snapshot = await self._snapshot(conversation_id)
-            if snapshot.state.stage is not ConversationStage.SUBMITTING:
+            state = snapshot.state
+            if state.stage is not ConversationStage.SUBMITTING:
                 return False
-            await self._send(conversation_id, snapshot.case_id, snapshot.state, first=False)
+            if state.draft.action is not TmsActionType.OPT_OUT and not snapshot.bot_owns:
+                # The desk, a closed case or the opt-out list took it from the bot: a
+                # person decides (R-31). STOP's own TMS write always goes out (R-20).
+                abandoned = abandon_write(state)
+                await self._apply(
+                    conversation_id, abandoned, now=self._clock(), intent_id=state.draft.intent_id
+                )
+                return False
+            await self._send(conversation_id, snapshot.case_id, state, first=False)
             return True
 
     async def _send(
@@ -308,7 +337,14 @@ class ConversationService:
         handled: int | None = None,
         usage: LlmUsage | None = None,
         intent_id: str | None = None,
-    ) -> None:
+        bot_decided: bool = False,
+    ) -> bool:
+        """Apply `decision` in one transaction. False if it was dropped.
+
+        `bot_decided`: the bot answered a customer message. If it lost the
+        conversation meanwhile (desk, closed case, opt-out list), only the message
+        counts as handled: no state, reply or write (R-31). STOP is never dropped.
+        """
         async with self._sessions.begin() as session:
             conversation, case = (
                 await session.execute(
@@ -321,12 +357,18 @@ class ConversationService:
                     "write result for an earlier intent ignored",
                     extra={"conversation_id": str(conversation_id)},
                 )
-                return
-            _store_state(conversation, decision.state)
+                return False
             if handled is not None:
                 conversation.last_handled_message_id = handled
             if usage is not None:
                 _count_llm_use(conversation, usage)
+            if (
+                bot_decided
+                and not decision.suppress
+                and not await _bot_owns(session, conversation, case)
+            ):
+                return False
+            state = decision.state
             messages = ConversationRepository(session)
             if decision.note is not None:
                 await messages.add_message(
@@ -341,7 +383,13 @@ class ConversationService:
                     brand=case.brand,
                     ops_contact=self._ops_contact,
                 )
-                await messages.add_message(conversation.id, sender=MessageSender.BOT, body=body)
+                reply = await messages.add_message(
+                    conversation.id, sender=MessageSender.BOT, body=body
+                )
+                if state.stage is ConversationStage.CONFIRMING:
+                    # Only a customer message after this one confirms it (R-15).
+                    state = read_back_sent(state, message_id=reply.id)
+            _store_state(conversation, state)
             if decision.suppress:
                 await SuppressionRepository(session).add(
                     case.customer_phone_hash, source_case_id=case.id
@@ -351,6 +399,7 @@ class ConversationService:
             elif decision.hand_off and case.status is not CaseStatus.CLOSED:
                 conversation.handler = ConversationHandler.DESK
                 case.status = CaseStatus.HANDED_OFF
+            return True
 
     @staticmethod
     async def _may_message(
@@ -362,7 +411,15 @@ class ConversationService:
             return False  # the desk took over while this message was handled (R-31)
         return not await SuppressionRepository(session).is_suppressed(case.customer_phone_hash)
 
-    async def _give_up(self, conversation_id: uuid.UUID, message_id: int) -> None:
+    async def _give_up(self, conversation_id: uuid.UUID, message_id: int, body: str) -> None:
+        """A message broke the bot: it counts as handled, and a person takes over.
+
+        STOP is still honoured, with as little code as possible (R-20): the opt-out
+        list and the case close here, and recover() sends the TMS opt-out. No
+        confirmation is sent, since the reply path may be what broke. If this
+        transaction fails too, the message stays unhandled and recover() retries it.
+        """
+        now = self._clock()
         async with self._sessions.begin() as session:
             conversation, case = (
                 await session.execute(
@@ -370,7 +427,20 @@ class ConversationService:
                 )
             ).one()
             conversation.last_handled_message_id = message_id
-            await ConversationRepository(session).add_message(
+            messages = ConversationRepository(session)
+            if is_opt_out(body):
+                await SuppressionRepository(session).add(
+                    case.customer_phone_hash, source_case_id=case.id
+                )
+                await CaseRepository(session).close(case.id, CaseOutcome.OPTED_OUT)
+                # Built afresh: the stored state may be what broke the bot.
+                fresh = ConversationState(language=conversation.language or FALLBACK_LANGUAGE)
+                _store_state(conversation, opt_out(fresh, now=now, message_id=message_id).state)
+                await messages.add_message(
+                    conversation.id, sender=MessageSender.SYSTEM, body=NOTE_BOT_FAILED_ON_STOP
+                )
+                return
+            await messages.add_message(
                 conversation.id, sender=MessageSender.SYSTEM, body=NOTE_BOT_FAILED
             )
             if case.status is CaseStatus.IN_PROGRESS:
@@ -409,6 +479,15 @@ class ConversationService:
             self._lock_engine, LockNamespace.CONVERSATION, str(conversation_id)
         ) as held:
             yield held
+
+
+async def _bot_owns(session: AsyncSession, conversation: Conversation, case: NdrCase) -> bool:
+    """The bot may still act here: its conversation, an open case, not on the opt-out list."""
+    if conversation.handler is not ConversationHandler.BOT:
+        return False
+    if case.status is not CaseStatus.IN_PROGRESS:
+        return False
+    return not await SuppressionRepository(session).is_suppressed(case.customer_phone_hash)
 
 
 def _with_case() -> Select[tuple[Conversation, NdrCase]]:

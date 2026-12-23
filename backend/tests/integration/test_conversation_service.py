@@ -156,6 +156,29 @@ class World:
             query = select(TmsAction).where(TmsAction.case_id == self.case_id)
             return list((await session.scalars(query)).all())
 
+    # Ways the bot loses a conversation while it is busy with it.
+    async def desk_takes_over(self) -> None:
+        async with self.sessions.begin() as session:
+            await session.execute(
+                update(Conversation)
+                .where(Conversation.id == self.conversation_id)
+                .values(handler=ConversationHandler.DESK)
+            )
+            await session.execute(
+                update(NdrCase)
+                .where(NdrCase.id == self.case_id)
+                .values(status=CaseStatus.HANDED_OFF)
+            )
+
+    async def case_closes(self) -> None:
+        async with self.sessions.begin() as session:
+            await CaseRepository(session).close(self.case_id, CaseOutcome.SUPPRESSED)
+
+    async def opts_out_elsewhere(self) -> None:
+        case = await self.case()
+        async with self.sessions.begin() as session:
+            await SuppressionRepository(session).add(case.customer_phone_hash)
+
     async def suppressed(self) -> bool:
         case = await self.case()
         async with self.sessions() as session:
@@ -514,3 +537,95 @@ async def test_messages_are_handled_in_order(world: World) -> None:
     ask_slot, read_back = await world.bot()
     assert "What time" in ask_slot
     assert "Thursday 24 December, in the evening" in read_back
+
+
+# ---------- a yes answers one read-back (R-15) ----------
+
+
+async def test_a_yes_typed_before_the_read_back_arrived_books_nothing(world: World) -> None:
+    async with advisory_lock(world.engine, LockNamespace.CONVERSATION, str(world.conversation_id)):
+        # Busy elsewhere: both messages wait, then are handled in order.
+        await world.say("Please come tomorrow evening")
+        await world.say("Yes, correct")
+    await world.service.recover(stale_after=timedelta(0))
+
+    assert world.tms.calls() == []
+    first, again = await world.bot()
+    assert again == first  # the read-back once more, now that it can be seen
+
+    world.answers(ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "evening")))
+    await world.say("Yes, correct")
+
+    assert (await world.case()).outcome is CaseOutcome.REATTEMPT_BOOKED
+
+
+# ---------- the bot loses the conversation (R-31) ----------
+
+LOSES_IT = ["desk_takes_over", "case_closes", "opts_out_elsewhere"]
+
+
+@pytest.mark.parametrize("loses_it", LOSES_IT)
+async def test_a_write_still_waiting_is_never_sent_once_the_bot_lost_the_conversation(
+    world: World, loses_it: str
+) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment()), err(503))
+    await world.say("Yes, correct")  # pending: recover() would send it again
+    calls = world.tms.calls()
+
+    await getattr(world, loses_it)()
+    result = await world.service.recover()
+
+    assert world.tms.calls() == calls
+    assert result == RecoveryResult()
+    assert (await world.conversation()).stage is ConversationStage.DONE
+    (note,) = await world.messages(MessageSender.SYSTEM)
+    assert "reattempt" in note  # the desk learns what the customer confirmed
+
+
+@pytest.mark.parametrize("loses_it", LOSES_IT)
+async def test_a_yes_understood_while_the_bot_lost_the_conversation_writes_nothing(
+    world: World, loses_it: str
+) -> None:
+    await world.say("Please come tomorrow evening")
+    world.llm.meanwhile = getattr(world, loses_it)
+    world.llm_answers({"intent": "confirm"})
+
+    await world.say("sounds good to me, go ahead")
+
+    assert world.tms.calls() == []
+    assert (await world.conversation()).stage is ConversationStage.CONFIRMING
+
+
+async def test_an_opt_out_understood_while_the_desk_took_over_still_counts(world: World) -> None:
+    # Indirect enough that only the LLM reads it as an opt-out.
+    world.llm.meanwhile = world.desk_takes_over
+    world.llm_answers({"intent": "opt_out"})
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+
+    await world.say("I would rather not hear from you again")
+
+    assert await world.suppressed()
+    assert world.tms.calls() == [POST_OPT_OUT]
+
+
+async def test_a_stop_that_breaks_the_bot_still_opts_the_customer_out(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_template(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("a bug in the reply path")
+
+    monkeypatch.setattr("app.services.conversation.render", broken_template)
+
+    await world.say("STOP")
+
+    assert await world.suppressed()  # never messaged again (R-20), whatever broke
+    case = await world.case()
+    assert (case.status, case.outcome) == (CaseStatus.CLOSED, CaseOutcome.OPTED_OUT)
+    assert await world.bot() == []
+
+    monkeypatch.undo()
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+
+    assert await world.service.recover() == RecoveryResult(resumed=1)
+    assert world.tms.calls() == [POST_OPT_OUT]  # the TMS opt-out follows

@@ -46,6 +46,9 @@ class ConversationRepository:
 
     async def add_message(
         self, conversation_id: uuid.UUID, *, sender: MessageSender, body: str
-    ) -> None:
-        self._session.add(Message(conversation_id=conversation_id, sender=sender, body=body))
+    ) -> Message:
+        """Flushed, so the returned message has its id (its place in the conversation)."""
+        message = Message(conversation_id=conversation_id, sender=sender, body=body)
+        self._session.add(message)
         await self._session.flush()
+        return message

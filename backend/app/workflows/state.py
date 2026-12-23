@@ -27,6 +27,10 @@ class Draft(BaseModel):
     # retry of the write reuses it, so the TMS only ever sees one Idempotency-Key.
     intent_id: str | None = None
     submitted_at: AwareDatetime | None = None
+    # The bot message that read this change back. Only a customer message after it
+    # (a higher id) can confirm it: a "yes" typed before the read-back arrived
+    # answered something else (R-15).
+    read_back_id: int | None = Field(default=None, ge=1)
 
 
 class ConversationState(BaseModel):

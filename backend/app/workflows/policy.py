@@ -73,6 +73,10 @@ NOTE_OPT_OUT_NOT_WRITTEN = (
     "The TMS opt-out did not go through ({code}). Our own opt-out list still blocks "
     "every message; the TMS may still notify the customer itself."
 )
+NOTE_WRITE_NOT_SENT = (
+    "The customer confirmed a {action}, but the bot lost this conversation before the "
+    "TMS confirmed it. Check the shipment in the TMS first: it may already be written."
+)
 
 
 class PincodeResult(StrEnum):
@@ -111,6 +115,18 @@ def intent_id_for(message_id: int) -> str:
     return f"msg-{message_id}"
 
 
+def read_back_sent(state: ConversationState, *, message_id: int) -> ConversationState:
+    """The bot message `message_id` read the draft back: only a later yes confirms it."""
+    return _with(state, draft=_changed(state.draft, read_back_id=message_id))
+
+
+def abandon_write(state: ConversationState) -> Decision:
+    """The bot lost the conversation (desk, closed case, opt-out list) before its
+    write went out: a person decides, and must know it may have reached the TMS."""
+    action = _required_action(state.draft)
+    return Decision(_reset(state, Stage.DONE), note=NOTE_WRITE_NOT_SENT.format(action=action))
+
+
 def decide(
     state: ConversationState, understanding: Understanding, *, now: datetime, message_id: int
 ) -> Decision:
@@ -141,6 +157,9 @@ def decide(
     if intent is Intent.OFF_TOPIC:
         return Decision(state, replies=(Reply.REDIRECT, *_pending_question(state)))
     if intent is Intent.CONFIRM and stage is Stage.CONFIRMING:
+        if not _answers_the_read_back(state.draft, message_id):
+            # Typed before our read-back reached the customer: show it again.
+            return Decision(state, replies=_pending_question(state))
         return _submit(state, now=now, message_id=message_id)
     if intent is Intent.DENY and stage is Stage.CONFIRMING:
         return _ask_again(state)
@@ -253,6 +272,10 @@ def _after_opt_out(
         return Decision(state)
     code = error_code if result is not WriteResult.PENDING else "did not finish in time"
     return Decision(done, note=NOTE_OPT_OUT_NOT_WRITTEN.format(code=code or "no code"))
+
+
+def _answers_the_read_back(draft: Draft, message_id: int) -> bool:
+    return draft.read_back_id is not None and message_id > draft.read_back_id
 
 
 def _submit(state: ConversationState, *, now: datetime, message_id: int) -> Decision:

@@ -26,9 +26,11 @@ from app.workflows.policy import (
     Decision,
     PincodeResult,
     WriteResult,
+    abandon_write,
     after_pincode_check,
     after_write,
     decide,
+    read_back_sent,
 )
 from app.workflows.replies import Reply
 from app.workflows.state import ConversationState, Draft
@@ -41,6 +43,7 @@ TOMORROW = date(2026, 12, 24)
 DAY_AFTER = date(2026, 12, 25)
 MESSAGE_ID = 7
 INTENT_ID = "msg-7"
+READ_BACK_ID = MESSAGE_ID - 2  # the bot's read-back, sent before the customer's yes
 # Synthetic address parts.
 LINE1 = "Flat 9, Rose Villa"
 LANDMARK = "City Mall"
@@ -102,12 +105,16 @@ def test_a_full_reschedule_request_is_read_back_and_nothing_is_written() -> None
 
 
 def test_yes_to_a_read_back_reschedule_writes_exactly_that() -> None:
-    decision = step(at(Stage.CONFIRMING, **REATTEMPT_DRAFT), understood(Intent.CONFIRM))
+    read_back = read_back_sent(at(Stage.CONFIRMING, **REATTEMPT_DRAFT), message_id=READ_BACK_ID)
+
+    decision = step(read_back, understood(Intent.CONFIRM))
 
     assert decision.write == ReattemptRequest(date=TOMORROW, slot=Slot.EVENING)
     assert decision.state.stage is Stage.SUBMITTING
     # The confirming message names the intent: handling it twice reuses its key.
-    assert decision.state.draft == Draft(**REATTEMPT_DRAFT, intent_id=INTENT_ID, submitted_at=NOW)
+    assert decision.state.draft == Draft(
+        **REATTEMPT_DRAFT, intent_id=INTENT_ID, submitted_at=NOW, read_back_id=READ_BACK_ID
+    )
     assert decision.replies == ()
 
 
@@ -218,7 +225,9 @@ def test_a_pincode_that_cannot_be_used_is_asked_for_again(
 
 
 def test_yes_to_a_read_back_address_writes_exactly_that() -> None:
-    decision = step(at(Stage.CONFIRMING, **ADDRESS_DRAFT), understood(Intent.CONFIRM))
+    read_back = read_back_sent(at(Stage.CONFIRMING, **ADDRESS_DRAFT), message_id=READ_BACK_ID)
+
+    decision = step(read_back, understood(Intent.CONFIRM))
 
     assert decision.write == AddressRequest(line1=LINE1, landmark=LANDMARK, pincode=PINCODE)
     assert decision.state.stage is Stage.SUBMITTING
@@ -335,7 +344,7 @@ def test_prepaid_and_return_are_read_back_then_written_on_yes(
     asked = step(at(), understood(intent, source=Source.LLM))
     assert (asked.state.stage, asked.replies, asked.write) == (Stage.CONFIRMING, (reply,), None)
 
-    written = step(asked.state, understood(Intent.CONFIRM))
+    written = step(read_back_sent(asked.state, message_id=READ_BACK_ID), understood(Intent.CONFIRM))
 
     assert written.write == request_
     assert written.state.stage is Stage.SUBMITTING
@@ -623,3 +632,42 @@ def test_the_opt_out_write_never_messages_the_customer_again(result: WriteResult
     # The case was closed as opted out when the customer wrote STOP.
     assert not decision.hand_off
     assert decision.close in (None, CaseOutcome.OPTED_OUT)
+
+
+# ---------- a yes answers one read-back (R-15) ----------
+
+
+def test_a_yes_typed_before_the_read_back_arrived_confirms_nothing() -> None:
+    # "Tomorrow evening" and "yes" sent fast: the yes came before the read-back.
+    current = read_back_sent(at(Stage.CONFIRMING, **REATTEMPT_DRAFT), message_id=MESSAGE_ID + 1)
+
+    decision = step(current, understood(Intent.CONFIRM))
+
+    assert decision.write is None
+    assert decision.replies == (Reply.CONFIRM_REATTEMPT,)  # read it back again
+    assert decision.state.stage is Stage.CONFIRMING
+
+
+def test_a_read_back_that_never_went_out_confirms_nothing() -> None:
+    decision = step(at(Stage.CONFIRMING, **REATTEMPT_DRAFT), understood(Intent.CONFIRM))
+
+    assert decision.write is None
+
+
+def test_a_yes_after_the_read_back_writes_it() -> None:
+    current = read_back_sent(at(Stage.CONFIRMING, **REATTEMPT_DRAFT), message_id=READ_BACK_ID)
+
+    decision = step(current, understood(Intent.CONFIRM))
+
+    assert decision.write == ReattemptRequest(date=TOMORROW, slot=Slot.EVENING)
+
+
+# ---------- the bot lost the conversation before its write went out ----------
+
+
+def test_a_write_the_bot_may_no_longer_send_is_left_to_the_desk() -> None:
+    decision = abandon_write(submitting(**REATTEMPT_DRAFT))
+
+    assert (decision.state.stage, decision.state.draft) == (Stage.DONE, Draft())
+    assert (decision.write, decision.replies) == (None, ())
+    assert decision.note is not None and "reattempt" in decision.note

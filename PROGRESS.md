@@ -877,3 +877,39 @@ Bugs found by the tests:
 - The customer-facing endpoint that calls `receive()` is Phase 8; desk screens Phase 9
   (the desk queue must list `ended_politely` cases too: R-34, see docs/07 decisions).
 
+### Follow-up: security review of the Phase 6 commit (`b6e1d01`, 2026-12-23)
+
+Three findings, all **reproduced first** (8 new tests red for the right reason):
+1. **A write went out after the bot lost the conversation.** `recover()` resent a
+   `submitting` write whoever owned the conversation (after a crash hand-off, a desk
+   takeover, a closed case or an opt-out through another shipment), and `_apply()` did not
+   re-check ownership, so a "yes" the LLM read while the desk took over was still sent.
+   Now a bot decision is re-checked under the row lock and dropped if the bot lost the
+   conversation; `recover()` abandons such a write with a desk note ("it may already be in
+   the TMS"). STOP is the exception both times (R-20). The last gap, between that check
+   and the HTTP call, is closed by a rule: writes are sent under the conversation lock,
+   and anything that takes a conversation from the bot (Phase 9 takeover) must hold it.
+2. **A STOP that crashed the bot was lost.** `_give_up()` handed the message to the desk
+   without the opt-out list, so a later shipment would have messaged the customer (legal).
+   Now it adds the suppression, closes the case `opted_out` and leaves the TMS opt-out at
+   `submitting` for `recover()`, built from a fresh state (the stored one may be what broke).
+3. **A "yes" typed before the read-back confirmed it** ("tomorrow evening" + "yes" sent
+   fast, R-15). The draft now keeps the read-back's message id (`read_back_id`, stamped when
+   the reply is stored); only a later customer message confirms, otherwise the read-back
+   is shown again. Four policy tests that confirm a read-back now mark it as sent first
+   (same assertions; one exact-draft assertion also expects the new field).
+
+Not changed: a transient database error while handling a message still hands it to the
+desk instead of retrying (safe: a person takes it; if the database is down, `_give_up()`
+fails too and `recover()` retries the message).
+
+Mutation checks: 12 of 12 caught (yes before the read-back, no stamp, resume without the
+ownership / opt-out-list check, resume abandoning STOP, no re-check in `_apply`, `_apply`
+dropping STOP, owner check without case status / opt-out list, crash dropping STOP,
+crash STOP without the opt-out list / without the TMS opt-out). The guard test for "an
+opt-out understood while the desk took over" was written after the code; the mutation
+"`_apply` drops STOP" shows it fails without it.
+
+**Result:** 1086 passed (939 unit + 147 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean (no schema change: `read_back_id` lives in the JSONB draft);
+rules eval unchanged on all 28 metrics.

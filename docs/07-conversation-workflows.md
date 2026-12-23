@@ -49,7 +49,9 @@ and a second unclear message end the bot's part from any stage.
 5. **Discount / refund** → no promise, only the real options; back to `open`, so a later
    "yes" cannot confirm an earlier read-back (R-21).
 6. **Off-topic** → steer back, then repeat our pending question (R-23).
-7. **Yes** at a read-back → send the write. **No** → ask for that change again.
+7. **Yes** to a read-back → send the write, but only if the yes came *after* the read-back.
+   The draft keeps the read-back's message id (`read_back_id`); a "yes" typed before it
+   arrived (two quick messages) gets the read-back again. **No** → ask for that change again.
 8. **Pay online / return the order** → read back the prepaid switch / RTO.
 9. **Address** → merge the parts into the draft. Then: invalid pincode (5 or 7 digits)
    → ask again, without asking the TMS. Missing house/street → ask for the full address.
@@ -76,6 +78,7 @@ and a second unclear message end the bot's part from any stage.
 | Transient (5xx, rate limit, lock busy) | Stay `submitting`; `recover()` retries with the same key every minute. After 30 minutes (`SUBMIT_GIVE_UP_AFTER`) → desk. |
 | `GUARD_DATE_NOT_BOOKABLE` (the day passed meanwhile) | Back to `collecting_schedule`: "that day is no longer available" |
 | Any other refusal or guard | Desk, with the code in an internal note |
+| The bot lost the conversation first (desk, closed case, opt-out list) | Not sent again: stage `done`, and a desk note says what was confirmed and that it may already be in the TMS. STOP's opt-out write is the exception: it always goes out |
 
 STOP is special: the customer already got the one confirmation, so whatever the TMS
 answers, they hear nothing more. A failed opt-out write leaves a note for the desk.
@@ -89,7 +92,12 @@ answers, they hear nothing more. A failed opt-out write leaves a note for the de
   After releasing the lock, the holder checks once more for messages that arrived meanwhile.
 - The LLM call happens outside any transaction. The decision is applied under a row
   lock that re-checks what may have changed meanwhile: an opt-out through another
-  shipment, a desk takeover, a closed case.
+  shipment, a desk takeover, a closed case. If any happened, the bot's decision is
+  dropped (no state, reply or write); only STOP still counts.
+- Every TMS write is sent while the conversation lock is held (in `drain()` or
+  `recover()`). **Anything that takes a conversation from the bot (the Phase 9 desk
+  takeover) must take that lock too**, so it can never land between the last check and
+  the send.
 - A crash in the middle leaves a message unhandled or a stage at `submitting`.
   `recover()` picks both up: messages older than 2 minutes, every 60 seconds.
 
@@ -102,6 +110,7 @@ Every reply checks the opt-out list first (K5):
 | Customer on the opt-out list (via any shipment) | Says nothing |
 | Desk took over, or case closed | Says nothing; only STOP is honoured (with its one confirmation) |
 | Bot crashed on a message | Says nothing more; a note and the conversation go to the desk |
+| Bot crashed on a STOP | Still opted out: our list and the case close at once, `recover()` sends the TMS opt-out; no confirmation (the reply path may be what broke) |
 
 ## Silence (`NoReplyService`)
 
