@@ -187,6 +187,8 @@ def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
         "1 " * 10000,
         "1 " * 10000 + "@",
         "1-" * 10000 + "x",
+        # Customers may type our exact placeholders; a run of them is one handle run.
+        "[PHONE]" * 10000,
     ],
     ids=[
         "whitespace-run",
@@ -198,6 +200,7 @@ def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
         "spaced-digits",
         "spaced-digits-then-at",
         "hyphenated-digits",
+        "placeholder-run",
     ],
 )
 def test_hostile_input_stays_fast(text: str) -> None:
@@ -262,3 +265,20 @@ def test_customer_brackets_cannot_pass_for_our_placeholders() -> None:
     assert "CITYMALL" not in redact("near [CITYMALL]. Come at 5 pm")
     assert looks_like_address("near [CITYMALL]")
     assert redact("[CITYMALL] [x]") == "(CITYMALL) (x)"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A comma with no space is still a clause break: the handle must stop there,
+        # or it swallows the address sign, and the agent then sends the rest of the
+        # address to the LLM. With the sign kept, the agent withholds the message.
+        "Pay ravi@okaxis,Flat 9 Rose Garden",
+        "B-14,ravi@okaxis Lotus Park",
+    ],
+)
+def test_a_handle_never_swallows_an_address_sign(text: str) -> None:
+    redacted = redact(text)
+
+    assert "[ADDRESS]" in redacted
+    assert "[UPI_ID]" in redacted

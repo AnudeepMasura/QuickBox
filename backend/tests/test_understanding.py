@@ -172,6 +172,9 @@ async def test_no_private_data_reaches_the_llm() -> None:
         "Lotus Park Nashik-79903, can I pay online",
         # An abbreviated landmark cue in a lead-in.
         "Opp. City Mall. Come at 5 pm",
+        # An address glued to a handle by a comma.
+        "Pay ravi@okaxis,Flat 9 Rose Garden",
+        "B-14,ravi@okaxis Lotus Park",
     ],
 )
 async def test_a_message_holding_an_address_never_reaches_the_llm(message: str) -> None:

@@ -6,8 +6,8 @@ personal becomes a placeholder. The rules err towards removing too much: a
 lost word costs a little accuracy, a leaked address breaks the law.
 
 Order matters: phone numbers go first (their digit groups look like pincodes),
-then every word holding an @ (e-mails and UPI ids, whole, even with a phone number
-or the name inside), then the parsed address, then wider nets for what the parser
+then e-mails and UPI ids (whole, even with a phone number or the name inside),
+then the parsed address, then wider nets for what the parser
 could not see.
 """
 
@@ -42,12 +42,14 @@ _PLACEHOLDER = re.compile("|".join(re.escape(p) for p in _OUR_PLACEHOLDERS))
 _PLACEHOLDER_OR_BRACKET = re.compile(rf"{_PLACEHOLDER.pattern}|[\[\]]")
 _ROUND_BRACKET = {"[": "(", "]": ")"}
 
-# A word (no spaces) with an @ between two characters: an e-mail or a UPI id. Taken
-# whole, after phone numbers became [PHONE]: a spaced phone number spans several
-# words, but a handle never does, so by then nothing can split it
-# ("rk-98765 43210@ybl" is the one word "rk-[PHONE]@ybl"). The lookbehind starts a
-# match only at the start of a word, which keeps the scan linear.
-_HANDLE_WORD = re.compile(r"(?<!\S)\S*[^\s@]@[^\s@]\S*")
+# An e-mail or a UPI id: handle characters on both sides of an @, where a phone
+# number already redacted counts as handle text ("rk-98765 43210@ybl" is
+# "rk-[PHONE]@ybl" by then: a spaced phone number spans words, a handle never does).
+# Nothing else: a comma, a slash or a quote ends the handle, so it can never swallow
+# the next clause and an address sign in it ("ravi@okaxis,Flat 9"). Linear: a match
+# starts only where a run of handle text starts ("]" ends a [PHONE]).
+_HANDLE_UNIT = rf"(?:{re.escape(PHONE)}|[\w.+-])"
+_HANDLE = re.compile(rf"(?<![\w.+\-\]]){_HANDLE_UNIT}+@{_HANDLE_UNIT}+")
 # Sentence punctuation after a handle is not part of its provider ("ravi@okaxis.").
 _TRAILING_PUNCTUATION = ".,;:!?)\"'"
 # House numbers: "B-14", "#42", "12/4". A date written 12/4 also matches; it is
@@ -156,7 +158,7 @@ def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] =
     text = _PLACEHOLDER_OR_BRACKET.sub(_round_bracket, tidy(text))
     text = PHONE_NUMBER.sub(PHONE, text)
     # Before the address and names: a handle may hold the name ("rk.sharma@okaxis").
-    text = _HANDLE_WORD.sub(_handle_placeholder, text)
+    text = _HANDLE.sub(_handle_placeholder, text)
 
     parsed = parse_address(text)
     if parsed is not None:

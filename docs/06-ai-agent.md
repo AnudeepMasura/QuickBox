@@ -61,12 +61,14 @@ Everything the LLM sees has been through `redact()`, in this order:
 
 1. A customer's square brackets become round ones, so the only `[X]` tokens in the
    output are our exact placeholders (customer text cannot pass for one).
-2. Phone numbers (10+ digits, spaces or hyphens allowed) → `[PHONE]`. Then every **word**
-   with an `@` between two characters, whole: an e-mail (`[EMAIL]`) when its provider has
-   a dot, else a UPI id (`[UPI_ID]`, "name@okaxis"). A spaced phone number spans several
-   words but a handle never does, so after step one nothing can split a handle
-   ("rk-98765 43210@ybl" is the one word `rk-[PHONE]@ybl`). Before names, since a handle
-   may hold the name ("rk.sharma@okaxis").
+2. Phone numbers (10+ digits, spaces or hyphens allowed) → `[PHONE]`. Then e-mails and
+   UPI ids, whole: handle characters (letters, digits, `. + -`) on both sides of an `@`,
+   where an already redacted `[PHONE]` counts as handle text. `[EMAIL]` when the provider
+   has a dot, else `[UPI_ID]` ("name@okaxis"). A spaced phone number spans words but a
+   handle never does, so nothing can split a handle ("rk-98765 43210@ybl" is
+   `rk-[PHONE]@ybl` by then); and a comma ends it, so it never swallows the next clause
+   ("ravi@okaxis,Flat 9" keeps its address sign). Before names, since a handle may hold
+   the name ("rk.sharma@okaxis").
 3. The parsed address: line1 parts → `[ADDRESS]`, landmark → `[LANDMARK]`.
 4. Known values: AWB / NDR id → `[ID]`; the customer's name (whole and each part of 3+
    letters, matched in any Unicode form) → `[NAME]`.

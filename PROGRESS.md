@@ -736,6 +736,26 @@ timing tests fail, no punctuation strip, a bare "@" counted as a handle).
 **Result:** 685 passed (581 unit + 104 integration), 4 skipped (opt-in live tests); ruff
 clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
 
+### Follow-up: sixth security review (of `975468c`, 2026-12-23)
+
+One finding, a regression from the fifth fix, **reproduced first**: a "word" can hold a
+clause break with no space after it, so the whole-word handle swallowed the address sign
+next to it ("Pay ravi@okaxis,Flat 9 Rose Garden" became `Pay [UPI_ID] 9 Rose Garden`, and
+"B-14,ravi@okaxis Lotus Park" lost its "B-14"), and the rest of the address reached the LLM.
+**Fix:** a handle is handle characters plus an already redacted `[PHONE]` on both sides of
+the `@`, nothing else. My first test for "B-14" asserted that "Lotus Park" is redacted,
+which the redactor never promised (that clause has no sign); I reworded it to the real
+property, "the address sign survives", and added the message to the agent test that
+asserts the LLM is never called. Both versions were red on the old code.
+
+Mutation checks: 3 of 3 caught. The `]` in the lookbehind keeps a run of `[PHONE]`
+placeholders linear; my first timing case (3,000 placeholders) was too small to show it
+(0.34 s without it), so I measured (12,000: 4.9 s without, 0.01 s with) and raised the
+case to 10,000.
+
+**Result:** 690 passed (586 unit + 104 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
+
 ### Next phase
 
 Phase 6: Conversation workflows. **Waiting for approval.**
