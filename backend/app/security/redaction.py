@@ -5,9 +5,10 @@ logs. The LLM only needs to know *what* the customer wants, so everything
 personal becomes a placeholder. The rules err towards removing too much: a
 lost word costs a little accuracy, a leaked address breaks the law.
 
-Order matters: e-mails and UPI ids go first (one may hold a phone number or the
-name), then phone numbers (their digit groups look like pincodes), then the parsed
-address, then wider nets for what the parser could not see.
+Order matters: phone numbers go first (their digit groups look like pincodes),
+then every word holding an @ (e-mails and UPI ids, whole, even with a phone number
+or the name inside), then the parsed address, then wider nets for what the parser
+could not see.
 """
 
 import re
@@ -19,7 +20,7 @@ from app.nlu.address import (
     has_landmark_cue,
     parse_address,
 )
-from app.nlu.text import PHONE_DIGITS, PHONE_NUMBER, has_phrase, normalize, tidy
+from app.nlu.text import PHONE_NUMBER, has_phrase, normalize, tidy
 
 PHONE = "[PHONE]"
 ADDRESS = "[ADDRESS]"
@@ -41,16 +42,14 @@ _PLACEHOLDER = re.compile("|".join(re.escape(p) for p in _OUR_PLACEHOLDERS))
 _PLACEHOLDER_OR_BRACKET = re.compile(rf"{_PLACEHOLDER.pattern}|[\[\]]")
 _ROUND_BRACKET = {"[": "(", "]": ")"}
 
-# handle@provider (an e-mail when the provider part has a dot, else a UPI id such as
-# "name@okaxis") or a phone number, in ONE pass: either can hold or end inside the
-# other ("rk-9876543210@okaxis", "98 76 54 32 10@ybl", "me@98 76 54 32 10"), so two
-# passes in either order split one of them. The regex takes the whole token from its
-# leftmost start. No length limit: customers ignore RFC limits, and a limit lets a
-# long handle through. Linear: lookbehinds let a match start only where a run starts,
-# and a failed handle on a long digit run is followed by a phone match over all of it.
-_HANDLE_LOCAL = rf"(?:(?<!\w){PHONE_DIGITS}|(?<![\w.+-])[\w.+-]+)"
-_HANDLE_PROVIDER = rf"(?:{PHONE_DIGITS}(?![\w.])|[\w-]+(?:\.[\w-]+)*)"
-_PHONE_OR_HANDLE = re.compile(rf"{_HANDLE_LOCAL}@{_HANDLE_PROVIDER}|{PHONE_NUMBER.pattern}")
+# A word (no spaces) with an @ between two characters: an e-mail or a UPI id. Taken
+# whole, after phone numbers became [PHONE]: a spaced phone number spans several
+# words, but a handle never does, so by then nothing can split it
+# ("rk-98765 43210@ybl" is the one word "rk-[PHONE]@ybl"). The lookbehind starts a
+# match only at the start of a word, which keeps the scan linear.
+_HANDLE_WORD = re.compile(r"(?<!\S)\S*[^\s@]@[^\s@]\S*")
+# Sentence punctuation after a handle is not part of its provider ("ravi@okaxis.").
+_TRAILING_PUNCTUATION = ".,;:!?)\"'"
 # House numbers: "B-14", "#42", "12/4". A date written 12/4 also matches; it is
 # withheld from the LLM too (fail closed), and the customer's read-back corrects it.
 # Spaces were collapsed by tidy(), so " ?" is enough around the slash.
@@ -155,8 +154,9 @@ _STRUCTURE_WORDS = (
 def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] = ()) -> str:
     """`names`: the customer's name as the TMS has it. `identifiers`: AWB, NDR id."""
     text = _PLACEHOLDER_OR_BRACKET.sub(_round_bracket, tidy(text))
-    # First of all: a handle may hold the name ("rk.sharma@okaxis") and must go whole.
-    text = _PHONE_OR_HANDLE.sub(_phone_or_handle_placeholder, text)
+    text = PHONE_NUMBER.sub(PHONE, text)
+    # Before the address and names: a handle may hold the name ("rk.sharma@okaxis").
+    text = _HANDLE_WORD.sub(_handle_placeholder, text)
 
     parsed = parse_address(text)
     if parsed is not None:
@@ -176,10 +176,8 @@ def _round_bracket(match: re.Match[str]) -> str:
     return _ROUND_BRACKET.get(match.group(), match.group())
 
 
-def _phone_or_handle_placeholder(match: re.Match[str]) -> str:
-    _, at, provider = match.group().partition("@")
-    if not at:
-        return PHONE
+def _handle_placeholder(match: re.Match[str]) -> str:
+    provider = match.group().rpartition("@")[2].rstrip(_TRAILING_PUNCTUATION)
     return EMAIL if "." in provider else UPI_ID
 
 

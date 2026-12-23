@@ -107,6 +107,8 @@ def test_other_long_numbers() -> None:
         "Main ghar pe nahi tha, kal aana",
         # An address word without a number is ordinary speech.
         "I was stuck on the road, come tomorrow",
+        # An @ that joins nothing is not a handle.
+        "Come @ 5 pm",
         "STOP",
         "",
     ],
@@ -235,6 +237,14 @@ def test_a_pincode_glued_to_letters_or_a_hyphen_is_still_a_pincode(text: str) ->
         ("Pay to 98 76 54 32 10@ybl", "Pay to [UPI_ID]"),
         ("Pay me@98 76 54 32 10", "Pay [UPI_ID]"),
         ("Pay to 98765 43210@ybl", "Pay to [UPI_ID]"),
+        # ... with more handle text after or before the spaced phone number.
+        ("Mail 98765 43210-ravi@example.com", "Mail [EMAIL]"),
+        ("Pay to 98765 43210.ravi@okaxis", "Pay to [UPI_ID]"),
+        ("Pay to +91 9876543210-ravi@okaxis", "Pay to [UPI_ID]"),
+        ("Pay to ravi-98765 43210@ybl", "Pay to [UPI_ID]"),
+        # ... and at the end of a sentence, or with a domain after the phone number.
+        ("Pay me@98 76 54 32 10.", "Pay [UPI_ID]"),
+        ("Mail me@98 76 54 32 10.com", "Mail [EMAIL]"),
     ],
 )
 def test_a_handle_holding_the_name_is_redacted_whole(text: str, expected: str) -> None:

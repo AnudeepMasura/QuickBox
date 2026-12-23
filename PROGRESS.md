@@ -718,6 +718,24 @@ long digit run from every position (quadratic) and the three timing cases fail.
 **Result:** 678 passed (574 unit + 104 integration), 4 skipped (opt-in live tests); ruff
 clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
 
+### Follow-up: fifth security review (of `b3b8b78`, 2026-12-23)
+
+Two findings, both **reproduced first**, plus one more of the same kind found while
+reproducing: handle text after a spaced phone number ("98765 43210-ravi@example.com"
+became `[PHONE]-ravi@example.com`), before one ("ravi-98765 43210@ybl" became
+`ravi-[UPI_ID]`), and a full stop or domain after a phone-number provider
+("me@98 76 54 32 10." kept 8 of 10 digits).
+
+Root cause: three fixes in a row described a handle character by character, while a
+spaced phone number crosses word boundaries. **New approach:** phone numbers first, then
+every whitespace-free word holding an `@` between two characters is replaced whole. A
+handle never contains a space, so nothing can split it any more; the combined regex is
+gone. Mutation checks: 4 of 4 caught (old order, no word-start lookbehind, which makes the
+timing tests fail, no punctuation strip, a bare "@" counted as a handle).
+
+**Result:** 685 passed (581 unit + 104 integration), 4 skipped (opt-in live tests); ruff
+clean; `alembic check` clean; rules eval unchanged on all 28 metrics.
+
 ### Next phase
 
 Phase 6: Conversation workflows. **Waiting for approval.**
