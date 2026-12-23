@@ -80,6 +80,30 @@ class TmsActionRepository:
             raise IdempotencyKeyReuseError("idempotency key already used for a different request")
         return existing, False
 
+    async def key_exists(self, idempotency_key: str) -> bool:
+        statement = select(TmsAction.id).where(TmsAction.idempotency_key == idempotency_key)
+        return (await self._session.scalar(statement)) is not None
+
+    async def supersede_pending(
+        self, *, case_id: uuid.UUID, action_type: TmsActionType, error_code: str
+    ) -> int:
+        """Fail every pending action of this type for the case. Returns how many."""
+        statement = (
+            update(TmsAction)
+            .where(
+                TmsAction.case_id == case_id,
+                TmsAction.action_type == action_type,
+                TmsAction.status == TmsActionStatus.PENDING,
+            )
+            .values(
+                status=TmsActionStatus.FAILED,
+                last_error_code=error_code,
+                completed_at=func.now(),
+            )
+            .returning(TmsAction.id)
+        )
+        return len((await self._session.scalars(statement)).all())
+
     async def start_attempt(self, action_id: uuid.UUID) -> int:
         """Count a send *before* it is made, so a crash mid-call still shows it may
         have reached the TMS. Returns the new count."""

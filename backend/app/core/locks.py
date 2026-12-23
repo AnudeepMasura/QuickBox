@@ -15,8 +15,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from enum import IntEnum
 
+import anyio
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 logger = logging.getLogger(__name__)
 
@@ -41,16 +42,37 @@ async def advisory_lock(
     """Yields True if this caller now holds the lock, False if someone else does."""
     lock_id = (int(namespace), _int4(key))
     async with engine.connect() as connection:
-        acquired = bool(await connection.scalar(select(func.pg_try_advisory_lock(*lock_id))))
-        # Session-level locks outlive the transaction; don't sit "idle in transaction".
-        await connection.commit()
+        # A pooled session that still holds the lock would keep it after we are
+        # gone (rollback does not release session locks). So unless we *know*
+        # it holds none, the physical connection is closed, not pooled: an
+        # error or cancellation anywhere below, even mid-acquire, ends that way.
+        holds_nothing = False
         try:
-            yield acquired
+            acquired = bool(await connection.scalar(select(func.pg_try_advisory_lock(*lock_id))))
+            # Session-level locks outlive the transaction; don't sit "idle in transaction".
+            await connection.commit()
+            holds_nothing = not acquired
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    holds_nothing = await _release(connection, lock_id)
         finally:
-            if acquired:
-                try:
-                    await connection.execute(select(func.pg_advisory_unlock(*lock_id)))
-                    await connection.commit()
-                except Exception:
-                    # The connection is broken; closing it releases the lock anyway.
-                    logger.warning("advisory unlock failed; released on disconnect", exc_info=True)
+            if not holds_nothing:
+                # Shielded: under anyio cancellation every await is cancelled again.
+                with anyio.CancelScope(shield=True):
+                    await connection.invalidate()
+
+
+async def _release(connection: AsyncConnection, lock_id: tuple[int, int]) -> bool:
+    """Unlock; False if the session may still hold the lock."""
+    try:
+        released = bool(await connection.scalar(select(func.pg_advisory_unlock(*lock_id))))
+        await connection.commit()
+    except Exception:
+        logger.warning("advisory unlock failed; closing the connection instead", exc_info=True)
+        return False
+    if not released:
+        # Postgres says we did not hold it: our view of this session is wrong.
+        logger.warning("advisory unlock found no lock held; closing the connection")
+    return released

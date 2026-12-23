@@ -74,7 +74,10 @@ Consequences, all enforced in our code:
    the NDR id, the action and an **intent id** supplied by the caller (one per decision to
    write, e.g. the customer's confirming message; `app/integrations/tms/idempotency.py`).
    A retry of that intent re-sends the same key; a new decision gets a new key even if its
-   content repeats an earlier one.
+   content repeats an earlier one. A new intent **supersedes** any older pending one of the
+   same action type (row failed with `SUPERSEDED`), so a delayed retry of address A can
+   never overwrite a newer address B. A superseded row may still have reached the TMS;
+   the shipment re-read before the new write is what stops a double booking.
 2. Because a reused key "succeeds" without writing, the client **rejects a write response
    whose `awb` is not the AWB we wrote to** (`TmsProtocolError`).
 3. The TMS will not stop a double booking, so we do: a DB constraint (one live re-attempt

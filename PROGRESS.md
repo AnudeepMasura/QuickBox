@@ -417,6 +417,15 @@ Phase 4 work began:
 **Result:** 292 passed (incl. integration), 1 skipped (opt-in live test, which also passes
 with `--run-tms-live`); ruff clean.
 
+A second automated review (of that fix) flagged two more; both real, fixed test-first:
+
+| Finding | Fix | Tests (red first) |
+|---|---|---|
+| A pending intent could be retried **after** a newer one of the same type succeeded (address A overwriting B) | A new intent fails older pending rows of its action type (`SUPERSEDED`), under the case lock; retrying an old intent leaves newer ones alone | 4 executor tests (3 red); mutation "supersede on every call" → 3 failed |
+| With the app's **pooled** engine, a failed unlock returned the connection to the pool still holding the lock (a rollback does not release session locks); the old comment "released on disconnect" was wrong | Unless the session is known to hold nothing, the physical connection is invalidated (shielded from anyio cancellation); unlock's own result is checked | failed-unlock test (red, then green); cancelled-holder test (green before and after: SQLAlchemy drops a connection cancelled mid-query) |
+
+**Result:** 298 passed, 1 skipped; ruff clean.
+
 ### Next phase
 
 Phase 4: NDR ingestion and workers. **Approved; in progress.**

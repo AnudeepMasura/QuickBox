@@ -44,6 +44,7 @@ from app.services.tms_writes import (
     GUARD_OPTED_OUT,
     GUARD_RTO_CONFIRMED,
     PROTOCOL_ERROR,
+    SUPERSEDED,
     TRANSIENT_ERROR,
     ActionStateConflictError,
     CaseNotFoundError,
@@ -359,6 +360,87 @@ async def test_an_auth_failure_leaves_the_action_pending_for_after_the_key_is_fi
 
     [action] = await world.actions()
     assert (action.status, action.last_http_status) == (TmsActionStatus.PENDING, 401)
+
+
+# ---------- a newer decision supersedes an older pending one ----------
+
+ADDRESS_A = AddressRequest(line1="Flat 1", pincode="560001")
+ADDRESS_B = AddressRequest(line1="Flat 2", pincode="560001")
+
+
+async def leave_pending(world: World, request: TmsWriteRequest, intent: str) -> None:
+    world.answers(ok(open_shipment()), err(500), err(500), err(500))
+    with pytest.raises(TmsTransientError):
+        await world.run(request, intent=intent)
+
+
+async def statuses(world: World) -> dict[str, tuple[TmsActionStatus, str | None]]:
+    """Action rows by the address line (or action type) they carry."""
+    return {
+        str(a.payload.get("line1", a.action_type)): (a.status, a.last_error_code)
+        for a in await world.actions()
+    }
+
+
+async def test_a_newer_intent_supersedes_a_pending_older_one(world: World) -> None:
+    # A stalls; the customer then confirms B. A retry of A must never overwrite B.
+    await leave_pending(world, ADDRESS_A, "msg-1")
+    world.answers(ok(open_shipment()), ok(fake.shipment_state()))
+    assert (await world.run(ADDRESS_B, intent="msg-2")).status is TmsActionStatus.SUCCEEDED
+    requests_so_far = len(world.tms.requests)
+
+    retry = await world.run(ADDRESS_A, intent="msg-1")
+
+    assert (retry.status, retry.error_code) == (TmsActionStatus.FAILED, SUPERSEDED)
+    assert len(world.tms.requests) == requests_so_far  # nothing sent
+    assert await statuses(world) == {
+        "Flat 1": (TmsActionStatus.FAILED, SUPERSEDED),
+        "Flat 2": (TmsActionStatus.SUCCEEDED, None),
+    }
+
+
+async def test_retrying_an_older_intent_leaves_a_newer_pending_one_alone(world: World) -> None:
+    await leave_pending(world, ADDRESS_A, "msg-1")
+    await leave_pending(world, ADDRESS_B, "msg-2")
+
+    await world.run(ADDRESS_A, intent="msg-1")
+
+    assert await statuses(world) == {
+        "Flat 1": (TmsActionStatus.FAILED, SUPERSEDED),
+        "Flat 2": (TmsActionStatus.PENDING, TRANSIENT_ERROR),
+    }
+
+
+async def test_a_superseded_booking_that_landed_still_blocks_the_new_one(world: World) -> None:
+    # The first booking reached the TMS but its answers were lost; the customer
+    # then picks another day. The new intent may proceed, but its guard read sees
+    # the landed booking, so it is refused instead of double-booking.
+    await leave_pending(world, TOMORROW_MORNING, "msg-1")
+    world.answers(ok(booked_shipment("2026-12-24", "morning")))
+
+    outcome = await world.run(
+        ReattemptRequest(date=date(2026, 12, 25), slot=Slot.EVENING), intent="msg-2"
+    )
+
+    assert (outcome.status, outcome.error_code) == (
+        TmsActionStatus.FAILED,
+        GUARD_ALREADY_SCHEDULED,
+    )
+    assert len(world.sent_keys()) == 1  # only the first intent was ever sent
+    assert world.tms.calls()[-1] == GET_SHIPMENT  # the new one stopped at its guard read
+    assert sorted(str(a.last_error_code) for a in await world.actions()) == [
+        GUARD_ALREADY_SCHEDULED,
+        SUPERSEDED,
+    ]
+
+
+async def test_a_pending_write_of_another_kind_is_not_superseded(world: World) -> None:
+    await leave_pending(world, ADDRESS_A, "msg-1")
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+
+    await world.run(OptOutRequest(), intent="msg-2")
+
+    assert (await statuses(world))["Flat 1"] == (TmsActionStatus.PENDING, TRANSIENT_ERROR)
 
 
 # ---------- one write flow per case ----------

@@ -6,6 +6,8 @@ Flow of execute(), all under a per-case advisory lock (one write flow per case,
 across every process; Postgres drops the lock if the holder dies):
 1. Record the intent (or find it): one row per Idempotency-Key, committed
    before any HTTP call. A finished row is returned as is, never re-sent.
+   A new intent fails (SUPERSEDED) any older pending one of the same action
+   type, so only the newest decision can still reach the TMS.
 2. Re-attempts: refuse a date outside the IST window (no TMS call).
 3. Every write except opt-out: re-read the shipment and refuse what its state
    forbids. The TMS double-books, reverses RTOs and messages opted-out
@@ -47,6 +49,8 @@ GUARD_RTO_CONFIRMED = "GUARD_RTO_CONFIRMED"
 GUARD_ALREADY_SCHEDULED = "GUARD_ALREADY_SCHEDULED"
 GUARD_DATE_NOT_BOOKABLE = "GUARD_DATE_NOT_BOOKABLE"
 TRANSIENT_ERROR = "TRANSIENT"
+# A newer intent of the same action type replaced this one before it finished.
+SUPERSEDED = "SUPERSEDED"
 PROTOCOL_ERROR = "PROTOCOL_ERROR"
 REJECTED_WITHOUT_CODE = "REJECTED"
 # OBS: every successful write answered 200.
@@ -173,7 +177,15 @@ class TmsWriteService:
             key = derive_idempotency_key(
                 tms_ndr_id=case.tms_ndr_id, action=request.action, intent_id=intent_id
             )
-            action, _ = await TmsActionRepository(session).create_pending(
+            actions = TmsActionRepository(session)
+            if not await actions.key_exists(key):
+                # A new decision: an older one of the same kind still pending must
+                # never be sent after it (address A retried over a newer B).
+                # Safe under the case lock: nothing is mid-send right now.
+                await actions.supersede_pending(
+                    case_id=case_id, action_type=request.action, error_code=SUPERSEDED
+                )
+            action, _ = await actions.create_pending(
                 case_id=case_id,
                 action_type=request.action,
                 idempotency_key=key,
