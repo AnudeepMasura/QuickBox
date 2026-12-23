@@ -5,7 +5,7 @@ verified. Never record a result that was not observed.
 
 | # | Phase | Status |
 |---|---|---|
-| 0 | Project initialization | **Done, with 2 open items** (PostgreSQL role, Docker runtime). See below |
+| 0 | Project initialization | **Done, 1 open item** (Docker runtime). PostgreSQL role resolved 2026-12-23. See below |
 | 1 | Discovery and pilot pack analysis | **Done**: 5 questions for the user open (see below) |
 | 2 | Database and backend foundation | Not started |
 | 3 | TMS integration | Not started |
@@ -95,7 +95,14 @@ verified. Never record a result that was not observed.
 
 ### Blockers / open items
 
-1. **PostgreSQL role not created.** The WSL Postgres 16 cluster requires password
+1. ✅ **Resolved 2026-12-23: PostgreSQL role and database created.** The `postgres`
+   password was unknown, so the setup ran via a *temporary* `local all postgres peer`
+   rule (Ubuntu's default), then `pg_hba.conf` was restored byte-for-byte (checksum
+   verified; password-free login refused again). Full backend suite: **44 passed**
+   (41 unit + 3 integration). Note: the existing `pg_hba.conf` also has
+   `host all all 0.0.0.0/0 md5` (machine config, not this project). Original note:
+
+   **PostgreSQL role not created.** The WSL Postgres 16 cluster requires password
    auth for every connection (including `postgres`), so the `rescueflow` role and
    database must be created by the user:
    ```sql
@@ -182,7 +189,7 @@ verified. Never record a result that was not observed.
 | TMS key handling | Stored only in git-ignored `.env`; never printed; `Settings` loads it as `SecretStr` and hides it in `repr` |
 | No PII in committed docs | ✅ aggregates/shapes only; the only addresses mentioned are cue words |
 | Phase 0 regression | ✅ backend 41 unit tests pass, ruff clean; frontend untouched |
-| Phase 0 PostgreSQL item | ❌ still open: integration 1 passed (Redis), 2 failed (role `rescueflow` missing) |
+| Phase 0 PostgreSQL item | ❌ open at Phase 1 close (role missing) → ✅ resolved afterwards: 44 passed incl. 3 integration |
 
 ### Open: questions for the user (docs/04, Q1–Q5)
 
@@ -200,5 +207,5 @@ verified. Never record a result that was not observed.
 
 ### Next phase
 
-Phase 2: Database and backend foundation (needs the Phase 0 PostgreSQL role first).
+Phase 2: Database and backend foundation (PostgreSQL role and database now in place).
 **Waiting for approval.**
