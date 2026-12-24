@@ -203,11 +203,12 @@ Before every write **except opt-out** we re-read the shipment and refuse when:
 | `opted_out: true` | re-attempt, address, prepaid, RTO | never act for a customer who said STOP; a prepaid switch would make the TMS **message** them a payment link |
 | `status: RTO_CONFIRMED` | re-attempt, address, prepaid, RTO | the TMS would silently reverse the return |
 | `next_attempt` set / `REATTEMPT_SCHEDULED` | re-attempt, RTO | the TMS would double-book; a booked attempt and a return conflict |
+| `payment_mode` not `COD` (`PREPAID_PENDING`, or a mode never seen) | prepaid | only a COD order has anything to switch; a second switch would make the TMS send the customer another payment link (Phase 7) |
 
 Opt-out is never refused (it is the safety action). An action type without a rule cannot be
 written at all (fail closed). On a **resend** (an earlier attempt of the same row may have
-reached the TMS), a shipment that shows exactly our effect (our date + slot, or our RTO) is
-a harmless replay and proceeds. A 401/403 leaves the row pending: it is a key problem, not
+reached the TMS), a shipment that shows exactly our effect (our date + slot, our RTO, or
+our prepaid switch: `PREPAID_PENDING`) is a harmless replay and proceeds. A 401/403 leaves the row pending: it is a key problem, not
 an answer about the request.
 
 Local validation always runs before the TMS: IST date window (today … +3, never Sunday),

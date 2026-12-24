@@ -23,6 +23,7 @@ from app.integrations.tms.schemas import (
 from app.models.enums import TmsActionType
 from app.services.tms_writes import (
     GUARD_ALREADY_SCHEDULED,
+    GUARD_NOT_COD,
     GUARD_OPTED_OUT,
     GUARD_RTO_CONFIRMED,
     GUARDED_ACTIONS,
@@ -51,6 +52,7 @@ OPTED_OUT = state(opted_out=True)
 RTO_DONE = state(status="RTO_CONFIRMED")
 BOOKED = booked()
 SCHEDULED_NO_DATE = state(status="REATTEMPT_SCHEDULED")  # inconsistent: refuse, don't guess
+PREPAID_PENDING = state(payment_mode="PREPAID_PENDING", payment_link="https://pay.example/x")
 
 # (request, shipment) → refusal on a first send. None = may be sent.
 FIRST_SEND = [
@@ -66,6 +68,9 @@ FIRST_SEND = [
     (PREPAID, OPEN, None),
     (PREPAID, OPTED_OUT, GUARD_OPTED_OUT),  # the TMS would message them a payment link
     (PREPAID, RTO_DONE, GUARD_RTO_CONFIRMED),
+    (PREPAID, PREPAID_PENDING, GUARD_NOT_COD),  # a second switch sends a second payment link
+    (ADDRESS, PREPAID_PENDING, None),
+    (RTO, PREPAID_PENDING, None),  # they may still refuse the order
     (RTO, OPEN, None),
     (RTO, OPTED_OUT, GUARD_OPTED_OUT),
     (RTO, RTO_DONE, GUARD_RTO_CONFIRMED),
@@ -89,8 +94,9 @@ def test_first_send(
         (REATTEMPT, booked("2026-12-24", "morning", opted_out=True)),
         (RTO, RTO_DONE),
         (RTO, state(status="RTO_CONFIRMED", opted_out=True)),
+        (PREPAID, PREPAID_PENDING),
     ],
-    ids=["reattempt", "reattempt-then-opted-out", "rto", "rto-then-opted-out"],
+    ids=["reattempt", "reattempt-then-opted-out", "rto", "rto-then-opted-out", "prepaid"],
 )
 def test_a_resend_proceeds_when_the_shipment_shows_our_own_earlier_write(
     request_model: TmsWriteRequest, shipment: ShipmentState

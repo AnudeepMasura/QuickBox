@@ -73,7 +73,7 @@ class Intent(StrEnum):
 class Source(StrEnum):
     RULES = "rules"
     LLM = "llm"
-    # No LLM configured, or it failed: the message is left unclear.
+    # No LLM configured, it failed, or the conversation used its share: unclear.
     FALLBACK = "fallback"
     # Never sent to the LLM (R-24): the message holds address data the rules could
     # not fully read (decided locally: address_change), or it answers our address
@@ -82,9 +82,10 @@ class Source(StrEnum):
 
 
 class MessageContext(BaseModel):
-    """What we know about the customer, so it can be redacted from their message."""
+    """What we know about the customer and the conversation around this message."""
 
-    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+    # forbid: a mistyped flag would otherwise be dropped, silently switching it off.
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     customer_name: str | None = Field(default=None, repr=False)
     # AWB, NDR id: anything that ties the message to a shipment.
@@ -92,6 +93,9 @@ class MessageContext(BaseModel):
     # We asked for an address or read one back: the reply may be an address with
     # no sign the rules know ("Lotus Park, Mysore"), so it never goes to the LLM.
     expecting_address: bool = False
+    # False once the conversation used its share of LLM calls (K8): the rules
+    # still decide, everything else is unclear, so an endless chat ends at the desk.
+    llm_allowed: bool = True
 
 
 class Understanding(BaseModel):
@@ -204,7 +208,7 @@ class UnderstandingAgent:
         if state["context"].expecting_address:
             return {"understanding": _not_sent(signals)}
         redacted = redacted[:LLM_MESSAGE_MAX_CHARS]
-        if self._llm is None or not redacted.strip():
+        if self._llm is None or not state["context"].llm_allowed or not redacted.strip():
             return {"understanding": _fallback(signals)}
         try:
             result = await self._llm.generate(

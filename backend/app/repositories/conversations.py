@@ -15,14 +15,12 @@ class ConversationRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def open(
-        self, case_id: uuid.UUID, *, language: Language, first_message: str
-    ) -> Conversation:
-        """Start the case's conversation with our first message (one per case: unique)."""
+    async def open(self, case_id: uuid.UUID, *, language: Language) -> Conversation:
+        """Start the case's conversation (one per case: unique). The opener is sent
+        separately, through send_bot_message() like every bot message."""
         conversation = Conversation(case_id=case_id, language=language)
         self._session.add(conversation)
         await self._session.flush()
-        await self.add_message(conversation.id, sender=MessageSender.BOT, body=first_message)
         return conversation
 
     async def next_unhandled_message(self, conversation_id: uuid.UUID) -> Message | None:

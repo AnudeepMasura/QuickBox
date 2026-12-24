@@ -1,5 +1,5 @@
 """Per-request context: a request id on every response and log line, plus one
-safe access-log line per request.
+safe access-log line per request. Security headers on every response.
 
 Written as plain ASGI middleware rather than BaseHTTPMiddleware, which wraps
 the app in an extra task and breaks contextvars and streaming responses.
@@ -24,6 +24,49 @@ _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 # Container probes hit these every few seconds; at INFO they drown real traffic.
 _PROBE_PATHS = frozenset({"/health", "/api/v1/health"})
 _SERVER_ERROR = 500
+
+
+# OWASP REST Security Cheat Sheet. Answers carry customer data and session tokens,
+# so no cache may keep them, and no page may frame the API.
+SECURITY_HEADERS: dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+}
+# Two years. Only where TLS terminates in front of us (staging, production): a
+# browser that sees it over plain http in development would ignore it anyway.
+HSTS_HEADER = ("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+
+
+def security_headers(*, hsts: bool) -> dict[str, str]:
+    headers = dict(SECURITY_HEADERS)
+    if hsts:
+        headers[HSTS_HEADER[0]] = HSTS_HEADER[1]
+    return headers
+
+
+class SecurityHeadersMiddleware:
+    """Adds `headers` to every response; a header the route set itself wins."""
+
+    def __init__(self, app: ASGIApp, *, headers: dict[str, str]) -> None:
+        self.app = app
+        self.headers = headers
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in self.headers.items():
+                    headers.setdefault(name, value)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def _resolve_request_id(candidate: str | None) -> str:

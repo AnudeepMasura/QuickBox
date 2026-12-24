@@ -19,6 +19,7 @@ from app.models.enums import (
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
+from app.services.bot_messages import NOTE_PROMISE_BLOCKED
 from app.services.no_reply import HAND_OFF_NOTE, NoReplyResult, NoReplyService
 from app.services.outreach import OutreachService
 from app.services.outreach_templates import reminder
@@ -274,3 +275,19 @@ async def test_a_desk_note_after_the_bot_question_still_counts_as_silence(world:
     await world.desk_note("Internal note for the desk.")
 
     assert await world.sweep_after(REMIND_AFTER + MARGIN) == NoReplyResult(reminded=1)
+
+
+async def test_a_reminder_that_reads_as_a_promise_goes_to_the_desk_instead(world: World) -> None:
+    # The brand is filled into the reminder; this synthetic one trips the K4 guard.
+    async with world.sessions.begin() as session:
+        await session.execute(
+            update(NdrCase).where(NdrCase.id == world.case_id).values(brand="Free Ride Mart")
+        )
+
+    result = await world.sweep_after(REMIND_AFTER + MARGIN)
+
+    assert result == NoReplyResult(handed_off=1)
+    case, conversation, messages = await world.state()
+    assert messages[1:] == [(MessageSender.SYSTEM, NOTE_PROMISE_BLOCKED)]
+    assert conversation.reminder_sent_at is None  # no reminder reached the customer
+    assert (case.status, conversation.handler) == (CaseStatus.HANDED_OFF, ConversationHandler.DESK)

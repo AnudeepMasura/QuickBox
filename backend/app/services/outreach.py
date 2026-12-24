@@ -19,6 +19,7 @@ from app.models.enums import CaseOutcome, CaseStatus
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
+from app.services.bot_messages import send_bot_message
 from app.services.outreach_templates import opener, opening_language
 
 logger = logging.getLogger(__name__)
@@ -90,12 +91,13 @@ class OutreachService:
                 await CaseRepository(session).close(case.id, CaseOutcome.SUPPRESSED)
                 return _Contact.SUPPRESSED
             language = opening_language(case.preferred_language, case.city)
-            await ConversationRepository(session).open(
-                case.id,
-                language=language,
-                first_message=opener(
-                    language, case.reason_code, name=case.customer_name, brand=case.brand
-                ),
-            )
+            conversation = await ConversationRepository(session).open(case.id, language=language)
+            # Before the send: a blocked opener hands the case to the desk, and that sticks.
             case.status = CaseStatus.IN_PROGRESS
+            await send_bot_message(
+                session,
+                conversation,
+                case,
+                opener(language, case.reason_code, name=case.customer_name, brand=case.brand),
+            )
             return _Contact.OPENED

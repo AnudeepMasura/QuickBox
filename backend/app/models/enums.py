@@ -77,6 +77,13 @@ class TmsActionType(StrEnum):
     OPT_OUT = "opt_out"
 
 
+class OpsRole(StrEnum):
+    """What a signed-in ops user may do (Phase 9 builds the screens)."""
+
+    DESK = "desk"  # works the conversations handed to people
+    OPS_HEAD = "ops_head"  # also sees the whole operation (KPIs, every case)
+
+
 class TmsActionStatus(StrEnum):
     PENDING = "pending"  # recorded, not yet confirmed by the TMS
     SUCCEEDED = "succeeded"

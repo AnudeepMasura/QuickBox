@@ -53,6 +53,7 @@ def build_jobs(
         writes=TmsWriteService(sessions, tms, lock_engine=engine),
         lock_engine=engine,
         ops_contact=settings.ops_contact,
+        llm_call_limit=settings.llm_max_calls_per_conversation,
     )
     return [
         PeriodicJob("ndr-feed", settings.ndr_poll_interval_seconds, feed.tick),

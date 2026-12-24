@@ -103,11 +103,15 @@ answers, they hear nothing more. A failed opt-out write leaves a note for the de
 
 ## Who may be messaged
 
-Every reply checks the opt-out list first (K5):
+Every bot message (opener, reminder, reply) is stored by one function,
+`send_bot_message()` (`app/services/bot_messages.py`), inside the caller's transaction and
+after two checks: the opt-out list (K5) and the promise check (K4, `app/security/promises.py`).
+`tests/test_promises.py` fails if any other module stores a bot message.
 
 | Situation | The bot |
 |---|---|
 | Customer on the opt-out list (via any shipment) | Says nothing |
+| The message reads as a refund, discount or free-delivery promise (K4) | Sends nothing; a desk note, and the conversation goes to the desk (a closed case stays closed). Usually a false alarm from a brand, name or street in it ("Free School Street"); 0 of the pilot's 1,404 address lines, 10 brands and 199 names trip it |
 | Desk took over, or case closed | Says nothing; only STOP is honoured (with its one confirmation) |
 | Bot crashed on a message | Says nothing more; a note and the conversation go to the desk |
 | Bot crashed on a STOP | Still opted out: our list and the case close at once, `recover()` sends the TMS opt-out; no confirmation (the reply path may be what broke) |
@@ -133,17 +137,20 @@ not count as the bot speaking.
 | A weekday ("Friday") means the next such day, today included | `is_bookable()` refuses one beyond +3 days, and the bot offers the days it can book. The LLM's day is dropped when the rules read a weekday (it does not know today's date). |
 | No `tms_action_id` column on conversations | The intent id in the draft and the derived Idempotency-Key already tie a write to its outbox row. |
 | LLM usage as running totals on the conversation | Enough for cost per rescue (R-33, Q4); per-call records can come later. |
+| A decision that writes carries no reply, except STOP (`Decision` refuses it) | A reply can be blocked (K4) and hand the conversation to the desk in the same step; the write right after it would still go out. STOP's own write always goes out (R-20). |
+| A share of LLM calls per conversation (K8) | An endless chat would otherwise cost without limit. Past `LLM_MAX_CALLS_PER_CONVERSATION` the rules decide alone; two unclear messages reach the desk. |
 
 ## Replies
 
 `render()` joins the reply keys into one message in the conversation's language and
-script (R-02). The templates use the "we" voice and never use promise words (tested
-against the K4 list). **They need review by native Hindi and Tamil speakers** before a pilot.
+script (R-02). The templates use the "we" voice and never trip the promise check (tested
+with the same `reads_as_a_promise()` the send path runs). **They need review by native Hindi and Tamil speakers** before a pilot.
 The ops contact (`OPS_CONTACT`) is a placeholder until Q5 is answered.
 
 ## Not in this phase
 
 - The HTTP endpoint that receives customer messages (Phase 8, customer chat).
   `ConversationService.receive()` is ready for it.
-- The desk's takeover and reply screens (Phase 9).
-- Business-rule hardening and the security review of the whole flow (Phase 7).
+- The desk's takeover and reply screens (Phase 9). **A takeover must hold the
+  conversation lock**: writes are sent under it. If one ever forgets, the reply after a
+  write still sees the desk and stays quiet (tested), but the write itself goes out.

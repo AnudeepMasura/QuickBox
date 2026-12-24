@@ -1,0 +1,59 @@
+"""Ops users and their sessions. Never commits: the caller owns the transaction."""
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import OpsSession, OpsUser
+from app.models.enums import OpsRole
+
+
+class OpsUserRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def by_username(self, username: str) -> OpsUser | None:
+        return await self._session.scalar(select(OpsUser).where(OpsUser.username == username))
+
+    async def add(self, *, username: str, password_hash: str, role: OpsRole) -> OpsUser:
+        user = OpsUser(username=username, password_hash=password_hash, role=role)
+        self._session.add(user)
+        await self._session.flush()
+        return user
+
+    async def set_password_hash(self, user_id: uuid.UUID, password_hash: str) -> None:
+        await self._session.execute(
+            update(OpsUser).where(OpsUser.id == user_id).values(password_hash=password_hash)
+        )
+
+
+class OpsSessionRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def add(self, *, user_id: uuid.UUID, token_hash: str, expires_at: datetime) -> None:
+        self._session.add(OpsSession(user_id=user_id, token_hash=token_hash, expires_at=expires_at))
+        await self._session.flush()
+
+    async def live_user(self, token_hash: str, *, now: datetime) -> OpsUser | None:
+        """The active user behind an unexpired session, or None."""
+        query = (
+            select(OpsUser)
+            .join(OpsSession, OpsSession.user_id == OpsUser.id)
+            .where(
+                OpsSession.token_hash == token_hash,
+                OpsSession.expires_at > now,
+                OpsUser.is_active,
+            )
+        )
+        return await self._session.scalar(query)
+
+    async def remove(self, token_hash: str) -> None:
+        await self._session.execute(delete(OpsSession).where(OpsSession.token_hash == token_hash))
+
+    async def remove_expired(self, user_id: uuid.UUID, *, now: datetime) -> None:
+        await self._session.execute(
+            delete(OpsSession).where(OpsSession.user_id == user_id, OpsSession.expires_at <= now)
+        )

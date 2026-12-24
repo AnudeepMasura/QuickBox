@@ -11,6 +11,8 @@ Long-lived project documentation. Phase status and decisions live in
 | [04-open-questions-and-risks.md](04-open-questions-and-risks.md) | Questions for the user, working assumptions, risk register, plan adjustments |
 | [05-data-model.md](05-data-model.md) | Database tables, the rules the database enforces, PII policy, schema design decisions |
 | [06-ai-agent.md](06-ai-agent.md) | Understanding agent: rules, address parser, redaction, LLM contract, scores on the pilot pack |
+| [07-conversation-workflows.md](07-conversation-workflows.md) | Conversation flow: stages, policy rules, exactly-once writes, who may be messaged, the one send path |
+| [08-security.md](08-security.md) | Threat model, ops sign-in, controls and where they are tested, accepted risks |
 
 Rule for everything in this folder: **no customer PII** (names, phones, addresses).
 Use aggregates, field shapes, or obviously synthetic examples.

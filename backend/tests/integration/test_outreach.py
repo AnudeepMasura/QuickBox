@@ -19,6 +19,7 @@ from app.models.enums import (
 )
 from app.repositories.cases import CaseRepository
 from app.repositories.suppressions import SuppressionRepository
+from app.services.bot_messages import NOTE_PROMISE_BLOCKED
 from app.services.outreach import OutreachResult, OutreachService
 from app.services.outreach_templates import opener
 from tests.factories import FIXED_ATTEMPT_TIME, make_new_case
@@ -108,6 +109,21 @@ async def test_a_suppressed_customer_is_never_messaged(db_sessions: Sessions) ->
     closed = await load(db_sessions, case.id)
     assert (closed.status, closed.outcome) == (CaseStatus.CLOSED, CaseOutcome.SUPPRESSED)
     assert closed.closed_at is not None
+
+
+async def test_an_opener_that_reads_as_a_promise_is_not_sent(db_sessions: Sessions) -> None:
+    # The brand comes from the TMS: a name like this would make the opener read as
+    # a promise of free delivery (K4), so a person contacts the customer instead.
+    case = await add_case(db_sessions, brand="Free Delivery Mart")
+
+    await OutreachService(db_sessions).open_conversations()
+
+    conversation = (await conversations(db_sessions))[case.id]
+    assert await messages(db_sessions, conversation.id) == [
+        (MessageSender.SYSTEM, NOTE_PROMISE_BLOCKED)
+    ]
+    assert conversation.handler is ConversationHandler.DESK
+    assert (await load(db_sessions, case.id)).status is CaseStatus.HANDED_OFF
 
 
 async def test_only_pending_cases_are_contacted_and_only_once(db_sessions: Sessions) -> None:

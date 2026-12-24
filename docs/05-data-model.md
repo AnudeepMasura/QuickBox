@@ -1,7 +1,8 @@
 # 05. Data model (Phase 2)
 
 PostgreSQL 16, SQLAlchemy 2 models in `backend/app/models/`, Alembic migrations in
-`backend/migrations/` (`0001` Phase 2, `0002` Phase 6 conversation state). This page
+`backend/migrations/` (`0001` Phase 2, `0002` Phase 6 conversation state, `0003` Phase 7
+ops users and sessions). This page
 explains **why** the schema
 looks the way it does; the models and the migration are the source of truth for details.
 
@@ -13,6 +14,7 @@ erDiagram
     conversations ||--o{ messages : contains
     ndr_cases ||--o{ tms_actions : "writes to TMS"
     ndr_cases |o--o{ suppressions : "triggered (optional)"
+    ops_users ||--o{ ops_sessions : "signed in"
 
     ndr_cases {
         uuid id PK
@@ -70,6 +72,8 @@ erDiagram
 | `messages` | chat message, immutable | chat (6, 8), desk (9) |
 | `tms_actions` | intended TMS write (outbox) | workflows (6) via TMS client (3) |
 | `suppressions` | customer who said STOP | STOP handling (6, 7) |
+| `ops_users` | ops staff account (no customer data) | `python -m app.cli.create_ops_user` (7) |
+| `ops_sessions` | signed-in browser: SHA-256 of the token, expiry | sign-in / sign-out (7) |
 
 ## Rules the database enforces
 
@@ -114,6 +118,8 @@ Conventions from Phase 4:
 | Customer address | **No** (not on cases) | The TMS shipment is re-read right before an address write (also the pre-write guard). It can still appear in `messages.body` (the customer types it), in an address action's `payload`, and in `conversations.draft` while it is collected and read back. The bot clears the draft when its flow ends (written, hand-off, abuse, STOP); a no-reply hand-off mid-address leaves it, next to the same text in `messages.body` (Phase 13 retention covers both). |
 | Customer name | Yes | Chat greeting and desk view. Never sent to the LLM (assumption A3). |
 | Message text | Yes | The desk must see every conversation (R-30). Never logged; redacted before any LLM call (Phase 5). |
+| Ops staff password | **No**, only an argon2id hash | `app/security/passwords.py`; a stolen table costs a guesser 64 MiB and several passes per try. |
+| Ops session token | **No**, only its SHA-256 | The browser holds the token; a leaked `ops_sessions` table signs nobody in. |
 
 Code-level guards: the `NewCase` input model forbids unknown fields (a raw `customer_phone`
 can't slip in), hides the name and hash from `repr`, never echoes a rejected value in
@@ -145,7 +151,6 @@ hash unrecognisable, and opted-out customers would be messaged again.
 
 ## Deferred (added when the first consumer needs it)
 
-- Request-scoped DB session dependency and session factory (first endpoint/worker, Phase 3/4).
 - Per-conversation chat access token (Phase 8: the customer's chat link).
 - Per-call LLM usage records. Phase 6 keeps running totals per conversation (`llm_calls`
   and token counts), which is enough for cost per rescue (R-33/Q4).

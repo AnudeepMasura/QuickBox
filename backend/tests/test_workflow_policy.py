@@ -671,3 +671,18 @@ def test_a_write_the_bot_may_no_longer_send_is_left_to_the_desk() -> None:
     assert (decision.state.stage, decision.state.draft) == (Stage.DONE, Draft())
     assert (decision.write, decision.replies) == (None, ())
     assert decision.note is not None and "reattempt" in decision.note
+
+
+# ---------- a decision that writes ----------
+
+
+def test_a_write_comes_without_a_reply_except_for_stop() -> None:
+    # A reply can be blocked (K4) and hand the conversation to the desk in the same
+    # step; the write would then go out anyway. STOP's own write always goes (R-20).
+    write = ReattemptRequest(date=TOMORROW, slot=Slot.EVENING)
+
+    with pytest.raises(ValueError, match="reply"):
+        Decision(submitting(**REATTEMPT_DRAFT), replies=(Reply.CONFIRM_REATTEMPT,), write=write)
+
+    Decision(submitting(**REATTEMPT_DRAFT), write=write)  # fine: no reply
+    Decision(at(Stage.SUBMITTING), replies=(Reply.OPTED_OUT,), write=OptOutRequest(), suppress=True)

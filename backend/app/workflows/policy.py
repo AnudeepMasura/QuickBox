@@ -106,6 +106,13 @@ class Decision:
     # The change the replies talk about, when the next state no longer holds it.
     about: Draft | None = None
 
+    def __post_init__(self) -> None:
+        # The service sends a decided write right after the reply. A reply can be
+        # blocked (K4) and give the conversation to the desk, so a write that may be
+        # dropped never comes with one. STOP's own write always goes out (R-20).
+        if self.write is not None and self.replies and not self.suppress:
+            raise ValueError("a decision that writes sends no reply, except for STOP")
+
     @property
     def topic(self) -> Draft:
         return self.about if self.about is not None else self.state.draft

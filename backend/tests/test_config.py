@@ -257,3 +257,34 @@ def test_langsmith_tracing_is_refused(monkeypatch: pytest.MonkeyPatch, env_name:
 
     with pytest.raises(ValidationError, match="tracing"):
         Settings(_env_file=None)
+
+
+def test_unit_tests_clear_every_setting_from_the_environment() -> None:
+    # A field missing from SETTINGS_ENV_VARS lets a developer's .env change unit tests.
+    from tests.conftest import SETTINGS_ENV_VARS
+
+    assert {name.upper() for name in Settings.model_fields} <= set(SETTINGS_ENV_VARS)
+
+
+def test_ops_auth_defaults(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+
+    assert settings.ops_session_ttl_hours == 12  # one shift
+    assert settings.login_max_failures == 5
+    assert settings.login_lockout_minutes == 15
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ops_session_ttl_hours", 0),
+        ("ops_session_ttl_hours", 24 * 7 + 1),
+        ("login_max_failures", 0),
+        ("login_lockout_minutes", 0),
+    ],
+)
+def test_ops_auth_settings_reject_nonsense(
+    make_settings: Callable[..., Settings], field: str, value: int
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**{field: value})

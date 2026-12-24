@@ -117,6 +117,9 @@ message (fail closed), the LLM only ever sees messages with no address sign at a
   change an intent, and every action is confirmed by the customer anyway).
 - **Data use:** use a key from a billing-enabled Google Cloud project. On the unpaid tier
   Google may use prompts to improve its products and human reviewers may read them.
+- **A share of LLM calls per conversation** (K8, Phase 7): `LLM_MAX_CALLS_PER_CONVERSATION`
+  (default 8; a gold conversation needs at most 4). Past it the agent runs on its rules
+  alone, so an endless off-topic chat turns `unclear` and the second unclear goes to the desk.
 - **LangSmith tracing is refused at startup** (`LANGSMITH_TRACING`, `LANGCHAIN_TRACING_V2`, …):
   it would send graph state, customer text included, to a third party.
 

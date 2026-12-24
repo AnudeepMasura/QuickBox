@@ -5,13 +5,11 @@ import re
 import pytest
 
 from app.models.enums import Language, ReasonCode
+from app.security.promises import reads_as_a_promise
 from app.services.outreach_templates import opener, opening_language, reminder
 
 DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 TAMIL = re.compile(r"[\u0B80-\u0BFF]")
-# R-21 / K4: never promise money back, discounts or free delivery. A light check
-# here; the real output guard comes in Phase 7.
-PROMISE_WORDS = ("refund", "discount", "free", "रिफंड", "छूट", "मुफ्त", "இலவச", "தள்ளுபடி")
 
 
 @pytest.mark.parametrize(
@@ -81,5 +79,6 @@ def test_no_message_promises_money_or_free_delivery(language: Language) -> None:
     texts = [opener(language, r, name="A", brand="B") for r in ReasonCode]
     texts.append(reminder(language, name="A", brand="B"))
 
-    for text in texts:
-        assert not [w for w in PROMISE_WORDS if w in text.lower()]
+    # R-21 / K4, with the send path's own check: a template that tripped it would
+    # hand every case to the desk instead of messaging the customer.
+    assert not [text for text in texts if reads_as_a_promise(text)]

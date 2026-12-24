@@ -71,12 +71,16 @@ async def validation_exception_handler(
 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     # RequestContextMiddleware has already logged the traceback with the request
-    # id. This handler runs outside that middleware, so it re-attaches the header.
+    # id. This handler runs outside every middleware, so it re-attaches the request
+    # id and the security headers itself.
     request_id = _request_id(request)
+    headers = dict(getattr(request.app.state, "security_headers", {}))
+    if request_id:
+        headers[REQUEST_ID_HEADER] = request_id
     return JSONResponse(
         status_code=INTERNAL_ERROR_STATUS,
         content=_error_body("internal_error", "Internal server error", request_id),
-        headers={REQUEST_ID_HEADER: request_id} if request_id else None,
+        headers=headers,
     )
 
 

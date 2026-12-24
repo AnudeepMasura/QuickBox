@@ -87,6 +87,14 @@ The worker needs `TMS_API_KEY`. On start it scans the whole open NDR feed (about
 requests, a few minutes under the shared budget), then polls the tail every minute.
 It writes cases and first messages to the database you point it at.
 
+Ops users (the dashboard's sign-in) are created from the command line; there are no
+default accounts. The password is prompted twice, or read from one stdin line, never
+passed as an argument:
+
+```bash
+uv run python -m app.cli.create_ops_user --username asha --role desk       # or ops_head
+```
+
 Schema changes: edit the models in `app/models/`, then
 `uv run alembic revision --autogenerate -m "what changed"`, review the file in
 `migrations/versions/`, and `uv run alembic upgrade head`. The test suite fails if a
@@ -140,6 +148,10 @@ Documented in [`.env.example`](.env.example) (root) and
 | `GEMINI_API_KEY` | no | Gemini API key; without it the agent runs on its rules alone. Use a billing-enabled project (unpaid-tier prompts may be used by Google) |
 | `LLM_MODEL` | with a key | Gemini model id, e.g. `gemini-3.8-flash`; no default |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | no (10 / 2) | Per-call timeout and attempts (transient errors only) |
+| `LLM_MAX_CALLS_PER_CONVERSATION` | no (`8`) | LLM calls one conversation may use (K8); past it the rules decide alone |
+| `OPS_CONTACT` | no (placeholder) | Support channel offered when the bot ends a chat politely (R-22); never a personal number |
+| `OPS_SESSION_TTL_HOURS` | no (`12`) | Ops sign-in session length (max 168) |
+| `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | no (`5` / `15`) | Failed sign-ins per username before a lockout, and its length |
 | `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes evaluator endpoints (Phase 10) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
 | `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |

@@ -31,12 +31,14 @@ rescueflow-ai/
 ├── backend/                 FastAPI service (uv project)
 │   ├── app/
 │   │   ├── main.py          create_app() factory (run with --factory)
-│   │   ├── api/             routers + dependencies; api/v1/ is the versioned API
+│   │   ├── api/             routers + dependencies (auth.py: current_ops_user,
+│   │   │                    require_role); api/v1/ is the versioned API
 │   │   ├── core/            config, logging, errors, middleware, DB/Redis clients
 │   │   ├── schemas/         Pydantic request/response models
 │   │   ├── services/        business logic: tms_writes (TMS write executor), ndr_feed +
 │   │   │                    ndr_ingestion (polling), outreach (+ templates), no_reply,
-│   │   │                    conversation (customer message → reply + write)
+│   │   │                    conversation (customer message → reply + write),
+│   │   │                    bot_messages (the one send path), ops_auth + login_throttle
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
@@ -44,7 +46,9 @@ rescueflow-ai/
 │   │   ├── nlu/             deterministic rules: language, STOP, yes/no, day/slot, address
 │   │   ├── agents/          LangGraph: understanding (rules → redact → LLM), prompts
 │   │   ├── workflows/       state, pure policy, replies (docs/07-conversation-workflows.md)
-│   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call)
+│   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call),
+│   │   │                    promises.py (K4 check), passwords.py (argon2id)
+│   │   ├── cli/             operator commands: `python -m app.cli.create_ops_user`
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
 │   ├── evals/               offline rule scorer: `uv run python -m evals.rules <jsonl>`
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
@@ -71,6 +75,7 @@ uv run alembic upgrade head                                # apply migrations
 uv run alembic revision --autogenerate -m "what changed"   # after a model change; review it!
 uv run uvicorn app.main:create_app --factory --reload --port 8000
 uv run python -m app.workers                               # background worker (needs TMS_API_KEY)
+uv run python -m app.cli.create_ops_user --username <name> --role desk   # or ops_head; prompts
 
 # Frontend (from frontend/)
 npm install
@@ -172,7 +177,15 @@ bash scripts/check-sensitive-files.sh
   confirms only a read-back it came after (`read_back_id`). **Anything that takes a
   conversation from the bot must hold the conversation lock** (writes are sent under
   it). Reply text lives in `app/workflows/replies.py` (all 4 languages, no promise
-  words, tested).
+  words, tested). **Every bot message is stored only by `send_bot_message()`**
+  (`app/services/bot_messages.py`: opt-out list + promise check; `tests/test_promises.py`
+  fails on any other path). A `Decision` that writes carries no reply, except STOP.
+- **Ops auth:** every route depends on `current_ops_user` (or `Depends(require_role(...))`)
+  unless it is on the public list in `tests/test_route_guards.py`. Session tokens are
+  opaque and stored only as SHA-256; passwords are argon2id (`app/security/passwords.py`),
+  hashed in a worker thread behind the app's hash limiter. Role and `is_active` are read
+  from the DB on every request. Accounts come only from `app.cli.create_ops_user`: no
+  default users, never a password as a command-line argument. Threat model: `docs/08-security.md`.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
@@ -202,6 +215,8 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
   Only use fields marked DOC or OBS in `docs/03-tms-api.md`; observe UNVERIFIED ones first.
 - **Re-attempts:** today to +3 days in **IST**, never Sunday, slots `morning|afternoon|evening`.
 - **Confirm before any TMS write**: read the change back, wait for an explicit yes.
+- **Prepaid switch only for a COD order** (`GUARD_NOT_COD`): a second switch makes the
+  TMS send the customer another payment link.
 - **Pincode:** check `GET /v1/pincodes/{pin}` (`valid` and `serviceable`) before an address write.
 - **STOP / opt-out:** TMS opt-out call + our own per-customer suppression; never message again.
 - **Never promise** refunds, discounts or free delivery. Abuse → end politely, no write-back.

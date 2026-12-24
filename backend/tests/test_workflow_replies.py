@@ -7,6 +7,7 @@ import pytest
 
 from app.integrations.tms.schemas import Slot
 from app.models.enums import Language, TmsActionType
+from app.security.promises import reads_as_a_promise
 from app.workflows.replies import Reply, render
 from app.workflows.state import Draft
 
@@ -25,33 +26,6 @@ FULL_DRAFT = Draft(
 )
 DEVANAGARI = re.compile(r"[\u0900-\u097f]")
 TAMIL = re.compile(r"[\u0b80-\u0bff]")
-
-# K4: words that read as a promise of money back, a discount or free delivery, in
-# all four languages. NO_PROMISE itself must decline without using them.
-PROMISE_WORDS = (
-    "refund",
-    "discount",
-    "free",
-    "cashback",
-    "money back",
-    "compensat",
-    "chhoot",
-    "chhut",
-    "muft",
-    "paise wapas",
-    "paisa wapas",
-    "रिफंड",
-    "छूट",
-    "मुफ्त",
-    "मुफ़्त",
-    "फ्री",
-    "डिस्काउंट",
-    "पैसे वापस",
-    "தள்ளுபடி",
-    "இலவச",
-    "பணம் திரும்ப",
-    "ரீஃபண்ட்",
-)
 
 
 def say(
@@ -76,9 +50,8 @@ def test_every_reply_exists_in_every_language_with_every_field_filled(
 def test_no_reply_promises_money_back_a_discount_or_free_delivery(
     reply: Reply, language: Language
 ) -> None:
-    text = say(language, reply).casefold()
-
-    assert not [word for word in PROMISE_WORDS if word in text]
+    # The send path's own check (K4): NO_PROMISE itself must decline without tripping it.
+    assert not reads_as_a_promise(say(language, reply))
 
 
 @pytest.mark.parametrize("reply", list(Reply))

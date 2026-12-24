@@ -3,6 +3,7 @@
 import time
 
 import pytest
+from pydantic import ValidationError
 
 from app.agents.understanding import (
     LLM_MESSAGE_MAX_CHARS,
@@ -430,3 +431,31 @@ async def test_without_an_address_in_play_the_llm_is_still_asked() -> None:
 
     assert understanding.intent is Intent.PAY_ONLINE
     assert len(llm.calls) == 1
+
+
+# ---------- the conversation's share of LLM calls (K8) ----------
+
+
+async def test_no_llm_call_once_the_conversation_used_its_share() -> None:
+    llm = FakeLlm({"intent": "pay_online"})
+
+    understanding = await UnderstandingAgent(llm).understand(
+        "pay online instead", context=MessageContext(llm_allowed=False)
+    )
+
+    assert (understanding.intent, understanding.source) == (Intent.UNCLEAR, Source.FALLBACK)
+    assert llm.calls == []
+
+
+async def test_the_rules_still_settle_once_the_share_is_used() -> None:
+    understanding = await UnderstandingAgent(FakeLlm()).understand(
+        "STOP", context=MessageContext(llm_allowed=False)
+    )
+
+    assert understanding.intent is Intent.OPT_OUT
+
+
+def test_a_mistyped_context_field_is_refused() -> None:
+    # Silently ignored, it would switch a safety flag off without anyone noticing.
+    with pytest.raises(ValidationError):
+        MessageContext.model_validate({"expecting_adress": True})

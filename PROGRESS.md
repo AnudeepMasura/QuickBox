@@ -12,7 +12,7 @@ verified. Never record a result that was not observed.
 | 4 | NDR ingestion and workers | **Done**: feed poller, ingestion, outreach, no-reply sweep, worker process; ran live against the sandbox. Compose `worker` service unverified (no Docker) |
 | 5 | AI agent foundation | **Done**: rules + redaction + Gemini adapter + LangGraph understanding agent; scored on the 300 gold conversations. LLM path verified with fakes only (no `GEMINI_API_KEY` yet) |
 | 6 | Conversation workflows | **Done**: state + pure policy + 4-language replies + conversation service (lock, exactly-once writes, recovery); no-reply covers silence mid-conversation. Templates need native-speaker review; LLM path still fakes only |
-| 7 | Business rules and security | Not started |
+| 7 | Business rules and security | **Done**: prepaid guard, LLM share per conversation, one send path (opt-out list + promise check), ops sign-in (argon2id, hashed session tokens, lockout, roles), security headers, threat model. MFA and per-IP limits open |
 | 8 | Customer chat | Not started |
 | 9 | Operations dashboard | Not started |
 | 10 | Evaluator endpoints | Not started |
@@ -913,3 +913,112 @@ opt-out understood while the desk took over" was written after the code; the mut
 **Result:** 1086 passed (939 unit + 147 integration), 4 skipped (opt-in live tests); ruff
 clean; `alembic check` clean (no schema change: `read_back_id` lives in the JSONB draft);
 rules eval unchanged on all 28 metrics.
+
+## Phase 7: Business rules and security
+
+**Date:** 2026-12-24. The Phase 0 plan gives this phase only a title, so the scope came from
+what earlier docs deferred to it and from risks K4, K5 and K8. Threat model and controls:
+[`docs/08-security.md`](docs/08-security.md).
+
+### Completed
+
+- **Prepaid guard** (`services/tms_writes.py`): a prepaid switch is refused unless the
+  shipment is `COD` (`GUARD_NOT_COD`; an unknown mode fails closed). A second switch would
+  make the TMS send the customer another payment link. A resend that finds
+  `PREPAID_PENDING` is our own write replayed and proceeds.
+- **A share of LLM calls per conversation** (K8): `LLM_MAX_CALLS_PER_CONVERSATION` (8; a
+  gold conversation needs at most 4). Past it the agent runs on its rules alone, so an
+  endless off-topic chat ends at the desk. `MessageContext` now refuses unknown fields
+  (a mistyped flag would have been dropped silently).
+- **One send path** (K4, K5): `send_bot_message()` (`services/bot_messages.py`) stores
+  every bot message (opener, reminder, reply) after the opt-out list and the promise check
+  (`security/promises.py`, 4 languages, NFC + casefold). A blocked message is not sent; a
+  desk note, and the conversation goes to the desk (a closed case stays closed).
+  `ConversationRepository.open()` no longer stores the opener itself. An architecture
+  test fails if any other module stores a bot message. The template tests use the same check.
+- **A write decision carries no reply, except STOP** (`Decision` refuses it): a blocked
+  reply hands the conversation to the desk in the same step, and the write right after
+  it would still go out.
+- **Ops sign-in:** tables `ops_users` / `ops_sessions` (migration `0003`); argon2id
+  passwords (`security/passwords.py`, hashed in worker threads, at most 4 at once);
+  opaque 256-bit session tokens stored as SHA-256, 12-hour lifetime; role and `is_active`
+  read from the DB on every request; `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`,
+  `GET /api/v1/auth/me`; `current_ops_user` and `require_role()` dependencies; per-username
+  lockout in Redis (5 failures → 15 minutes, unknown usernames too); one answer and the
+  same work for "no such user". Accounts only via `python -m app.cli.create_ops_user`
+  (prompted twice or one stdin line; no defaults). Dependency: `argon2-cffi` 25.1.
+- **Security headers** on every response, the 500 handler included: `nosniff`,
+  `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `no-store`, `Referrer-Policy:
+  no-referrer`; HSTS in staging and production.
+- **Route guard test:** calls every operation in the OpenAPI schema without a token; any
+  that does not answer 401 must be on the public list (probes, sign-in).
+- Earlier gaps fixed on the way: unit tests did not clear `OPS_CONTACT` from the
+  environment (a test now fails on any Settings field left out); the README env table
+  lacked `OPS_CONTACT`; `docs/README.md` lacked doc 07.
+- Docs: new `docs/08-security.md`; updated 03 (prepaid guard), 04 (K4, K5, K8), 05 (tables,
+  PII), 06 (LLM share), 07 (send path, write-without-reply rule, Phase 9 lock rule),
+  README, CLAUDE.md, `.env.example`.
+
+### Verification (all observed 2026-12-24)
+
+| Check | Result |
+|---|---|
+| TDD | ✅ Each piece red first: guard tests (ImportError), LLM share (2 failed), send-path tests (missing modules), auth / headers / config / CLI tests (missing modules and settings, 8 failed). Three guard tests were written after the code (blocked reminder, blocked read-back, takeover without the lock); the mutation runs below show each fails without its code |
+| Mutation checks | ✅ send path 13/13 (12 at first: the handler re-check after a write was unreached → `test_a_takeover_that_skips_the_lock_still_silences_the_bot`); auth and headers 20/20 |
+| Backend tests (`uv run pytest`) | ✅ **1170 passed** (984 unit + 186 integration), 4 skipped (opt-in live tests) |
+| ruff check / format | ✅ clean (150 files) |
+| `alembic check` | ✅ no new operations; `0003` downgraded and upgraded again on the dev DB; round-trip test covers the new tables |
+| Rules on the 300 gold conversations | ✅ output identical to the committed code's (29 lines diffed) |
+| Dependencies (`pip-audit`, 237 locked packages) | ✅ no known vulnerabilities |
+| CLI entry point | ✅ refusal paths run for real (short password → exit 1, unknown role → argparse error). No account was created in the dev DB |
+| Pilot data vs the promise check | ✅ 0 of 10 brands, 199 names and 1,404 address lines trip it (counts only) |
+| Leftovers | ✅ 0 `rf_test_*` schemas, 0 advisory locks; 0 `rf:*` keys after two fresh runs (one login-failure key from an earlier run, origin not reproduced, expired on its TTL) |
+| Secrets | ✅ guard script OK (213 tracked files); no API-key patterns; the 16 runs of 10+ digits in the diff are 15 wheel hashes in `uv.lock` and one all-zero test UUID |
+| Pilot values in the commit | ✅ none of the pack's 6,416 private values in the staged diff |
+| Frontend regression | ✅ 25 tests, typecheck 0, lint 0 (frontend unchanged) |
+
+Bug found by the tests: the first route-guard test walked `app.routes` for `APIRoute`
+objects, but FastAPI 0.168 wraps included routers lazily, so it saw no routes at all. It
+failed for that reason and was replaced by the behavioural test above.
+
+Test change worth knowing: `tests/integration/test_migrations.py` pins the exact table
+set; the two new tables were added to it. The throttle tests sleep for real (about 4 s)
+because Redis keeps its own clock; the "count starts over" test has a full second of slack
+after one flaky run (WSL clock).
+
+### Security review (backend-security-checklist, scope: Phase 7 diff)
+
+```
+Security review: ops sign-in, send path, write guards, headers
+PASS  secrets: none in code, tests (random per run), docs or logs; Settings only; nothing secret in responses
+PASS  input: LoginRequest forbids extra fields, caps username 64 / password 128; validation never echoes input
+PASS  output: login/me return username, role, token, expiry only (no id, no hash; tested)
+PASS  SQL: SQLAlchemy bound parameters; CHECK constraints built from constants only
+PASS  routes: every route guarded except probes and sign-in (behavioural test)
+PASS  permissions: role and is_active read from the DB per request; no client-sent role trusted
+PASS  passwords argon2id; tokens 256-bit, hashed at rest, 12 h expiry, revoked on sign-out
+PASS  rate limiting on sign-in (per username, Redis, unknown usernames included)
+PASS  logs: no password, token or username on failure (tested)
+PASS  errors: one generic 401 for unknown user / wrong password / switched-off account
+PASS  web: security headers incl. 500s; CORS allow-list unchanged; bearer only (no CSRF surface)
+PASS  dependencies: pip-audit clean; uv.lock committed
+PASS  config: no default accounts; docs off in production; generic 500
+N/A   webhooks, outbound user-supplied URLs, uploads, multi-tenancy, IDOR (no object routes yet: Phase 9)
+Needs a human decision:
+  - Per-IP sign-in limits need the client address from the reverse proxy (Phase 14).
+    Until then anyone can lock a known username for 15 minutes, and many usernames
+    can keep the 4 hash slots busy (sign-in latency, not data exposure).
+  - MFA and a breached-password check before a real pilot?
+  - Session length: 12 hours (one shift) is a default, not a client decision.
+```
+
+### Open items
+
+- Native Hindi and Tamil review of the promise word list (and of the templates, from Phase 6).
+- Switching a user off or resetting a password is a SQL statement today; a CLI command or
+  an admin screen in Phase 9.
+- Expired sessions are cleared when the same user signs in again; a user who never does
+  leaves rows behind (Phase 13 retention, or a worker job).
+- Phase 9: the Next.js server keeps the token in an `httpOnly` cookie; every desk takeover
+  holds the conversation lock; object routes check access per case.
+- Still open from earlier phases: Q1 to Q5, live LLM (no key), Docker unverified.

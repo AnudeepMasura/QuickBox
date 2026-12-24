@@ -24,6 +24,9 @@ DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
 # DOC: "30 requests per minute per key (429 + Retry-After)".
 TMS_DOCUMENTED_REQUESTS_PER_MINUTE = 30
 
+# A stolen token stays useful until it expires: never longer than a week.
+MAX_OPS_SESSION_HOURS = 24 * 7
+
 AppEnv = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
@@ -84,6 +87,10 @@ class Settings(BaseSettings):
     # A customer is waiting in the chat: fail fast and retry once.
     llm_timeout_seconds: float = Field(default=10.0, gt=0)
     llm_max_attempts: int = Field(default=2, ge=1)
+    # K8: LLM calls one conversation may use. A gold conversation needs at most 4
+    # (one per customer turn the rules cannot settle); past this the rules decide
+    # alone, so an endless chat ends at the desk instead of costing more.
+    llm_max_calls_per_conversation: int = Field(default=8, ge=0)
     # LangSmith, LangGraph's tracing service, reads these from the environment and
     # would receive every graph state, customer messages included. Declared only
     # so that turning one on fails at startup.
@@ -91,6 +98,12 @@ class Settings(BaseSettings):
     langsmith_tracing_v2: bool = False
     langchain_tracing: bool = False
     langchain_tracing_v2: bool = False
+
+    # Ops sign-in (Phase 7). A session lasts one shift, then the desk signs in again.
+    ops_session_ttl_hours: int = Field(default=12, ge=1, le=MAX_OPS_SESSION_HOURS)
+    # Failed sign-ins per username before it is locked for the lockout window.
+    login_max_failures: int = Field(default=5, ge=1)
+    login_lockout_minutes: int = Field(default=15, ge=1)
 
     # Evaluator endpoints expose internal state; opt-in only (Phase 10).
     enable_eval_endpoints: bool = False

@@ -13,7 +13,15 @@ from tests.integration.conftest import make_schema_engine, migrate
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
-DOMAIN_TABLES = {"ndr_cases", "conversations", "messages", "tms_actions", "suppressions"}
+DOMAIN_TABLES = {
+    "ndr_cases",
+    "conversations",
+    "messages",
+    "tms_actions",
+    "suppressions",
+    "ops_users",
+    "ops_sessions",
+}
 ALEMBIC_VERSION_TABLE = "alembic_version"
 
 

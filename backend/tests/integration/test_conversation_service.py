@@ -21,6 +21,7 @@ from app.core.locks import LockNamespace, advisory_lock
 from app.integrations.llm import LlmResult
 from app.integrations.llm.base import OutputT
 from app.integrations.tms.idempotency import derive_idempotency_key
+from app.integrations.tms.schemas import TmsWriteRequest
 from app.models import Conversation, Message, NdrCase, TmsAction
 from app.models.enums import (
     CaseOutcome,
@@ -34,9 +35,10 @@ from app.models.enums import (
 )
 from app.repositories.cases import CaseRepository
 from app.repositories.suppressions import SuppressionRepository
+from app.services.bot_messages import NOTE_PROMISE_BLOCKED
 from app.services.conversation import NOTE_BOT_FAILED, ConversationService, RecoveryResult
 from app.services.outreach import OutreachService
-from app.services.tms_writes import TmsWriteService
+from app.services.tms_writes import TmsWriteService, WriteOutcome
 from app.workflows.policy import NOTE_UNCLEAR, SUBMIT_GIVE_UP_AFTER
 from tests import tms_payloads as fake
 from tests.factories import make_new_case
@@ -50,6 +52,7 @@ Sessions = async_sessionmaker[AsyncSession]
 # Wednesday 23 December 2026, 10:00 IST.
 NOW = datetime(2026, 12, 23, 4, 30, tzinfo=UTC)
 OPS_CONTACT = "the Test ops desk"
+LLM_CALL_LIMIT = 2  # small, so the cap is reached in a short test
 SHIPMENT = f"/v1/shipments/{fake.SYNTHETIC_AWB}"
 GET_SHIPMENT = f"GET {SHIPMENT}"
 POST_REATTEMPT = f"POST {SHIPMENT}/reattempt"
@@ -73,6 +76,19 @@ class SlowLlm(FakeLlm):
         return await super().generate(instructions=instructions, prompt=prompt, schema=schema)
 
 
+class SlowWrites(TmsWriteService):
+    """Runs `meanwhile` while a write is on its way to the TMS."""
+
+    meanwhile: Callable[[], Awaitable[None]] | None = None
+
+    async def execute(
+        self, case_id: uuid.UUID, request: TmsWriteRequest, *, intent_id: str
+    ) -> WriteOutcome:
+        if self.meanwhile is not None:
+            await self.meanwhile()
+        return await super().execute(case_id, request, intent_id=intent_id)
+
+
 class World:
     def __init__(self, sessions: Sessions, engine: AsyncEngine) -> None:
         self.sessions = sessions
@@ -82,14 +98,15 @@ class World:
         # One attempt per call: a 5xx is a pending write at once, no backoff script.
         client = make_client(self.tms, FakeLimiter(), Recorder(), max_attempts=1)
         self.llm = SlowLlm()
-        writes = TmsWriteService(sessions, client, lock_engine=engine, clock=self.clock)
+        self.writes = SlowWrites(sessions, client, lock_engine=engine, clock=self.clock)
         self.service = ConversationService(
             sessions,
             agent=UnderstandingAgent(self.llm),
             tms=client,
-            writes=writes,
+            writes=self.writes,
             lock_engine=engine,
             ops_contact=OPS_CONTACT,
+            llm_call_limit=LLM_CALL_LIMIT,
             clock=self.clock,
         )
         self.case_id: uuid.UUID
@@ -629,3 +646,62 @@ async def test_a_stop_that_breaks_the_bot_still_opts_the_customer_out(
 
     assert await world.service.recover() == RecoveryResult(resumed=1)
     assert world.tms.calls() == [POST_OPT_OUT]  # the TMS opt-out follows
+
+
+# ---------- the conversation's share of LLM calls (K8) ----------
+
+
+async def test_an_endless_off_topic_chat_stops_using_the_llm_and_ends_at_the_desk(
+    world: World,
+) -> None:
+    world.llm_answers(*[{"intent": "off_topic"}] * (LLM_CALL_LIMIT + 2))
+
+    for _ in range(LLM_CALL_LIMIT + 2):
+        await world.say("who won the cricket match yesterday")
+
+    assert len(world.llm.calls) == LLM_CALL_LIMIT
+    # Past the share: unclear to the rules, and the second unclear goes to the desk.
+    assert (await world.conversation()).handler is ConversationHandler.DESK
+
+
+# ---------- every reply passes the send path (K4, K5) ----------
+
+
+async def test_a_read_back_that_reads_as_a_promise_is_not_sent_and_confirms_nothing(
+    world: World,
+) -> None:
+    # A real street name can trip the K4 guard: it fails closed, to a person.
+    world.answers(ok({"pincode": "799034", "valid": True, "serviceable": True}))
+    await world.say("Flat 9, Free School Street, near City Mall, 799034")
+
+    assert await world.bot() == []
+    assert await world.messages(MessageSender.SYSTEM) == [NOTE_PROMISE_BLOCKED]
+    conversation = await world.conversation()
+    assert conversation.handler is ConversationHandler.DESK
+    assert conversation.draft.get("read_back_id") is None  # nothing was read back
+
+    await world.say("Yes, correct")
+
+    assert world.tms.calls() == [GET_PINCODE]  # no address write
+
+
+async def test_a_takeover_that_skips_the_lock_still_silences_the_bot(world: World) -> None:
+    # The rule is: take the conversation lock to take over (docs/07). If a future
+    # path forgets it, the reply after the write still sees the desk and stays quiet.
+    async def take_over_without_the_lock() -> None:
+        async with world.sessions.begin() as session:
+            await session.execute(
+                update(Conversation)
+                .where(Conversation.id == world.conversation_id)
+                .values(handler=ConversationHandler.DESK)
+            )
+
+    await world.say("Please come tomorrow evening")
+    (read_back,) = await world.bot()
+    world.writes.meanwhile = take_over_without_the_lock
+    world.answers(ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "evening")))
+
+    await world.say("Yes, correct")
+
+    assert world.tms.calls() == [GET_SHIPMENT, POST_REATTEMPT]  # confirmed before it
+    assert await world.bot() == [read_back]  # no "Done." from the bot to a desk chat

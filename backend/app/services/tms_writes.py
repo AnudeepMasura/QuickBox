@@ -31,6 +31,8 @@ from app.integrations.tms.errors import TmsProtocolError, TmsRejectedError, TmsT
 from app.integrations.tms.idempotency import derive_idempotency_key
 from app.integrations.tms.reattempt_window import is_bookable, ist_today
 from app.integrations.tms.schemas import (
+    PAYMENT_MODE_COD,
+    PAYMENT_MODE_PREPAID_PENDING,
     STATUS_REATTEMPT_SCHEDULED,
     STATUS_RTO_CONFIRMED,
     NextAttempt,
@@ -48,6 +50,9 @@ GUARD_OPTED_OUT = "GUARD_OPTED_OUT"
 GUARD_RTO_CONFIRMED = "GUARD_RTO_CONFIRMED"
 GUARD_ALREADY_SCHEDULED = "GUARD_ALREADY_SCHEDULED"
 GUARD_DATE_NOT_BOOKABLE = "GUARD_DATE_NOT_BOOKABLE"
+# Only a COD order can switch to prepaid; a second switch would make the TMS send
+# the customer another payment link (OBS: the switch itself sends one).
+GUARD_NOT_COD = "GUARD_NOT_COD"
 TRANSIENT_ERROR = "TRANSIENT"
 # A newer intent of the same action type replaced this one before it finished.
 SUPERSEDED = "SUPERSEDED"
@@ -106,6 +111,8 @@ def _shows_our_earlier_write(shipment: ShipmentState, request: TmsWriteRequest) 
         return shipment.next_attempt == NextAttempt(date=request.date, slot=request.slot)
     if request.action is TmsActionType.RTO:
         return shipment.status == STATUS_RTO_CONFIRMED
+    if request.action is TmsActionType.PAYMENT_MODE:
+        return shipment.payment_mode == PAYMENT_MODE_PREPAID_PENDING
     return False
 
 
@@ -128,6 +135,9 @@ def write_refusal(shipment: ShipmentState, request: TmsWriteRequest, *, resend: 
     is_booked = shipment.next_attempt is not None or shipment.status == STATUS_REATTEMPT_SCHEDULED
     if request.action in _BLOCKED_BY_A_BOOKING and is_booked:
         return GUARD_ALREADY_SCHEDULED
+    # Any mode but COD (also one never seen) has nothing to switch: fail closed.
+    if request.action is TmsActionType.PAYMENT_MODE and shipment.payment_mode != PAYMENT_MODE_COD:
+        return GUARD_NOT_COD
     return None
 
 

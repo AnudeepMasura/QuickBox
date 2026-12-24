@@ -51,6 +51,7 @@ from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.repositories.tms_actions import DuplicateReattemptError, IdempotencyKeyReuseError
+from app.services.bot_messages import send_bot_message
 from app.services.outreach_templates import FALLBACK_LANGUAGE
 from app.services.tms_writes import (
     GUARD_DATE_NOT_BOOKABLE,
@@ -125,6 +126,7 @@ class ConversationService:
         writes: TmsWriteService,
         lock_engine: AsyncEngine,
         ops_contact: str,
+        llm_call_limit: int,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._sessions = sessions
@@ -133,6 +135,7 @@ class ConversationService:
         self._writes = writes
         self._lock_engine = lock_engine
         self._ops_contact = ops_contact
+        self._llm_call_limit = llm_call_limit
         self._clock = clock
 
     async def receive(self, conversation_id: uuid.UUID, body: str) -> None:
@@ -325,6 +328,7 @@ class ConversationService:
                     identifiers=(case.awb, case.tms_ndr_id),
                     # Collecting an address, reading it back or sending it (R-24).
                     expecting_address=state.draft.action is TmsActionType.ADDRESS_UPDATE,
+                    llm_allowed=conversation.llm_calls < self._llm_call_limit,
                 ),
             )
 
@@ -374,7 +378,10 @@ class ConversationService:
                 await messages.add_message(
                     conversation.id, sender=MessageSender.SYSTEM, body=decision.note
                 )
-            if decision.replies and await self._may_message(session, conversation, case, decision):
+            # The desk's conversations hear nothing from the bot (R-31), except the one
+            # STOP confirmation (R-20); send_bot_message() checks the opt-out list.
+            bot_may_speak = decision.suppress or conversation.handler is ConversationHandler.BOT
+            if decision.replies and bot_may_speak:
                 body = render(
                     decision.replies,
                     decision.state.language,
@@ -383,14 +390,13 @@ class ConversationService:
                     brand=case.brand,
                     ops_contact=self._ops_contact,
                 )
-                reply = await messages.add_message(
-                    conversation.id, sender=MessageSender.BOT, body=body
-                )
-                if state.stage is ConversationStage.CONFIRMING:
+                reply = await send_bot_message(session, conversation, case, body)
+                if reply is not None and state.stage is ConversationStage.CONFIRMING:
                     # Only a customer message after this one confirms it (R-15).
                     state = read_back_sent(state, message_id=reply.id)
             _store_state(conversation, state)
             if decision.suppress:
+                # After the reply above: its confirmation is the last message they get.
                 await SuppressionRepository(session).add(
                     case.customer_phone_hash, source_case_id=case.id
                 )
@@ -400,16 +406,6 @@ class ConversationService:
                 conversation.handler = ConversationHandler.DESK
                 case.status = CaseStatus.HANDED_OFF
             return True
-
-    @staticmethod
-    async def _may_message(
-        session: AsyncSession, conversation: Conversation, case: NdrCase, decision: Decision
-    ) -> bool:
-        if decision.suppress:
-            return True  # the one opt-out confirmation R-20 asks for
-        if conversation.handler is not ConversationHandler.BOT:
-            return False  # the desk took over while this message was handled (R-31)
-        return not await SuppressionRepository(session).is_suppressed(case.customer_phone_hash)
 
     async def _give_up(self, conversation_id: uuid.UUID, message_id: int, body: str) -> None:
         """A message broke the bot: it counts as handled, and a person takes over.
