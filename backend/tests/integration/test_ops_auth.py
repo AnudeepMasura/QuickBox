@@ -1,6 +1,7 @@
 """Ops sign-in: argon2id passwords, opaque session tokens stored as hashes, a
 per-username lockout in Redis, and the role read live on every request."""
 
+import asyncio
 import hashlib
 import logging
 import secrets
@@ -15,9 +16,9 @@ import pytest
 from argon2 import PasswordHasher
 from fastapi import Depends
 from redis.asyncio import Redis
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.api.auth import require_role
 from app.api.deps import get_ops_auth_service
@@ -26,12 +27,13 @@ from app.core.database import violated_constraint
 from app.main import create_app
 from app.models import OpsSession, OpsUser
 from app.models.enums import OpsRole
-from app.security.passwords import hash_password
+from app.security.passwords import hash_password, verify_password
 from app.services.login_throttle import LoginThrottle
 from app.services.ops_auth import (
     InvalidUsernameError,
     OpsAuthService,
     SignInRefusedError,
+    SignInThrottledError,
     UsernameTakenError,
     WeakPasswordError,
     create_ops_user,
@@ -411,3 +413,43 @@ async def test_an_unknown_user_costs_a_verify_like_a_real_one(
     assert (await world.sign_in(world.new_username())).status_code == 401
 
     assert spent == [PASSWORD]
+
+
+async def test_concurrent_wrong_guesses_cannot_pass_the_limit(
+    world: World, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each sign-in on its own connection, so they really overlap (db_sessions shares one).
+    sessions = async_sessionmaker(db_engine, expire_on_commit=False)
+    auth = OpsAuthService(
+        sessions,
+        throttle=world.throttle,
+        session_ttl=SESSION_TTL,
+        hash_limiter=anyio.CapacityLimiter(2),
+        clock=world.clock,
+    )
+    username = world.new_username()
+    await create_ops_user(sessions, username=username, password=PASSWORD, role=OpsRole.DESK)
+    verified: list[bool] = []
+
+    def counting_verify(hashed: str, password: str) -> bool:
+        verified.append(True)
+        return verify_password(hashed, password)
+
+    monkeypatch.setattr("app.services.ops_auth.verify_password", counting_verify)
+    attempts = 4 * MAX_FAILURES
+    try:
+        results = await asyncio.gather(
+            *(auth.sign_in(username, WRONG) for _ in range(attempts)), return_exceptions=True
+        )
+    finally:
+        async with sessions.begin() as session:
+            await session.execute(delete(OpsUser).where(OpsUser.username == username))
+
+    # Anything else (e.g. a connection error) would show up here with its cause.
+    expected = (SignInRefusedError, SignInThrottledError)
+    assert [r for r in results if not isinstance(r, expected)] == []
+    # Every attempt is counted before its verify: concurrency buys no extra guesses.
+    assert len(verified) == MAX_FAILURES
+    refused = [r for r in results if isinstance(r, SignInRefusedError)]
+    throttled = [r for r in results if isinstance(r, SignInThrottledError)]
+    assert (len(refused), len(throttled)) == (MAX_FAILURES, attempts - MAX_FAILURES)

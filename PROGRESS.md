@@ -1022,3 +1022,25 @@ Needs a human decision:
 - Phase 9: the Next.js server keeps the token in an `httpOnly` cookie; every desk takeover
   holds the conversation lock; object routes check access per case.
 - Still open from earlier phases: Q1 to Q5, live LLM (no key), Docker unverified.
+
+### Follow-up: security review of the Phase 7 commit (`787a65a`, 2026-12-24)
+
+**Concurrent guesses got past the sign-in lockout.** `sign_in()` checked the failure
+count first and recorded a failure only after the slow password verify, so a burst of
+parallel guesses all passed the check before any was counted: 12 concurrent wrong
+guesses reached `verify_password` 12 times against a limit of 3 (reproduced by a new
+test before the fix). Now `LoginThrottle.reserve()` counts the attempt **before** the
+verify, in one Redis transaction (`INCR` + `EXPIRE NX` + `TTL`), and refuses it past the
+limit; a success still clears the count. `retry_after()` / `failed()` are gone.
+
+Tests: `test_concurrent_wrong_guesses_cannot_pass_the_limit` (service, separate DB
+connections, spy on the verify) and `test_concurrent_attempts_cannot_pass_the_limit`
+(Redis); the throttle tests moved to `reserve()`. Mutation checks 3/3: check-then-count
+restored inside `reserve()` (both concurrency tests fail), no full window at the last
+attempt, one attempt too many. In one of about 14 runs during the mutation checks, the
+service concurrency test failed under an unrelated mutation; the cause was not captured
+and did not recur in 13 runs since. The test now reports any unexpected exception
+with its cause.
+
+**Result:** 1174 passed (984 unit + 190 integration), 4 skipped (opt-in live tests); ruff
+clean; no schema change.

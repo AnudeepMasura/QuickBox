@@ -9,7 +9,8 @@
   takes effect at once, with no token to revoke.
 - Wrong username, wrong password and a switched-off account get one answer, and
   take as long as each other (verify_nothing), so neither tells which usernames
-  exist. Failures lock the username for a while (LoginThrottle).
+  exist. Each attempt is counted before its verify (LoginThrottle.reserve), so a
+  burst of concurrent guesses gets no more tries than a slow one.
 """
 
 import hashlib
@@ -93,6 +94,11 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _refused() -> SignInRefusedError:
+    logger.info("ops sign-in failed")  # no username: it may be a mistyped password
+    return SignInRefusedError()
+
+
 def _identity(user: OpsUser) -> OpsIdentity:
     return OpsIdentity(id=user.id, username=user.username, role=user.role)
 
@@ -138,7 +144,7 @@ class OpsAuthService:
 
     async def sign_in(self, username: str, password: str) -> SignedIn:
         username = normalize_username(username)
-        wait = await self._throttle.retry_after(username)
+        wait = await self._throttle.reserve(username)
         if wait is not None:
             logger.warning("ops sign-in refused: the username is locked")
             raise SignInThrottledError(wait)
@@ -153,13 +159,13 @@ class OpsAuthService:
             )
         if account is None:
             await anyio.to_thread.run_sync(verify_nothing, password, limiter=self._hash_limiter)
-            raise await self._refused(username)
+            raise _refused()
         user, stored_hash = account
         matches = await anyio.to_thread.run_sync(
             verify_password, stored_hash, password, limiter=self._hash_limiter
         )
         if not matches:
-            raise await self._refused(username)
+            raise _refused()  # already counted by reserve()
         await self._throttle.succeeded(username)
         upgraded = None
         if needs_rehash(stored_hash):
@@ -180,11 +186,6 @@ class OpsAuthService:
                 await OpsUserRepository(session).set_password_hash(user.id, upgraded)
         logger.info("ops user signed in", extra={"ops_user_id": str(user.id)})
         return SignedIn(token=SecretStr(token), expires_at=expires_at, user=user)
-
-    async def _refused(self, username: str) -> SignInRefusedError:
-        await self._throttle.failed(username)
-        logger.info("ops sign-in failed")  # no username: it may be a mistyped password
-        return SignInRefusedError()
 
     async def authenticate(self, token: str) -> OpsIdentity | None:
         async with self._sessions() as session:

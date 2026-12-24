@@ -1,9 +1,12 @@
-"""Failed ops sign-ins per username, kept in Redis so every API process shares them.
+"""Sign-in attempts per username, kept in Redis so every API process shares them.
 
-`max_failures` failures lock the username for `lockout` from the last of them; a
-successful sign-in clears the count. Unknown usernames are counted too: otherwise
-the lockout itself would tell real usernames from made-up ones. The price: anyone
-can lock a known username for one lockout window (docs/08-security.md).
+reserve() counts an attempt **before** the password is checked, in one atomic Redis
+transaction, and refuses it past `max_failures`. Checking first and counting after
+the slow verify would let concurrent guesses all slip past the limit. A successful
+sign-in clears the count, so in effect `max_failures` failures lock the username
+for `lockout` from the last attempt allowed. Unknown usernames are counted too:
+otherwise the lockout itself would tell real usernames from made-up ones. The
+price: anyone can lock a known username for one lockout window (docs/08-security.md).
 """
 
 import hashlib
@@ -22,29 +25,26 @@ class LoginThrottle:
 
     @staticmethod
     def key_for(username: str) -> str:
-        """The Redis key holding `username`'s failures (DEL it to lift a lock by hand)."""
+        """The Redis key holding `username`'s attempts (DEL it to lift a lock by hand)."""
         # Hashed: people type passwords into the username box, and Redis must not keep one.
         return KEY_PREFIX + hashlib.sha256(username.encode()).hexdigest()
 
-    async def retry_after(self, username: str) -> int | None:
-        """Seconds until `username` may try again, or None if it may try now."""
-        key = self.key_for(username)
-        failures = await self._redis.get(key)
-        if failures is None or int(failures) < self._max_failures:
-            return None
-        # -2: the key expired just now. Either way the caller waits at least a second.
-        return max(await self._redis.ttl(key), 1)
-
-    async def failed(self, username: str) -> None:
+    async def reserve(self, username: str) -> int | None:
+        """Count one attempt. None: it may go ahead. Otherwise the seconds to wait."""
         key = self.key_for(username)
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.incr(key)
-            # The count lives one window from the first failure, then starts over.
+            # The count lives one window from the first attempt, then starts over.
             pipe.expire(key, self._lockout_seconds, nx=True)
-            failures, _ = await pipe.execute()
-        if failures >= self._max_failures:
-            # Locked: one full window from this failure, however old the first one is.
+            pipe.ttl(key)
+            attempts, _, ttl = await pipe.execute()
+        if attempts > self._max_failures:
+            # -2: the key expired just now. Either way the caller waits at least a second.
+            return max(ttl, 1)
+        if attempts == self._max_failures:
+            # The last attempt allowed: if it fails, the lock runs a full window from here.
             await self._redis.expire(key, self._lockout_seconds)
+        return None
 
     async def succeeded(self, username: str) -> None:
         await self._redis.delete(self.key_for(username))
