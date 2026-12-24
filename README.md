@@ -19,6 +19,7 @@ Next.js 16 · TypeScript · Tailwind v4 · shadcn/ui ┃ FastAPI · Pydantic v2 
 | Service | URL |
 |---|---|
 | Frontend | http://localhost:3000 |
+| Customer chat (needs a link, see below) | http://localhost:3000/chat#&lt;token&gt; |
 | Backend liveness | http://localhost:8000/health |
 | Backend readiness (checks Postgres + Redis) | http://localhost:8000/api/v1/health |
 | API docs (non-production only) | http://localhost:8000/docs |
@@ -95,6 +96,17 @@ passed as an argument:
 uv run python -m app.cli.create_ops_user --username asha --role desk       # or ops_head
 ```
 
+The customer chat opens from a per-conversation link (there is no SMS or WhatsApp
+channel in the pilot). Print the link for a shipment's conversations, then open it in
+a browser. Treat it like a password: it opens that chat until it expires.
+
+```bash
+uv run python -m app.cli.chat_link --awb <AWB>
+```
+
+The API answers chat messages itself when `TMS_API_KEY` is set; without it, messages
+are stored and wait for a process that has the key. Details: [docs/09-customer-chat.md](docs/09-customer-chat.md).
+
 Schema changes: edit the models in `app/models/`, then
 `uv run alembic revision --autogenerate -m "what changed"`, review the file in
 `migrations/versions/`, and `uv run alembic upgrade head`. The test suite fails if a
@@ -131,7 +143,7 @@ Documented in [`.env.example`](.env.example) (root) and
 |---|---|---|
 | `APP_ENV` | no (`development`) | `development` / `test` / `staging` / `production` |
 | `LOG_LEVEL` | no (`INFO`) | Backend log level |
-| `SECRET_KEY` | **yes** | Signing key; ≥ 32 random chars enforced in staging/production |
+| `SECRET_KEY` | **yes** | Signs customer chat links (rotating it ends every open link); ≥ 32 random chars enforced in staging/production |
 | `PII_HASH_KEY` | **yes** | HMAC key for customer phone numbers (opt-out list); same strength rule. **Never rotate** without re-hashing, or opted-out customers stop being recognised |
 | `DATABASE_URL` | **yes** | `postgresql+asyncpg://user:pass@host:5432/db` |
 | `REDIS_URL` | **yes** | `redis://host:6379/0` |
@@ -152,6 +164,8 @@ Documented in [`.env.example`](.env.example) (root) and
 | `OPS_CONTACT` | no (placeholder) | Support channel offered when the bot ends a chat politely (R-22); never a personal number |
 | `OPS_SESSION_TTL_HOURS` | no (`12`) | Ops sign-in session length (max 168) |
 | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | no (`5` / `15`) | Failed sign-ins per username before a lockout, and its length |
+| `CHAT_LINK_TTL_DAYS` | no (`7`) | How long a customer chat link works after the conversation opens (max 30) |
+| `CHAT_MAX_MESSAGES_PER_MINUTE` | no (`8`) | Customer messages per conversation per minute; more get a 429 |
 | `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes evaluator endpoints (Phase 10) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
 | `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |

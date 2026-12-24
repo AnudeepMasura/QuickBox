@@ -1,12 +1,15 @@
 """Repository behaviour against the real database."""
 
+from datetime import timedelta
+
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import NdrCase, TmsAction
-from app.models.enums import CaseStatus, TmsActionStatus, TmsActionType
+from app.models import Conversation, NdrCase, TmsAction
+from app.models.enums import CaseOutcome, CaseStatus, Language, TmsActionStatus, TmsActionType
 from app.repositories.cases import CaseRepository
+from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.repositories.tms_actions import (
     DuplicateReattemptError,
@@ -248,3 +251,35 @@ async def test_finish_rejects_pending_as_an_outcome(db_session: AsyncSession) ->
         await TmsActionRepository(db_session).finish(
             action.id, status=TmsActionStatus.PENDING, http_status=None, error_code=None
         )
+
+
+# ---------- ConversationRepository ----------
+
+
+async def test_conversations_for_an_awb_come_newest_first_with_their_case_status(
+    db_session: AsyncSession,
+) -> None:
+    cases = CaseRepository(db_session)
+    first, _ = await cases.add_if_new(make_new_case(awb="AWBREPO00000001"))
+    second, _ = await cases.add_if_new(make_new_case(awb="AWBREPO00000001"))
+    other, _ = await cases.add_if_new(make_new_case(awb="AWBREPO00000002"))
+    conversations = ConversationRepository(db_session)
+    older = await conversations.open(first.id, language=Language.EN)
+    newer = await conversations.open(second.id, language=Language.EN)
+    await conversations.open(other.id, language=Language.EN)
+    await db_session.execute(
+        update(Conversation)
+        .where(Conversation.id == older.id)
+        .values(created_at=func.now() - timedelta(hours=1))
+    )
+    await cases.close(second.id, CaseOutcome.SUPPRESSED)
+
+    found = await conversations.for_awb("AWBREPO00000001")
+
+    assert found == [(newer.id, CaseStatus.CLOSED), (older.id, CaseStatus.PENDING)]
+
+
+async def test_an_awb_without_a_conversation_finds_nothing(db_session: AsyncSession) -> None:
+    await CaseRepository(db_session).add_if_new(make_new_case(awb="AWBREPO00000003"))
+
+    assert await ConversationRepository(db_session).for_awb("AWBREPO00000003") == []

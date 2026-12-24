@@ -128,3 +128,61 @@
     @apply font-sans;
   }
 }
+/* ---------- Customer chat (app/chat) ----------
+   Its own palette: the customer sees Dellivery, never RescueFlow's ops styling.
+   Asphalt-pale page, ink text, white bot bubbles, hi-vis amber for the customer. */
+@theme {
+  --color-chat-asphalt: #e9edf1;
+  --color-chat-ink: #14233a;
+  --color-chat-paper: #ffffff;
+  --color-chat-amber: #f2a900;
+  --color-chat-amber-tint: #ffedb8;
+  --color-chat-muted: #5b6b80;
+  --color-chat-alert: #b42318;
+}
+
+@theme inline {
+  /* Mukta (Latin, Devanagari) then Mukta Malar (Tamil): one family for all four
+     languages; system fonts if they have not loaded yet. */
+  --font-chat:
+    var(--font-chat-latin), var(--font-chat-tamil), "Nirmala UI", "Noto Sans Devanagari",
+    "Noto Sans Tamil", system-ui, sans-serif;
+}
+
+/* A shipping label torn from a thermal roll: a zig-zag bottom edge. */
+.chat-label {
+  --tooth: 9px;
+  padding-bottom: calc(var(--tooth) + 0.75rem);
+  mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% /
+    calc(2 * var(--tooth)) 100%;
+}
+
+.chat-typing span {
+  animation: chat-typing 1.2s infinite ease-in-out;
+}
+.chat-typing span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.chat-typing span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes chat-typing {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-typing span {
+    animation: none;
+    opacity: 0.7;
+  }
+}

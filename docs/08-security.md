@@ -1,4 +1,4 @@
-# 08. Security (Phase 7)
+# 08. Security (Phases 7 and 8)
 
 What we protect, from whom, and where each control is enforced and tested. Requirements
 come from the brief (legal: no customer numbers or addresses in third-party AI logs; STOP
@@ -15,12 +15,14 @@ means never message again; no promises the brand would have to honour) and from
 | `GEMINI_API_KEY` | Billed per call. |
 | `PII_HASH_KEY` | Rotating it orphans every stored phone hash: opted-out customers would be messaged again. |
 | Ops accounts and sessions | They open the dashboard: every conversation and case. |
+| Customer chat links | Each one reads and writes one conversation (the customer's name, what they typed, the bot's read-backs) until it expires. |
 
 ## Trust boundaries
 
 ```mermaid
 flowchart LR
-    C[Customer<br/>untrusted text] -->|chat, Phase 8| API
+    C[Customer<br/>untrusted text] -->|chat link| N[Next.js server<br/>/api/chat]
+    N -->|X-Chat-Token| API
     O[Ops staff<br/>signed in] -->|bearer token| API
     API[FastAPI] --> DB[(Postgres)]
     API --> R[(Redis)]
@@ -31,6 +33,8 @@ flowchart LR
 ```
 
 - **Customer text** is untrusted: it may be abusive, hold an address or try prompt injection.
+- **The customer's browser** holds one chat link and talks only to the Next.js server,
+  never to the API (`docs/09-customer-chat.md`).
 - **The LLM** is a third party: it gets redacted text only, and only picks from a schema.
 - **The TMS** is external and has its own bugs (double-books, reverses RTOs, messages
   opted-out customers): our guards sit in front of it (`docs/03-tms-api.md`).
@@ -56,6 +60,14 @@ flowchart LR
 | Secrets or PII in logs or error responses | Fixed error envelope; validation errors never echo input; DB error text redacted by the log formatter; no URL, body or prompt logged; failed sign-ins logged without the username | `test_api.py`, `test_logging.py`, `test_log_redaction.py`, `test_ops_auth.py` |
 | Clickjacking, MIME sniffing, cached answers | `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `nosniff`, `no-store`, `Referrer-Policy: no-referrer`; HSTS in staging and production; CORS allows only `FRONTEND_URL` | `test_security_headers.py`, `test_api.py` |
 | SQL injection | SQLAlchemy bound parameters only; no SQL built from input | (code review; ruff `S` rules) |
+| Someone guesses or alters a chat link | 128-bit HMAC, compared in constant time, with a key derived for links only; one spelling per token; anything else is a 404, checked before the database and before the body | `test_chat_links.py`, `test_customer_chat.py`, `test_route_guards.py` |
+| A chat link leaks through a log or a `Referer` | The token sits in the URL fragment (never sent to a server) and travels in the `X-Chat-Token` header, never a path; `Referrer-Policy: no-referrer` | `test_chat_links.py`, `test_customer_chat.py` (logs), `next-config.test.ts` |
+| An old or forwarded link | Links expire `CHAT_LINK_TTL_DAYS` (7) after the conversation opened: 410 | `test_customer_chat.py` |
+| A message flood spends the shared TMS budget or the LLM | `CHAT_MAX_MESSAGES_PER_MINUTE` (8) per conversation, counted atomically in Redis; refused messages never stretch the window; the per-conversation LLM cap on top | `test_chat_rate_limit.py`, `test_customer_chat.py` |
+| Desk notes reach the customer | The chat reads customer, bot and desk messages only; the page refuses any other sender | `test_customer_chat.py`, `types.test.ts` |
+| A malformed or huge message breaks or bloats storage | 1,000 characters at most; NUL and lone surrogates refused (Postgres cannot store them); unknown fields refused; the Next.js server reads at most 8 KiB of body | `test_customer_chat.py`, `bff.test.ts`, `types.test.ts` |
+| Customer text rendered as HTML (XSS) | React escapes all text; the chat never renders raw HTML | (code review) |
+| The chat page indexed by search engines or framed | `X-Robots-Tag: noindex, nofollow` on `/chat`; `X-Frame-Options: DENY` on every page | `next-config.test.ts` |
 | Default or leaked credentials | No default accounts: users only via `python -m app.cli.create_ops_user` (password prompted or read from stdin, never an argument); deployed environments refuse placeholder or short keys | `test_cli_create_ops_user.py`, `test_config.py` |
 
 ## Ops sign-in
@@ -81,4 +93,7 @@ The API takes bearer tokens only, so it needs no CSRF protection of its own.
 | Request size limits | Uvicorn defaults; the reverse proxy sets a cap in Phase 14. |
 | Promise check false alarms (a street or brand named "Free…") | Accepted: it fails closed to a person. 0 of the pilot's 1,404 address lines, 10 brands and 199 names trip it. |
 | The promise word list and the templates need native Hindi and Tamil review | Open (before a pilot). |
+| A forwarded chat link opens that chat for anyone until it expires | Accepted for the pilot: a link shows the customer's name and what was typed or read back. No single link can be revoked; rotating `SECRET_KEY` ends all of them. |
+| No Content-Security-Policy on the pages | Phase 13 (nonces need dynamic rendering). |
+| Polling: every open chat asks every 1.5 to 15 s; no per-IP limit on reads | Phase 14 (reverse proxy). A made-up link costs one HMAC, no database query. |
 | A desk takeover that skips the conversation lock would not stop a write already decided | Rule for Phase 9: every takeover holds the lock (`docs/07-conversation-workflows.md`). |

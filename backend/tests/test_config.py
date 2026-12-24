@@ -288,3 +288,25 @@ def test_ops_auth_settings_reject_nonsense(
 ) -> None:
     with pytest.raises(ValidationError):
         make_settings(**{field: value})
+
+
+def test_customer_chat_defaults(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+
+    assert settings.chat_link_ttl_days == 7
+    assert settings.chat_max_messages_per_minute == 8
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("chat_link_ttl_days", 0),
+        ("chat_link_ttl_days", 31),
+        ("chat_max_messages_per_minute", 0),
+    ],
+)
+def test_customer_chat_settings_reject_nonsense(
+    make_settings: Callable[..., Settings], field: str, value: int
+) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**{field: value})

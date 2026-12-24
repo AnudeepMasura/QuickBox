@@ -1,12 +1,13 @@
 """Data access for conversations and their messages."""
 
 import uuid
+from collections.abc import Collection
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Conversation, Message
-from app.models.enums import Language, MessageSender
+from app.models import Conversation, Message, NdrCase
+from app.models.enums import CaseStatus, Language, MessageSender
 
 
 class ConversationRepository:
@@ -50,3 +51,26 @@ class ConversationRepository:
         self._session.add(message)
         await self._session.flush()
         return message
+
+    async def latest_messages(
+        self, conversation_id: uuid.UUID, *, senders: Collection[MessageSender], limit: int
+    ) -> list[Message]:
+        """The newest `limit` messages from `senders`, oldest first."""
+        query = (
+            select(Message)
+            .where(Message.conversation_id == conversation_id, Message.sender.in_(senders))
+            .order_by(Message.id.desc())
+            .limit(limit)
+        )
+        newest_first = list((await self._session.scalars(query)).all())
+        return newest_first[::-1]
+
+    async def for_awb(self, awb: str) -> list[tuple[uuid.UUID, CaseStatus]]:
+        """Each conversation about the shipment (one per NDR), newest first."""
+        query = (
+            select(Conversation.id, NdrCase.status)
+            .join(NdrCase, NdrCase.id == Conversation.case_id)
+            .where(NdrCase.awb == awb)
+            .order_by(Conversation.created_at.desc(), Conversation.id)
+        )
+        return [(row.id, row.status) for row in await self._session.execute(query)]

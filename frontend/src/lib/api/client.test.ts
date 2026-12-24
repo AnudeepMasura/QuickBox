@@ -45,7 +45,8 @@ describe("createApiClient", () => {
 
     const response = await client.get("/api/v1/health");
 
-    expect(response).toEqual({ status: 503, body: { status: "degraded" } });
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({ status: "degraded" });
   });
 
   it("throws a timeout ApiError when the server is too slow", async () => {
@@ -78,5 +79,65 @@ describe("createApiClient", () => {
 
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({ kind: "invalid_json", status: 502 });
+  });
+
+  it("sends extra request headers and hands back the response headers", async () => {
+    let sent: Headers | undefined;
+    const client = createApiClient({
+      baseUrl: BASE_URL,
+      fetchImpl: async (_input, init) => {
+        sent = new Headers(init?.headers);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "12" },
+        });
+      },
+    });
+
+    const response = await client.get("/chat", { headers: { "X-Chat-Token": "abc" } });
+
+    expect(sent?.get("x-chat-token")).toBe("abc");
+    expect(sent?.get("accept")).toBe("application/json");
+    expect(response.headers.get("retry-after")).toBe("12");
+  });
+
+  it("posts a JSON body", async () => {
+    let method = "";
+    let body = "";
+    let contentType: string | null = null;
+    const client = createApiClient({
+      baseUrl: BASE_URL,
+      fetchImpl: async (_input, init) => {
+        method = init?.method ?? "";
+        body = String(init?.body);
+        contentType = new Headers(init?.headers).get("content-type");
+        return jsonResponse({ ok: true }, 201);
+      },
+    });
+
+    const response = await client.post("/messages", { text: "kal shaam" });
+
+    expect(method).toBe("POST");
+    expect(JSON.parse(body)).toEqual({ text: "kal shaam" });
+    expect(contentType).toBe("application/json");
+    expect(response.status).toBe(201);
+  });
+
+  it("treats an empty body as no body, not as broken JSON", async () => {
+    const client = createApiClient({
+      baseUrl: BASE_URL,
+      fetchImpl: async () => new Response(null, { status: 202 }),
+    });
+
+    const response = await client.post("/messages", { text: "hi" });
+
+    expect(response.status).toBe(202);
+    expect(response.body).toBeNull();
+  });
+
+  it("times out a post like a get", async () => {
+    const client = createApiClient({ baseUrl: BASE_URL, timeoutMs: 10, fetchImpl: hangingFetch });
+
+    await expect(client.post("/slow", {})).rejects.toMatchObject({ kind: "timeout" });
   });
 });

@@ -13,7 +13,7 @@ verified. Never record a result that was not observed.
 | 5 | AI agent foundation | **Done**: rules + redaction + Gemini adapter + LangGraph understanding agent; scored on the 300 gold conversations. LLM path verified with fakes only (no `GEMINI_API_KEY` yet) |
 | 6 | Conversation workflows | **Done**: state + pure policy + 4-language replies + conversation service (lock, exactly-once writes, recovery); no-reply covers silence mid-conversation. Templates need native-speaker review; LLM path still fakes only |
 | 7 | Business rules and security | **Done**: prepaid guard, LLM share per conversation, one send path (opt-out list + promise check), ops sign-in (argon2id, hashed session tokens, lockout, roles), security headers, threat model. MFA and per-IP limits open |
-| 8 | Customer chat | Not started |
+| 8 | Customer chat | **Done**: signed chat links, chat API (rate-limited, answered in a background task), Next.js chat page in 4 languages behind route handlers, `chat_link` CLI. Typing and failed-send states not seen in a real browser; CSP and per-IP read limits open |
 | 9 | Operations dashboard | Not started |
 | 10 | Evaluator endpoints | Not started |
 | 11 | Evaluation harness | Not started |
@@ -1044,3 +1044,113 @@ with its cause.
 
 **Result:** 1174 passed (984 unit + 190 integration), 4 skipped (opt-in live tests); ruff
 clean; no schema change.
+
+## Phase 8: Customer chat
+
+**Date:** 2026-12-24. Design: [`docs/09-customer-chat.md`](docs/09-customer-chat.md);
+threats and accepted risks: the chat rows of [`docs/08-security.md`](docs/08-security.md).
+
+### Completed
+
+- **Signed chat links** (`security/chat_links.py`): token = conversation id + 16-byte
+  HMAC-SHA256, base64url, 43 characters. The key is derived from `SECRET_KEY` for this one
+  purpose. Nothing is stored. The lookup rebuilds the token and compares in constant time,
+  so a second spelling of the same bytes is refused. Expiry: `CHAT_LINK_TTL_DAYS` (7, at
+  most 30) from the conversation's start. The token lives in the URL fragment
+  (`/chat#<token>`) and travels in the `X-Chat-Token` header, never in a path, query or log.
+- **Chat API** (`api/v1/chat.py`, `services/customer_chat.py`):
+  `GET /api/v1/chat/conversation` returns language, brand, status (bot / desk / closed) and
+  the latest 200 messages the customer may see (SYSTEM notes never).
+  `POST /api/v1/chat/messages` answers 202. The link is checked before the body: missing,
+  made-up or wrong is 404, expired is 410. Message text is trimmed, 1 to 1000 characters,
+  no NUL or lone surrogates, extra fields refused, never echoed in an error.
+- **Rate limit per conversation** (`services/chat_rate_limit.py`): 8 messages a minute
+  (`CHAT_MAX_MESSAGES_PER_MINUTE`), a fixed window counted in one Redis transaction. A
+  refusal is 429 with `Retry-After` and does not stretch the window.
+- **Answering:** the API stores the message and runs `ConversationService.drain()` in a
+  background task. A failure is logged with the conversation id only, and the worker's
+  `recover()` retries it. `build_conversation_service()` is shared by the worker and the
+  API. Without `TMS_API_KEY` the API still stores messages and logs one warning at start-up.
+- **CLI** `python -m app.cli.chat_link --awb <AWB>`: prints each conversation's link and case
+  status, newest first; exit 1 when there is none.
+- **Chat page** (`frontend/src/app/chat`): mobile-first, Dellivery branding only. English,
+  Hindi, Hinglish and Tamil, picked from the conversation's language (Mukta / Mukta Malar).
+  Day groups and times in IST. Typing dots while a reply is due (cleared after 45 s).
+  Polling every 1.5 s while waiting, 4 s normally, 15 s when closed or hidden. A failed send
+  stays on screen with Retry. Offline bar. Pages for a bad and an expired link.
+- **Route handlers** (`frontend/src/app/api/chat`): the browser talks only to these. They
+  check the token's shape before reading the body, cap the body at 8 KB, and answer no-store.
+- **Headers:** `/chat` adds `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex,
+  nofollow`. Every page gets nosniff, `X-Frame-Options: DENY` and a Permissions-Policy.
+- The internal homepage moved into the `(ops)` route group, so the chat shows no RescueFlow
+  header. `ApiClient` gained `post()` and response headers.
+- Docs: new `docs/09-customer-chat.md`; updated 05, 07, 08 (8 threat rows, 3 accepted
+  risks), `docs/README.md`, README (env, CLI), CLAUDE.md, `.env.example`.
+
+No schema change and no new dependency (lockfiles untouched).
+
+### Verification (all observed 2026-12-24)
+
+| Check | Result |
+|---|---|
+| TDD | ✅ Red first for links, rate limit, schemas, service, API, CLI and the frontend libraries. One lapse: the API lifespan wiring was written before its test. The test came after, and a mutation (`if True:`) shows it fails without the code |
+| Mutation checks | ✅ backend 25/25, frontend 11/11 |
+| Backend tests (`uv run pytest`) | ✅ **1250 passed** (1019 unit + 231 integration), 4 skipped (opt-in live tests). The first full run had 1 failure (below); the rerun was clean |
+| ruff check / format | ✅ clean (161 files) |
+| `alembic check` | ✅ no new operations (no schema change) |
+| Rules on the 300 gold conversations | ✅ output identical to the committed code's (29 lines diffed) |
+| Frontend | ✅ 132 tests (11 files), lint 0, typecheck 0, production build OK (`/chat` static, `/api/chat/*` dynamic) |
+| End to end (backend on :8001, `next start` on :3000, two synthetic cases) | ✅ CLI printed links; GET 200 no-store; POST 202, then the bot's read-back appeared; made-up link and no link 404; blank, non-JSON and 9 KB bodies 400; 8 messages 202, then 429 with `retry-after: 58`; `/chat` headers present; the backend log held neither the token nor the message text, and no traceback |
+| Screenshots (headless Chrome, 520 px) | ✅ English, Tamil, bad link, handed to a person. ❌ Not seen: typing dots, the failed-send state, widths under 500 px (headless Chrome's minimum) |
+| Leftovers | ✅ 0 `rf_test_*` schemas, 0 advisory locks, 0 `rf:*` keys; demo cases deleted (dev DB back to 2001 cases) |
+| Secrets | ✅ guard script OK (246 tracked files); no API-key patterns; the 3 runs of 10+ digits in the diff are a fake phone number in a test, the base64url alphabet and an all-zero UUID |
+| Pilot values in the commit | ✅ none of the pack's 6,416 private values in the staged diff |
+
+**The one failure:** `test_locks.py::test_other_keys_and_namespaces_do_not_block` (Phase 2,
+untouched) failed with `ConnectionResetError` in the first full run. At that moment
+Postgres logged "could not receive data from client: Connection reset by peer", so the
+socket between Windows and WSL dropped. It passed in the full rerun and in 15 of 15 runs on
+its own. A WSL network flake, not a code fault; the test is unchanged. It may also explain
+the uncaptured Phase 7 flake.
+
+Found on the way: a privacy test checked that `"input"` was absent from the error JSON and
+matched Pydantic's "Extra inputs" message, so it could never pass for the right reason; it
+now checks that each error has only `loc`, `msg` and `type`. The React Compiler lint caught
+the typing indicator reading `Date.now()` during render; it is now a pure flag cleared by a
+timer.
+
+### Security review (backend-security-checklist, scope: Phase 8 diff)
+
+```
+Security review: customer chat (links, API, rate limit, route handlers, page)
+PASS  secrets: SECRET_KEY via Settings only; link key derived per purpose; no token in logs (checked live)
+PASS  input: ChatMessageIn forbids extra fields, 1-1000 chars, no NUL / lone surrogates, hides input in errors
+PASS  input (BFF): token shape checked before the body; 8 KB cap while streaming; fatal UTF-8 decode
+PASS  output: SYSTEM notes never returned; no ids, hashes, phone or AWB in the response
+PASS  SQL: SQLAlchemy bound parameters only
+PASS  routes: both chat routes need a valid link (route-guard test lists them in CHAT_LINK)
+PASS  object access: the conversation comes from the signed token, never from the client
+PASS  link: HMAC-SHA256 with constant-time compare; canonical spelling; 7-day expiry
+PASS  rate limiting: 8 messages a minute per conversation, atomic in Redis
+PASS  logs: failure log carries the conversation id only; access log has no fragment or header
+PASS  errors: 404 for every bad link, 410 for an expired one, generic envelope
+PASS  web: no dangerouslySetInnerHTML (messages render as text); no-referrer, noindex, DENY on /chat
+PASS  dependencies: none added; lockfiles unchanged
+N/A   webhooks, outbound user-supplied URLs, uploads, multi-tenancy, cookies (no cookie on the chat)
+Needs a human decision:
+  - A forwarded link opens that chat until it expires; no single link can be revoked.
+  - No CSP on the pages until Phase 13; no per-IP limit on reads until Phase 14.
+  - Is 7 days the right link lifetime for the pilot?
+```
+
+### Open items
+
+- Sending the link by SMS or WhatsApp: out of scope for the pilot (`docs/01`).
+- Phase 9: the desk's replies in the chat and a "copy link" button; every takeover holds
+  the conversation lock.
+- CSP for the pages: Phase 13. Per-IP read limits and API request-size limits: Phase 14
+  (reverse proxy).
+- Typing dots, the failed-send state and narrow phones checked in a real browser
+  (Playwright, Phase 13).
+- Native Hindi and Tamil review of the chat page's text, with the templates.
+- Still open from earlier phases: Q1 to Q5, live LLM (no key), Docker unverified.

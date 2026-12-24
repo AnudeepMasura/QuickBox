@@ -147,11 +147,11 @@ hash unrecognisable, and opted-out customers would be messaged again.
 | Constraint naming convention (`ix_/uq_/ck_/fk_/pk_`) | database-generated names | Alembic can only alter a constraint it can name; tests assert on the names. |
 | All timestamps `timestamptz` | `timestamp` | Re-attempt windows are IST while the TMS speaks UTC; naive times cause wrong-day bookings (K6). |
 | Repositories never commit | commit inside repository methods | The caller decides the unit of work (e.g. close case + record action + suppress, all or nothing). |
+| Chat links derived from the conversation id (HMAC), not stored | a token column per conversation | Nothing to store or leak, and the link can be shown again; expiry comes from `conversations.created_at` (`docs/09-customer-chat.md`). |
 | Integration tests in a throwaway schema per run | separate test database | The `rescueflow` role can't create databases; a schema gives the same isolation and is dropped afterwards. |
 
 ## Deferred (added when the first consumer needs it)
 
-- Per-conversation chat access token (Phase 8: the customer's chat link).
 - Per-call LLM usage records. Phase 6 keeps running totals per conversation (`llm_calls`
   and token counts), which is enough for cost per rescue (R-33/Q4).
 - Case event/audit timeline (Phase 9 dashboard).

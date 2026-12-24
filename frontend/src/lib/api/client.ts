@@ -26,11 +26,18 @@ export class ApiError extends Error {
 
 export interface ApiResponse {
   status: number;
+  /** null when the response had no body (a 202 or 204, say). */
   body: unknown;
+  headers: Headers;
+}
+
+export interface RequestOptions {
+  headers?: Record<string, string>;
 }
 
 export interface ApiClient {
-  get(path: string): Promise<ApiResponse>;
+  get(path: string, options?: RequestOptions): Promise<ApiResponse>;
+  post(path: string, body: unknown, options?: RequestOptions): Promise<ApiResponse>;
 }
 
 export interface ApiClientOptions {
@@ -47,39 +54,53 @@ export function createApiClient({
 }: ApiClientOptions): ApiClient {
   const root = baseUrl.replace(/\/+$/, "");
 
-  return {
-    async get(path) {
-      // The signal also covers reading the body, not just the response headers.
-      const signal = AbortSignal.timeout(timeoutMs);
-      let response: Response;
-      try {
-        response = await fetchImpl(`${root}${path}`, {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          cache: "no-store",
-          signal,
-        });
-      } catch (error) {
-        if (signal.aborted) {
-          throw new ApiError("timeout", `GET ${path} timed out after ${timeoutMs}ms`, undefined, {
-            cause: error,
-          });
-        }
-        throw new ApiError("network", `GET ${path} could not reach the backend`, undefined, {
+  async function send(
+    method: "GET" | "POST",
+    path: string,
+    body: unknown,
+    options: RequestOptions = {},
+  ): Promise<ApiResponse> {
+    // The signal also covers reading the body, not just the response headers.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const headers: Record<string, string> = { ...options.headers, Accept: "application/json" };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    let response: Response;
+    try {
+      response = await fetchImpl(`${root}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+        signal,
+      });
+    } catch (error) {
+      if (signal.aborted) {
+        throw new ApiError("timeout", `${method} ${path} timed out after ${timeoutMs}ms`, undefined, {
           cause: error,
         });
       }
+      throw new ApiError("network", `${method} ${path} could not reach the backend`, undefined, {
+        cause: error,
+      });
+    }
 
-      let body: unknown;
-      try {
-        body = await response.json();
-      } catch (error) {
-        const kind: ApiErrorKind = signal.aborted ? "timeout" : "invalid_json";
-        throw new ApiError(kind, `GET ${path} returned a non-JSON body`, response.status, {
-          cause: error,
-        });
-      }
-      return { status: response.status, body };
-    },
+    let parsed: unknown;
+    try {
+      const text = await response.text();
+      parsed = text === "" ? null : JSON.parse(text);
+    } catch (error) {
+      const kind: ApiErrorKind = signal.aborted ? "timeout" : "invalid_json";
+      throw new ApiError(kind, `${method} ${path} returned a non-JSON body`, response.status, {
+        cause: error,
+      });
+    }
+    return { status: response.status, body: parsed, headers: response.headers };
+  }
+
+  return {
+    get: (path, options) => send("GET", path, undefined, options),
+    post: (path, body, options) => send("POST", path, body, options),
   };
 }

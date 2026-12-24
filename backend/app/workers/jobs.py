@@ -4,16 +4,14 @@ from datetime import timedelta
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.agents.understanding import UnderstandingAgent
 from app.core.config import Settings
 from app.integrations.llm import LlmClient
 from app.integrations.tms.client import TmsClient
-from app.services.conversation import ConversationService
+from app.services.conversation_factory import build_conversation_service
 from app.services.ndr_feed import NdrFeedPoller
 from app.services.ndr_ingestion import NdrIngestionService
 from app.services.no_reply import NoReplyService
 from app.services.outreach import OutreachService
-from app.services.tms_writes import TmsWriteService
 from app.workers.runner import PeriodicJob
 
 SECONDS_PER_MINUTE = 60
@@ -46,14 +44,8 @@ def build_jobs(
         remind_after=timedelta(minutes=settings.no_reply_reminder_after_minutes),
         hand_off_after=timedelta(minutes=settings.no_reply_hand_off_after_minutes),
     )
-    conversations = ConversationService(
-        sessions,
-        agent=UnderstandingAgent(llm),
-        tms=tms,
-        writes=TmsWriteService(sessions, tms, lock_engine=engine),
-        lock_engine=engine,
-        ops_contact=settings.ops_contact,
-        llm_call_limit=settings.llm_max_calls_per_conversation,
+    conversations = build_conversation_service(
+        settings, sessions=sessions, engine=engine, tms=tms, llm=llm
     )
     return [
         PeriodicJob("ndr-feed", settings.ndr_poll_interval_seconds, feed.tick),

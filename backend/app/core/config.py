@@ -26,6 +26,8 @@ TMS_DOCUMENTED_REQUESTS_PER_MINUTE = 30
 
 # A stolen token stays useful until it expires: never longer than a week.
 MAX_OPS_SESSION_HOURS = 24 * 7
+# A forwarded or leaked chat link reads the conversation until it expires.
+MAX_CHAT_LINK_DAYS = 30
 
 AppEnv = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -104,6 +106,14 @@ class Settings(BaseSettings):
     # Failed sign-ins per username before it is locked for the lockout window.
     login_max_failures: int = Field(default=5, ge=1)
     login_lockout_minutes: int = Field(default=15, ge=1)
+
+    # Customer chat (Phase 8). A case is settled within days; a link that outlives
+    # that only widens what a forwarded link can read (docs/09-customer-chat.md).
+    chat_link_ttl_days: int = Field(default=7, ge=1, le=MAX_CHAT_LINK_DAYS)
+    # Per conversation. A person types a few lines a minute; 8 leaves room for an
+    # address sent line by line, while a script cannot spend the shared TMS budget
+    # (pincode checks) or the LLM.
+    chat_max_messages_per_minute: int = Field(default=8, ge=1)
 
     # Evaluator endpoints expose internal state; opt-in only (Phase 10).
     enable_eval_endpoints: bool = False

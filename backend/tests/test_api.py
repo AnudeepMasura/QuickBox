@@ -9,6 +9,7 @@ from app import SERVICE_NAME, __version__
 from app.api.deps import get_health_service
 from app.core.config import Settings
 from app.main import create_app
+from app.services.conversation import ConversationService
 from app.services.health import HealthCheck, HealthService
 
 FRONTEND_ORIGIN = "http://localhost:3000"
@@ -222,3 +223,22 @@ def test_api_docs_disabled_in_production(make_settings: Callable[..., Settings])
     with TestClient(app) as client:
         assert client.get("/docs").status_code == 404
         assert client.get("/openapi.json").status_code == 404
+
+
+def test_with_a_tms_key_the_api_answers_chat_messages_itself(
+    make_settings: Callable[..., Settings],
+) -> None:
+    app = create_app(make_settings(tms_api_key="test-tms-api-key"))
+
+    with TestClient(app):
+        assert isinstance(app.state.conversations, ConversationService)
+
+
+def test_without_a_tms_key_the_api_still_starts_and_chat_waits_for_the_worker(
+    make_settings: Callable[..., Settings],
+) -> None:
+    app = create_app(make_settings())
+
+    with TestClient(app) as client:
+        assert app.state.conversations is None
+        assert client.get("/health").status_code == 200

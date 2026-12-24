@@ -38,7 +38,8 @@ rescueflow-ai/
 │   │   ├── services/        business logic: tms_writes (TMS write executor), ndr_feed +
 │   │   │                    ndr_ingestion (polling), outreach (+ templates), no_reply,
 │   │   │                    conversation (customer message → reply + write),
-│   │   │                    bot_messages (the one send path), ops_auth + login_throttle
+│   │   │                    bot_messages (the one send path), ops_auth + login_throttle,
+│   │   │                    customer_chat + chat_rate_limit (the customer chat)
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
@@ -47,13 +48,15 @@ rescueflow-ai/
 │   │   ├── agents/          LangGraph: understanding (rules → redact → LLM), prompts
 │   │   ├── workflows/       state, pure policy, replies (docs/07-conversation-workflows.md)
 │   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call),
-│   │   │                    promises.py (K4 check), passwords.py (argon2id)
-│   │   ├── cli/             operator commands: `python -m app.cli.create_ops_user`
+│   │   │                    promises.py (K4 check), passwords.py (argon2id),
+│   │   │                    chat_links.py (signed customer chat links)
+│   │   ├── cli/             operator commands: create_ops_user, chat_link
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
 │   ├── evals/               offline rule scorer: `uv run python -m evals.rules <jsonl>`
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
-├── frontend/                Next.js app (src/app, src/components, src/lib)
+├── frontend/                Next.js app: src/app/(ops) internal pages, src/app/chat the
+│                            customer chat, src/app/api/chat its route handlers
 ├── data/                    local-only datasets (raw/ is git-ignored)
 ├── docs/                    long-lived documentation
 ├── evals/                   evaluation harness (Phase 11)
@@ -76,6 +79,7 @@ uv run alembic revision --autogenerate -m "what changed"   # after a model chang
 uv run uvicorn app.main:create_app --factory --reload --port 8000
 uv run python -m app.workers                               # background worker (needs TMS_API_KEY)
 uv run python -m app.cli.create_ops_user --username <name> --role desk   # or ops_head; prompts
+uv run python -m app.cli.chat_link --awb <AWB>                            # a customer chat link
 
 # Frontend (from frontend/)
 npm install
@@ -166,10 +170,10 @@ bash scripts/check-sensitive-files.sh
   constants in `app/agents/prompts.py`: change the text, bump the version. Test with
   `tests/llm_fakes.py` (records every prompt: assert no PII in it); never log a prompt,
   an answer or an SDK error message. LangSmith tracing stays off (Settings refuses it).
-- **Conversations:** customer messages go only through `ConversationService`
-  (per-conversation advisory lock, `LockNamespace.CONVERSATION`; handled once, in id
-  order). The policy (`app/workflows/policy.py`) stays pure: no I/O, `now` passed in,
-  so every rule is a unit test. A write is recorded (stage `submitting`, intent
+- **Conversations:** customer messages are stored by the chat and handled only by
+  `ConversationService` (per-conversation advisory lock, `LockNamespace.CONVERSATION`;
+  handled once, in id order). The policy (`app/workflows/policy.py`) stays pure: no I/O,
+  `now` passed in, so every rule is a unit test. A write is recorded (stage `submitting`, intent
   `msg-<id>`) and committed **before** it is sent; `recover()` resends the same intent.
   Every reply checks the opt-out list and the handler first; the desk's conversations
   and closed cases only honour STOP. A bot decision is re-checked under the row lock
@@ -181,11 +185,17 @@ bash scripts/check-sensitive-files.sh
   (`app/services/bot_messages.py`: opt-out list + promise check; `tests/test_promises.py`
   fails on any other path). A `Decision` that writes carries no reply, except STOP.
 - **Ops auth:** every route depends on `current_ops_user` (or `Depends(require_role(...))`)
-  unless it is on the public list in `tests/test_route_guards.py`. Session tokens are
-  opaque and stored only as SHA-256; passwords are argon2id (`app/security/passwords.py`),
+  unless it is on the public or chat-link list in `tests/test_route_guards.py`. Session
+  tokens are opaque and stored only as SHA-256; passwords are argon2id (`app/security/passwords.py`),
   hashed in a worker thread behind the app's hash limiter. Role and `is_active` are read
   from the DB on every request. Accounts come only from `app.cli.create_ops_user`: no
   default users, never a password as a command-line argument. Threat model: `docs/08-security.md`.
+- **Customer chat** (`docs/09-customer-chat.md`): routes under `/api/v1/chat` depend on
+  `open_chat` (the signed link in `X-Chat-Token`, checked before the body; anything wrong is
+  a 404) and are listed in `CHAT_LINK` in `tests/test_route_guards.py`. The token never goes
+  in a path, a query or a log. The customer sees CUSTOMER, BOT and DESK messages only,
+  never SYSTEM notes. Messages are rate-limited per conversation (`ChatRateLimit`); the API
+  answers them in a background task, and `recover()` is the safety net.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
@@ -196,6 +206,10 @@ bash scripts/check-sensitive-files.sh
   browser, so never prefix a secret with it.
 - All backend calls go through `src/lib/api/client.ts`; validate response shapes
   before trusting them.
+- Internal pages live in the `src/app/(ops)` route group (RescueFlow header and footer).
+  The customer chat (`src/app/chat`) shows Dellivery only, never internal branding.
+  The customer's browser reaches the backend only through Route Handlers
+  (`src/app/api/chat`); its link token stays in the URL fragment and the `X-Chat-Token` header.
 - Next.js 16 differs from older versions: check `frontend/node_modules/next/dist/docs/`
   before using an API you're unsure about.
 

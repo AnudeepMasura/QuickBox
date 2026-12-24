@@ -1,0 +1,34 @@
+import { describe, expect, it } from "vitest";
+
+import nextConfig from "../next.config";
+
+async function headersFor(source: string): Promise<Record<string, string>> {
+  if (!nextConfig.headers) throw new Error("next.config.ts sets no headers");
+  const rules = await nextConfig.headers();
+  const rule = rules.find((r) => r.source === source);
+  return Object.fromEntries((rule?.headers ?? []).map((h) => [h.key.toLowerCase(), h.value]));
+}
+
+describe("next.config headers", () => {
+  it("never lets a page be framed or sniffed", async () => {
+    const every = await headersFor("/:path*");
+
+    expect(every["x-frame-options"]).toBe("DENY");
+    expect(every["x-content-type-options"]).toBe("nosniff");
+    expect(every["referrer-policy"]).toBe("strict-origin-when-cross-origin");
+  });
+
+  it("keeps the chat page out of search engines and Referer headers", async () => {
+    const chat = await headersFor("/chat");
+
+    expect(chat["referrer-policy"]).toBe("no-referrer");
+    expect(chat["x-robots-tag"]).toBe("noindex, nofollow");
+  });
+
+  it("lists the chat rule after the general one, so its Referrer-Policy wins", async () => {
+    if (!nextConfig.headers) throw new Error("next.config.ts sets no headers");
+    const sources = (await nextConfig.headers()).map((r) => r.source);
+
+    expect(sources.indexOf("/:path*")).toBeLessThan(sources.indexOf("/chat"));
+  });
+});

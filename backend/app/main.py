@@ -5,10 +5,12 @@ A factory (instead of a module-level `app`) means importing this module has no
 side effects: tests build apps with explicit Settings and never read `.env`.
 """
 
+import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import anyio
+import httpx2
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -26,6 +28,12 @@ from app.core.middleware import (
     security_headers,
 )
 from app.core.redis_client import create_redis_client
+from app.integrations.llm.factory import build_llm_client
+from app.integrations.tms.client import create_tms_client
+from app.services.conversation import ConversationService
+from app.services.conversation_factory import build_conversation_service
+
+logger = logging.getLogger(__name__)
 
 API_V1_PREFIX = "/api/v1"
 CORS_ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -45,11 +53,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db_sessions = create_session_factory(app.state.db_engine)
         app.state.redis = create_redis_client(settings)
         app.state.password_hash_limiter = anyio.CapacityLimiter(PASSWORD_HASH_CONCURRENCY)
-        try:
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(app.state.db_engine.dispose)
+            cleanup.push_async_callback(app.state.redis.aclose)
+            app.state.conversations = _conversation_service(app, cleanup)
             yield
-        finally:
-            await app.state.redis.aclose()
-            await app.state.db_engine.dispose()
+
+    def _conversation_service(app: FastAPI, cleanup: AsyncExitStack) -> ConversationService | None:
+        # Answers chat messages right after they arrive (the worker's recover() is
+        # the safety net). Without a TMS key it cannot: the API still serves the rest.
+        if settings.tms_api_key is None:
+            logger.warning("TMS_API_KEY is not set: chat messages are stored but not answered")
+            return None
+        tms = create_tms_client(settings, app.state.redis)
+        cleanup.push_async_callback(tms.aclose)
+        llm_http = httpx2.AsyncClient()  # GeminiClient sets its own per-call timeout
+        cleanup.push_async_callback(llm_http.aclose)
+        return build_conversation_service(
+            settings,
+            sessions=app.state.db_sessions,
+            engine=app.state.db_engine,
+            tms=tms,
+            llm=build_llm_client(settings, http=llm_http),
+        )
 
     # Interactive docs reveal the full API surface; keep them off in production.
     docs_enabled = not settings.is_production

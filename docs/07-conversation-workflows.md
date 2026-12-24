@@ -13,6 +13,7 @@ One customer message in; the bot's reply, and at most one TMS write, out. The ag
 | Service | `app/services/conversation.py` | `ConversationService`: locks, reads state, calls the agent, applies the decision, sends writes |
 | Silence | `app/services/no_reply.py` | One reminder per conversation, then the desk (R-04) |
 | Recovery | `app/workers/jobs.py` | Worker job `conversation-recovery`, every 60 s |
+| Chat | `app/services/customer_chat.py`, `app/api/v1/chat.py` | Stores the customer's message, then the API runs `drain()` in the background (`docs/09-customer-chat.md`) |
 
 The policy is pure, so every rule is a fast unit test (`tests/test_workflow_policy.py`).
 The service does the I/O and is tested against Postgres and the fake TMS
@@ -85,7 +86,8 @@ answers, they hear nothing more. A failed opt-out write leaves a note for the de
 
 ## Concurrency
 
-- Each message is stored first, then handled under a **per-conversation advisory lock**
+- Each message is stored first (by the chat API, `CustomerChatService.send()`), then
+  handled under a **per-conversation advisory lock**
   (`LockNamespace.CONVERSATION`). Messages are handled one at a time, oldest first
   (`last_handled_message_id`). Two messages typed fast never race.
 - The lock is a try-lock: if another process holds it, that process handles the new message too.
@@ -149,8 +151,6 @@ The ops contact (`OPS_CONTACT`) is a placeholder until Q5 is answered.
 
 ## Not in this phase
 
-- The HTTP endpoint that receives customer messages (Phase 8, customer chat).
-  `ConversationService.receive()` is ready for it.
 - The desk's takeover and reply screens (Phase 9). **A takeover must hold the
   conversation lock**: writes are sent under it. If one ever forgets, the reply after a
   write still sees the desk and stays quiet (tested), but the write itself goes out.

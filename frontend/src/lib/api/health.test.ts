@@ -24,8 +24,12 @@ const DEGRADED_REPORT = {
   },
 };
 
-function clientReturning(response: ApiResponse): ApiClient {
-  return { get: async () => response };
+async function neverPosts(): Promise<ApiResponse> {
+  throw new Error("the readiness check never posts");
+}
+
+function clientReturning(response: Omit<ApiResponse, "headers">): ApiClient {
+  return { get: async () => ({ ...response, headers: new Headers() }), post: neverPosts };
 }
 
 function clientThrowing(error: unknown): ApiClient {
@@ -33,6 +37,7 @@ function clientThrowing(error: unknown): ApiClient {
     get: async () => {
       throw error;
     },
+    post: neverPosts,
   };
 }
 

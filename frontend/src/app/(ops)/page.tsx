@@ -4,7 +4,8 @@ import { SystemStatus } from "@/components/status/system-status";
 import { SystemStatusSkeleton } from "@/components/status/system-status-skeleton";
 
 // Temporary Phase 0 homepage: proves the frontend runs and can reach the backend.
-// The operations dashboard (Phase 9) and customer chat (Phase 8) replace it.
+// The operations dashboard (Phase 9) replaces it. Customers never see it: their
+// chat lives at /chat, outside this route group.
 export default function HomePage() {
   return (
     <div className="flex flex-col gap-10">
