@@ -32,7 +32,7 @@ const COPY: Record<ChatLanguage, ChatCopy> = {
   en: {
     aboutOrder: (brand) => `About your ${brand} order`,
     statusBot: "Our assistant replies here",
-    statusDesk: "A person from our team is replying",
+    statusDesk: "Our team will reply here",
     statusClosed: "This chat has ended",
     deskName: "Dellivery support",
     placeholder: "Type a message",
@@ -53,7 +53,7 @@ const COPY: Record<ChatLanguage, ChatCopy> = {
   hi: {
     aboutOrder: (brand) => `आपके ${brand} ऑर्डर के बारे में`,
     statusBot: "हमारा सहायक यहाँ जवाब देता है",
-    statusDesk: "हमारी टीम का एक सदस्य जवाब दे रहा है",
+    statusDesk: "हमारी टीम यहाँ जवाब देगी",
     statusClosed: "यह चैट समाप्त हो गई है",
     deskName: "Dellivery सहायता",
     placeholder: "संदेश लिखें",
@@ -74,7 +74,7 @@ const COPY: Record<ChatLanguage, ChatCopy> = {
   hinglish: {
     aboutOrder: (brand) => `Aapke ${brand} order ke baare mein`,
     statusBot: "Hamara assistant yahan jawab deta hai",
-    statusDesk: "Hamari team ka ek member jawab de raha hai",
+    statusDesk: "Hamari team yahan jawab degi",
     statusClosed: "Yeh chat khatam ho gayi hai",
     deskName: "Dellivery support",
     placeholder: "Message likhiye",
@@ -95,7 +95,7 @@ const COPY: Record<ChatLanguage, ChatCopy> = {
   ta: {
     aboutOrder: (brand) => `உங்கள் ${brand} ஆர்டர் பற்றி`,
     statusBot: "எங்கள் உதவியாளர் இங்கே பதில் அளிக்கும்",
-    statusDesk: "எங்கள் குழுவைச் சேர்ந்த ஒருவர் பதில் அளிக்கிறார்",
+    statusDesk: "எங்கள் குழு இங்கே பதில் அளிக்கும்",
     statusClosed: "இந்த உரையாடல் முடிந்தது",
     deskName: "Dellivery உதவி",
     placeholder: "செய்தியை எழுதுங்கள்",

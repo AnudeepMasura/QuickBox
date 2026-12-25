@@ -1802,6 +1802,37 @@ Started 2026-12-25 after approval ("go"), with Phase 10 still waiting for Q1.
   points to sandbox shipments for a write-back that succeeds. Found by reading the code and
   the TMS docs, not by running it.
 
+### Demo dry run (2026-12-25, after approval: "go")
+
+The README's demo script, on the native setup (API on 8001, the standalone frontend on
+3000), in Chrome: a phone-sized window for the customer, a laptop-sized one for the desk.
+
+| Step (observed) | Result |
+|---|---|
+| Demo data, 3 cases (EN, HI, TA) | ✅ created and opened; removed afterwards |
+| Customer (EN): pay online → read-back → yes | ✅ read-back in 4.0 s; the TMS refused the demo AWB (`NOT_FOUND`), the customer got the hand-off reply in 1.4 s, the desk a note |
+| Customer (TA): STOP | ✅ the Tamil confirmation in 4.0 s; case closed as STOP |
+| Desk: sign in, find by AWB, take over, reply | ✅ 1.2 s and 0.3 s; the Hindi customer saw the reply, labelled as the desk |
+| Ops head: numbers | ✅ shown |
+| **A real rescue** on one leftover sandbox conversation (English, opener stage): "please deliver on monday evening", then "yes" | ✅ read-back in 4.2 s; the TMS sandbox accepted the re-attempt, the booked reply came 1.4 s after the yes; the case is closed `reattempt_booked`, the write `succeeded`; the numbers show 1 rescued |
+| Browser console and page errors | ✅ none on any page |
+
+Screens were checked by eye; nothing with a sandbox customer's name was saved or printed
+(the full list screenshot was deleted, the live rescue took none).
+
+Found:
+
+- **The headline numbers need fresh data.** The development database holds 2,000 sandbox
+  conversations from the Phase 4 live run, still with the bot (the worker has not run
+  since). The median time to rescue for the one rescued showed 7 d 8 h, because its failed
+  attempt is old; the cost stays unknown until LLM prices are set. Starting the worker
+  against this database would hand all 2,000 to the desk within the hour. Recorded in the
+  README ("Before the demo"); a clean database and a fresh sandbox tenant are the user's call.
+- **The customer's status line overstated the desk:** after a hand-off it said "A person
+  from our team is replying" while nobody held the conversation yet. Now "Our team will
+  reply here" in all four languages (true while waiting and while held). New Hindi, Hinglish
+  and Tamil wording, so it joins the native-speaker review.
+
 ### Open items
 
 - **Docker and CI never run.** Decision (user, 2026-12-25): Docker will not be installed

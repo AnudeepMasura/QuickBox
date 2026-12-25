@@ -258,6 +258,23 @@ goes to the desk with a note. A STOP's TMS opt-out call is refused the same way;
 opt-out list still holds, and the desk gets a note. To show a write-back that succeeds,
 run the worker so it pulls shipments from the sandbox feed and open one of those instead.
 
+**Before the demo** (from a dry run on 25 December, native setup, Chrome):
+
+- The steps above worked end to end with no browser error; every reply came in 0.3–4 s.
+  A real rescue through the chat on a sandbox shipment ("please deliver on monday
+  evening", then "yes") booked the re-attempt in the TMS sandbox in 1.4 s and closed the
+  case as rescued.
+- The development database holds about 2,000 sandbox conversations from earlier live
+  runs. They fill the desk's Bot tab and the numbers, and the median time to rescue shows
+  days, because their failed attempts are old. **Don't start the worker against this
+  database on demo day:** its no-reply sweep would move them all to Waiting within the
+  hour. For a clean story, start from an empty database and a fresh sandbox tenant
+  (your decision: a new TMS key, and the development data cleared).
+- Set `LLM_INR_PER_MILLION_INPUT_TOKENS` and `LLM_INR_PER_MILLION_OUTPUT_TOKENS` to show
+  the ₹10 ruler. With no LLM key the agent makes no LLM calls, so the cost per rescue is ₹0.
+- For the rescue, pick an English conversation from the Bot tab, print its link with
+  `chat_link --awb <AWB>`, and ask for a day from today to 3 days ahead (not Sunday).
+
 ## Limitations
 
 - **No SMS or WhatsApp channel** in the pilot: customers reach the chat by a signed link.
