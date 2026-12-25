@@ -39,7 +39,8 @@ rescueflow-ai/
 │   │   │                    ndr_ingestion (polling), outreach (+ templates), no_reply,
 │   │   │                    conversation (customer message → reply + write),
 │   │   │                    bot_messages (the one send path), ops_auth + login_throttle,
-│   │   │                    customer_chat + chat_rate_limit (the customer chat)
+│   │   │                    customer_chat + chat_rate_limit (the customer chat),
+│   │   │                    desk (ops desk actions), ops_metrics (the ops head's numbers)
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
@@ -50,12 +51,13 @@ rescueflow-ai/
 │   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call),
 │   │   │                    promises.py (K4 check), passwords.py (argon2id),
 │   │   │                    chat_links.py (signed customer chat links)
-│   │   ├── cli/             operator commands: create_ops_user, chat_link
+│   │   ├── cli/             operator commands: create_ops_user, manage_ops_user, chat_link
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
 │   ├── evals/               offline rule scorer: `uv run python -m evals.rules <jsonl>`
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
-├── frontend/                Next.js app: src/app/(ops) internal pages, src/app/chat the
+├── frontend/                Next.js app: src/app/(ops) internal status page, src/app/(desk)
+│                            the ops desk (/login, /desk, /metrics; lib/ops), src/app/chat the
 │                            customer chat, src/app/api/chat its route handlers
 ├── data/                    local-only datasets (raw/ is git-ignored)
 ├── docs/                    long-lived documentation
@@ -79,6 +81,7 @@ uv run alembic revision --autogenerate -m "what changed"   # after a model chang
 uv run uvicorn app.main:create_app --factory --reload --port 8000
 uv run python -m app.workers                               # background worker (needs TMS_API_KEY)
 uv run python -m app.cli.create_ops_user --username <name> --role desk   # or ops_head; prompts
+uv run python -m app.cli.manage_ops_user deactivate|activate|reset-password --username <name>
 uv run python -m app.cli.chat_link --awb <AWB>                            # a customer chat link
 
 # Frontend (from frontend/)
@@ -196,6 +199,15 @@ bash scripts/check-sensitive-files.sh
   in a path, a query or a log. The customer sees CUSTOMER, BOT and DESK messages only,
   never SYSTEM notes. Messages are rate-limited per conversation (`ChatRateLimit`); the API
   answers them in a background task, and `recover()` is the safety net.
+- **Ops desk** (`docs/10-ops-dashboard.md`): desk actions live in `DeskService` and each one
+  holds the conversation lock (try-lock; busy = `409 conversation_busy`) plus a row lock.
+  Only the holder replies or closes; a reply checks the opt-out list; **desk messages are
+  stored only by `DeskService.reply()`** (`tests/test_desk_send_path.py`). Every desk action
+  adds a SYSTEM note with `author_id` (the audit trail). A desk close is `closed_by_desk`,
+  never a rescue. Abuse cases (`ended_politely`) sit on the queue until picked up and stay
+  closed. After a desk action the route drains waiting customer messages
+  (`answer_in_background`). Rescued = `RESCUE_OUTCOMES` in `ops_metrics.py`; with no LLM
+  prices the cost is `None`, never 0.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
@@ -207,6 +219,12 @@ bash scripts/check-sensitive-files.sh
 - All backend calls go through `src/lib/api/client.ts`; validate response shapes
   before trusting them.
 - Internal pages live in the `src/app/(ops)` route group (RescueFlow header and footer).
+  The ops desk is the `src/app/(desk)` route group: Server Components read the session from
+  the `httpOnly` cookie (`src/lib/ops/server.ts`) and call the API with a bearer token
+  (`src/lib/ops/backend.ts`, answers validated in `types.ts`); every change is a Server
+  Action in `(desk)/actions.ts`. The token never reaches client code. Decision logic stays
+  in tested functions in `src/lib/ops/` (`deskState`, `actionResult`, metrics rows), and a
+  `switch` on `DeskState` ends with `unhandledState()` so a new state fails the typecheck.
   The customer chat (`src/app/chat`) shows Dellivery only, never internal branding.
   The customer's browser reaches the backend only through Route Handlers
   (`src/app/api/chat`); its link token stays in the URL fragment and the `X-Chat-Token` header.

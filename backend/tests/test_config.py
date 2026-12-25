@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -310,3 +311,41 @@ def test_customer_chat_settings_reject_nonsense(
 ) -> None:
     with pytest.raises(ValidationError):
         make_settings(**{field: value})
+
+
+def test_llm_prices_are_unset_by_default(make_settings: Callable[..., Settings]) -> None:
+    # No made-up price: without one the dashboard shows tokens, not rupees.
+    settings = make_settings()
+
+    assert settings.llm_inr_per_million_input_tokens is None
+    assert settings.llm_inr_per_million_output_tokens is None
+
+
+def test_llm_prices_keep_their_exact_value(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings(
+        llm_inr_per_million_input_tokens="25.5", llm_inr_per_million_output_tokens="212.75"
+    )
+
+    assert settings.llm_inr_per_million_input_tokens == Decimal("25.5")
+    assert settings.llm_inr_per_million_output_tokens == Decimal("212.75")
+
+
+@pytest.mark.parametrize(
+    "field", ["llm_inr_per_million_input_tokens", "llm_inr_per_million_output_tokens"]
+)
+def test_llm_prices_cannot_be_negative(make_settings: Callable[..., Settings], field: str) -> None:
+    # Both set, so the pair rule is satisfied: only the sign can be the problem.
+    prices = {"llm_inr_per_million_input_tokens": "10", "llm_inr_per_million_output_tokens": "10"}
+    with pytest.raises(ValidationError, match="greater than or equal to 0"):
+        make_settings(**{**prices, field: "-1"})
+
+
+@pytest.mark.parametrize(
+    "field", ["llm_inr_per_million_input_tokens", "llm_inr_per_million_output_tokens"]
+)
+def test_one_llm_price_without_the_other_is_a_mistake(
+    make_settings: Callable[..., Settings], field: str
+) -> None:
+    # The cost would silently stay unknown; say so at start-up instead.
+    with pytest.raises(ValidationError, match="both"):
+        make_settings(**{field: "10"})

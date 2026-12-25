@@ -20,6 +20,8 @@ Next.js 16 · TypeScript · Tailwind v4 · shadcn/ui ┃ FastAPI · Pydantic v2 
 |---|---|
 | Frontend | http://localhost:3000 |
 | Customer chat (needs a link, see below) | http://localhost:3000/chat#&lt;token&gt; |
+| Ops desk (sign in with an ops user) | http://localhost:3000/login, then /desk |
+| Ops head's numbers | http://localhost:3000/metrics |
 | Backend liveness | http://localhost:8000/health |
 | Backend readiness (checks Postgres + Redis) | http://localhost:8000/api/v1/health |
 | API docs (non-production only) | http://localhost:8000/docs |
@@ -94,7 +96,14 @@ passed as an argument:
 
 ```bash
 uv run python -m app.cli.create_ops_user --username asha --role desk       # or ops_head
+uv run python -m app.cli.manage_ops_user deactivate --username asha        # ends every session
+uv run python -m app.cli.manage_ops_user activate --username asha
+uv run python -m app.cli.manage_ops_user reset-password --username asha    # ends every session
 ```
+
+The desk signs in at http://localhost:3000/login. The session lives in an `httpOnly`
+cookie; set `APP_ENV=staging` or `production` for the frontend too, so the cookie is
+sent over HTTPS only. Details: [docs/10-ops-dashboard.md](docs/10-ops-dashboard.md).
 
 The customer chat opens from a per-conversation link (there is no SMS or WhatsApp
 channel in the pilot). Print the link for a shipment's conversations, then open it in
@@ -161,6 +170,7 @@ Documented in [`.env.example`](.env.example) (root) and
 | `LLM_MODEL` | with a key | Gemini model id, e.g. `gemini-3.8-flash`; no default |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | no (10 / 2) | Per-call timeout and attempts (transient errors only) |
 | `LLM_MAX_CALLS_PER_CONVERSATION` | no (`8`) | LLM calls one conversation may use (K8); past it the rules decide alone |
+| `LLM_INR_PER_MILLION_INPUT_TOKENS` / `LLM_INR_PER_MILLION_OUTPUT_TOKENS` | no (unset) | LLM prices in rupees per million tokens, for cost per rescued shipment. Both or neither. Unset, the ops head sees the cost as unknown, not ₹0 |
 | `OPS_CONTACT` | no (placeholder) | Support channel offered when the bot ends a chat politely (R-22); never a personal number |
 | `OPS_SESSION_TTL_HOURS` | no (`12`) | Ops sign-in session length (max 168) |
 | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | no (`5` / `15`) | Failed sign-ins per username before a lockout, and its length |

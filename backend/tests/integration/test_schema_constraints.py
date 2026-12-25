@@ -17,11 +17,12 @@ from app.models import Conversation, Message, NdrCase, Suppression, TmsAction
 from app.models.enums import (
     CaseOutcome,
     CaseStatus,
+    ConversationHandler,
     MessageSender,
     TmsActionStatus,
     TmsActionType,
 )
-from tests.factories import make_case, synthetic_phone_hash
+from tests.factories import make_case, make_ops_user, synthetic_phone_hash
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -218,6 +219,75 @@ async def test_message_body_cannot_be_empty(db_session: AsyncSession) -> None:
         "ck_messages_body_not_empty",
         Message(conversation_id=conversation.id, sender=MessageSender.BOT, body=""),
     )
+
+
+async def test_the_database_accepts_a_case_closed_by_the_desk(db_session: AsyncSession) -> None:
+    case = await _saved_case(db_session)
+
+    await db_session.execute(
+        update(NdrCase)
+        .where(NdrCase.id == case.id)
+        .values(status=CaseStatus.CLOSED, outcome=CaseOutcome.CLOSED_BY_DESK, closed_at=CLOSED_AT)
+    )
+    await db_session.refresh(case)
+
+    assert case.outcome is CaseOutcome.CLOSED_BY_DESK
+
+
+async def test_only_a_desk_conversation_has_a_desk_user(db_session: AsyncSession) -> None:
+    case = await _saved_case(db_session)
+    user = make_ops_user()
+    await _add(db_session, user)
+
+    await _expect_violation(
+        db_session,
+        "ck_conversations_desk_user_only_for_desk",
+        Conversation(case_id=case.id, handler=ConversationHandler.BOT, desk_user_id=user.id),
+    )
+
+
+async def test_a_desk_message_names_its_author(db_session: AsyncSession) -> None:
+    case = await _saved_case(db_session)
+    conversation = Conversation(case_id=case.id)
+    await _add(db_session, conversation)
+
+    await _expect_violation(
+        db_session,
+        "ck_messages_desk_message_has_author",
+        Message(conversation_id=conversation.id, sender=MessageSender.DESK, body="Hello"),
+    )
+
+
+@pytest.mark.parametrize("sender", [MessageSender.CUSTOMER, MessageSender.BOT])
+async def test_customer_and_bot_messages_have_no_staff_author(
+    db_session: AsyncSession, sender: MessageSender
+) -> None:
+    case = await _saved_case(db_session)
+    user = make_ops_user()
+    conversation = Conversation(case_id=case.id)
+    await _add(db_session, user, conversation)
+
+    await _expect_violation(
+        db_session,
+        "ck_messages_author_only_for_staff",
+        Message(conversation_id=conversation.id, sender=sender, body="Hi", author_id=user.id),
+    )
+
+
+async def test_a_new_conversation_has_its_last_activity_time(db_session: AsyncSession) -> None:
+    case = await _saved_case(db_session)
+    # Raw SQL: the server default must fill it (the desk list sorts on it).
+    row = (
+        await db_session.execute(
+            text(
+                "INSERT INTO conversations (case_id) VALUES (:case_id) "
+                "RETURNING last_message_at = created_at"
+            ),
+            {"case_id": case.id},
+        )
+    ).one()
+
+    assert row[0] is True
 
 
 # ---------- tms_actions: the double-booking guard ----------

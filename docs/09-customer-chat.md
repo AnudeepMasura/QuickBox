@@ -3,7 +3,7 @@
 The customer's side of a rescue: a WhatsApp-style web page that opens from a link, in the
 customer's language (English, Hindi, Hinglish, Tamil). The pilot has no real WhatsApp or
 SMS channel (`docs/04` A1). A deployment would send the link with the first message; the
-pilot gets it from a CLI command (and, from Phase 9, from the desk).
+pilot gets it from a CLI command or from the desk's "Copy chat link" button (Phase 9).
 
 ## How a message travels
 
@@ -62,7 +62,7 @@ the ops routes, and checks that both answer 404 without a valid link).
 
 | Route | Answers |
 |---|---|
-| `GET /api/v1/chat/conversation` | `200 {language, brand, status, messages[]}`. `status` is `bot`, `desk` (a person took over) or `closed` (case closed, or the customer is on the opt-out list). `messages` holds the latest 200 customer, bot and desk messages, oldest first. Desk notes (SYSTEM) are never included. |
+| `GET /api/v1/chat/conversation` | `200 {language, brand, status, messages[]}`. `status` is `bot`, `desk` (a person took over) or `closed` (case closed, or the customer is on the opt-out list). `messages` holds the latest 200 customer, bot and desk messages, oldest first. Desk notes (SYSTEM) are never included. Desk replies (Phase 9) are labelled "Dellivery support" in the customer's language, never with the person's name. |
 | `POST /api/v1/chat/messages` `{"text": ...}` | `202` with no body. `422` for a blank text, more than 1,000 characters, a NUL character, a lone surrogate or an unknown field; the error never echoes the text. `429` + `Retry-After` past `CHAT_MAX_MESSAGES_PER_MINUTE` (default 8 per conversation, in Redis). |
 | Either, without a valid link | `404` (`not_found`); `410` (`gone`) once expired. The link is checked **before** the body: a stranger learns nothing about the request format. |
 
@@ -109,7 +109,6 @@ password.
 ## Not in this phase
 
 - Sending the link by SMS or WhatsApp (out of scope for the pilot; `docs/01`).
-- The desk's replies and the "copy link" button (Phase 9).
 - A Content-Security-Policy for the pages (needs nonces and dynamic rendering): Phase 13.
 - Native-speaker review of the page's Hindi and Tamil text, with the bot templates.
 - Request-size limits on the API itself: the reverse proxy, Phase 14.

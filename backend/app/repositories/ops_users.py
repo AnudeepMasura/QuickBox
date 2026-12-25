@@ -28,6 +28,11 @@ class OpsUserRepository:
             update(OpsUser).where(OpsUser.id == user_id).values(password_hash=password_hash)
         )
 
+    async def set_active(self, user_id: uuid.UUID, *, active: bool) -> None:
+        await self._session.execute(
+            update(OpsUser).where(OpsUser.id == user_id).values(is_active=active)
+        )
+
 
 class OpsSessionRepository:
     def __init__(self, session: AsyncSession) -> None:
@@ -52,6 +57,10 @@ class OpsSessionRepository:
 
     async def remove(self, token_hash: str) -> None:
         await self._session.execute(delete(OpsSession).where(OpsSession.token_hash == token_hash))
+
+    async def remove_all(self, user_id: uuid.UUID) -> None:
+        """Signs the user out of every browser."""
+        await self._session.execute(delete(OpsSession).where(OpsSession.user_id == user_id))
 
     async def remove_expired(self, user_id: uuid.UUID, *, now: datetime) -> None:
         await self._session.execute(

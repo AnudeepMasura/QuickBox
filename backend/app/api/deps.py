@@ -17,9 +17,11 @@ from app.security.chat_links import ChatLinkSigner
 from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
 from app.services.customer_chat import CustomerChatService
+from app.services.desk import DeskService
 from app.services.health import HealthService
 from app.services.login_throttle import LoginThrottle
 from app.services.ops_auth import OpsAuthService
+from app.services.ops_metrics import LlmPrices, OpsMetricsService
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -63,6 +65,23 @@ def get_customer_chat_service(request: Request) -> CustomerChatService:
     )
 
 
+def get_desk_service(request: Request) -> DeskService:
+    state = request.app.state
+    settings: Settings = state.settings
+    return DeskService(
+        state.db_sessions,
+        lock_engine=state.db_engine,
+        links=ChatLinkSigner(settings.secret_key),
+        frontend_url=str(settings.frontend_url),
+        link_ttl=timedelta(days=settings.chat_link_ttl_days),
+    )
+
+
+def get_ops_metrics_service(request: Request) -> OpsMetricsService:
+    state = request.app.state
+    return OpsMetricsService(state.db_sessions, prices=LlmPrices.from_settings(state.settings))
+
+
 def get_conversation_service(request: Request) -> ConversationService | None:
     """None when this process has no TMS key: messages then wait for the worker."""
     conversations: ConversationService | None = request.app.state.conversations
@@ -74,3 +93,5 @@ HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]
 OpsAuthServiceDep = Annotated[OpsAuthService, Depends(get_ops_auth_service)]
 CustomerChatServiceDep = Annotated[CustomerChatService, Depends(get_customer_chat_service)]
 ConversationServiceDep = Annotated[ConversationService | None, Depends(get_conversation_service)]
+DeskServiceDep = Annotated[DeskService, Depends(get_desk_service)]
+OpsMetricsServiceDep = Annotated[OpsMetricsService, Depends(get_ops_metrics_service)]

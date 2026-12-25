@@ -42,6 +42,9 @@ class CaseOutcome(StrEnum):
     OPTED_OUT = "opted_out"
     ENDED_POLITELY = "ended_politely"  # abuse: no write-back (R-22)
     SUPPRESSED = "suppressed"  # on the opt-out list when we would have messaged them
+    # A person on the desk finished it by hand (docs/10-ops-dashboard.md). Not counted as
+    # rescued: no write of ours proves the delivery was saved (Q3).
+    CLOSED_BY_DESK = "closed_by_desk"
 
 
 class ConversationHandler(StrEnum):

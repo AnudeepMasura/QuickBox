@@ -4,6 +4,8 @@
  * without checking it here first.
  */
 
+import { isIsoTime, isOneOf, isRecord } from "@/lib/validate";
+
 export const CHAT_LANGUAGES = ["en", "hi", "hinglish", "ta"] as const;
 export type ChatLanguage = (typeof CHAT_LANGUAGES)[number];
 
@@ -57,21 +59,12 @@ export function isChatToken(value: string): boolean {
   return CHAT_TOKEN.test(value);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isOneOf<T extends string>(options: readonly T[], value: unknown): value is T {
-  return typeof value === "string" && (options as readonly string[]).includes(value);
-}
-
 function isChatMessage(value: unknown): value is ChatMessage {
   return (
     isRecord(value) &&
     isOneOf(CHAT_SENDERS, value.sender) &&
     typeof value.body === "string" &&
-    typeof value.sent_at === "string" &&
-    !Number.isNaN(Date.parse(value.sent_at))
+    isIsoTime(value.sent_at)
   );
 }
 

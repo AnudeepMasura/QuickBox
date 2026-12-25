@@ -34,9 +34,12 @@ from app.services.ops_auth import (
     OpsAuthService,
     SignInRefusedError,
     SignInThrottledError,
+    UnknownOpsUserError,
     UsernameTakenError,
     WeakPasswordError,
     create_ops_user,
+    reset_ops_user_password,
+    set_ops_user_active,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -453,3 +456,61 @@ async def test_concurrent_wrong_guesses_cannot_pass_the_limit(
     refused = [r for r in results if isinstance(r, SignInRefusedError)]
     throttled = [r for r in results if isinstance(r, SignInThrottledError)]
     assert (len(refused), len(throttled)) == (MAX_FAILURES, attempts - MAX_FAILURES)
+
+
+# ---------- switching users off, resetting passwords (Phase 9) ----------
+
+
+async def test_switching_a_user_off_ends_every_session(world: World) -> None:
+    username = await world.user()
+    token = await world.token(username)
+
+    await set_ops_user_active(world.sessions, username=username, active=False)
+
+    assert (await world.me(token)).status_code == 401
+    assert await world.session_rows(username) == []
+    assert (await world.sign_in(username)).status_code == 401
+
+
+async def test_a_user_switched_back_on_can_sign_in_again(world: World) -> None:
+    username = await world.user()
+    await set_ops_user_active(world.sessions, username=username, active=False)
+
+    await set_ops_user_active(world.sessions, username=username.upper(), active=True)
+
+    assert (await world.sign_in(username)).status_code == 200
+
+
+async def test_a_new_password_ends_every_session_and_replaces_the_old_one(world: World) -> None:
+    username = await world.user()
+    token = await world.token(username)
+    new_password = secrets.token_urlsafe(18)
+
+    await reset_ops_user_password(world.sessions, username=username, password=new_password)
+
+    assert (await world.me(token)).status_code == 401
+    assert (await world.sign_in(username)).status_code == 401
+    assert (await world.sign_in(username, new_password)).status_code == 200
+
+
+async def test_a_weak_new_password_changes_nothing(world: World) -> None:
+    username = await world.user()
+    token = await world.token(username)
+
+    with pytest.raises(WeakPasswordError):
+        await reset_ops_user_password(
+            world.sessions,
+            username=username,
+            password=secrets.token_urlsafe(6),  # 8 characters
+        )
+
+    assert (await world.me(token)).status_code == 200
+
+
+async def test_an_unknown_user_cannot_be_changed(world: World) -> None:
+    with pytest.raises(UnknownOpsUserError):
+        await set_ops_user_active(world.sessions, username="nobody.here", active=False)
+    with pytest.raises(UnknownOpsUserError):
+        await reset_ops_user_password(
+            world.sessions, username="nobody.here", password=secrets.token_urlsafe(18)
+        )

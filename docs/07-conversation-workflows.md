@@ -97,9 +97,11 @@ answers, they hear nothing more. A failed opt-out write leaves a note for the de
   shipment, a desk takeover, a closed case. If any happened, the bot's decision is
   dropped (no state, reply or write); only STOP still counts.
 - Every TMS write is sent while the conversation lock is held (in `drain()` or
-  `recover()`). **Anything that takes a conversation from the bot (the Phase 9 desk
-  takeover) must take that lock too**, so it can never land between the last check and
-  the send.
+  `recover()`). **Anything that takes a conversation from the bot must take that lock
+  too**, so it can never land between the last check and the send. The desk's takeover,
+  reply and close do (`DeskService`, Phase 9): while the bot holds it the desk is told
+  to try again (`409 conversation_busy`), and a customer message that arrived meanwhile
+  is handled right after the desk action (`docs/10-ops-dashboard.md`).
 - A crash in the middle leaves a message unhandled or a stage at `submitting`.
   `recover()` picks both up: messages older than 2 minutes, every 60 seconds.
 
@@ -130,7 +132,7 @@ not count as the bot speaking.
 
 | Decision | Why |
 |---|---|
-| Abuse **closes** the case (`ended_politely`) instead of handing it off | Matches the gold `close_politely` label (20 cases: "no argument, offer ops contact, no write-back"). R-34 lists abuse among the desk queue, so the Phase 9 queue must list `ended_politely` cases too. |
+| Abuse **closes** the case (`ended_politely`) instead of handing it off | Matches the gold `close_politely` label (20 cases: "no argument, offer ops contact, no write-back"). R-34 lists abuse among the desk queue, so the desk queue lists `ended_politely` cases until someone picks one up (Phase 9); the case stays closed and takes no reply. |
 | STOP is honoured at the desk and after close, with one confirmation | Legal (R-20). One confirmation is what R-20 asks for; after it, nothing. |
 | Offered days exclude today | Today is bookable, but the courier already failed today; offering it is rarely useful. A customer who asks for today still gets it. |
 | No "Reply STOP to opt out" line in conversation replies | It sits in the opener and the reminder (Phase 4). Repeating it in every reply adds noise. |
@@ -149,8 +151,9 @@ script (R-02). The templates use the "we" voice and never trip the promise check
 with the same `reads_as_a_promise()` the send path runs). **They need review by native Hindi and Tamil speakers** before a pilot.
 The ops contact (`OPS_CONTACT`) is a placeholder until Q5 is answered.
 
-## Not in this phase
+## The desk (Phase 9)
 
-- The desk's takeover and reply screens (Phase 9). **A takeover must hold the
-  conversation lock**: writes are sent under it. If one ever forgets, the reply after a
-  write still sees the desk and stays quiet (tested), but the write itself goes out.
+The takeover, reply and close screens are in `docs/10-ops-dashboard.md`. Every desk
+action holds the conversation lock (tested in `tests/integration/test_desk.py`). If a
+future path ever forgets it, the reply after a write still sees the desk and stays quiet
+(tested), but the write itself goes out.

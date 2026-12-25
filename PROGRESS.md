@@ -14,7 +14,7 @@ verified. Never record a result that was not observed.
 | 6 | Conversation workflows | **Done**: state + pure policy + 4-language replies + conversation service (lock, exactly-once writes, recovery); no-reply covers silence mid-conversation. Templates need native-speaker review; LLM path still fakes only |
 | 7 | Business rules and security | **Done**: prepaid guard, LLM share per conversation, one send path (opt-out list + promise check), ops sign-in (argon2id, hashed session tokens, lockout, roles), security headers, threat model. MFA and per-IP limits open |
 | 8 | Customer chat | **Done**: signed chat links, chat API (rate-limited, answered in a background task), Next.js chat page in 4 languages behind route handlers, `chat_link` CLI. Typing and failed-send states not seen in a real browser; CSP and per-IP read limits open |
-| 9 | Operations dashboard | Not started |
+| 9 | Operations dashboard | **Done**: desk list, takeover / reply / close under the conversation lock, abuse cases on the queue (R-34), audit notes, ops head's numbers with the ₹10 line, cookie sessions, `manage_ops_user` CLI. Checked end to end in a real browser (54 checks). LLM prices not set (cost shows as unknown); no React component tests |
 | 10 | Evaluator endpoints | Not started |
 | 11 | Evaluation harness | Not started |
 | 12 | Advanced features | Not started |
@@ -1154,3 +1154,133 @@ Needs a human decision:
   (Playwright, Phase 13).
 - Native Hindi and Tamil review of the chat page's text, with the templates.
 - Still open from earlier phases: Q1 to Q5, live LLM (no key), Docker unverified.
+
+---
+
+## Phase 9: Operations dashboard
+
+**Dates:** 2026-12-24 → 2026-12-25. Design: [`docs/10-ops-dashboard.md`](docs/10-ops-dashboard.md);
+threats and accepted risks: the desk rows of [`docs/08-security.md`](docs/08-security.md).
+
+### Completed
+
+- **Schema** (migration `0004`): `conversations.desk_user_id` (who holds it),
+  `conversations.last_message_at` (list order, back-filled from the newest message),
+  `messages.author_id` (the ops user behind a desk message or desk note), outcome
+  `closed_by_desk`, three CHECKs (desk user only on a desk conversation; a desk message
+  names its author; only staff messages carry one) and the keyset index. Downgrade
+  refuses while a case is `closed_by_desk`.
+- **Desk service** (`services/desk.py`): list by view (queue / mine / bot / closed / all)
+  with counts, AWB search and keyset pages; detail with case facts, opt-out flag, chat link
+  and the latest 200 messages; take over (from the bot, the queue or a colleague), reply,
+  close. Every action holds the conversation advisory lock (busy = `409
+  conversation_busy`) and a row lock. Only the holder replies or closes; a reply checks the
+  opt-out list; a close is `closed_by_desk`. Each action adds an authored SYSTEM note.
+- **Abuse cases on the queue (R-34):** a case the bot ended politely stays on the queue
+  until someone picks it up ("Mark as seen"). The pick-up records who looked; the case
+  stays closed and takes no reply. Required by the Phase 6 decision in docs/07, and found
+  missing late in this phase.
+- **Desk API** (`api/v1/ops.py`): five conversation routes and `GET /metrics` (ops head
+  only). After each desk action, customer messages that arrived meanwhile are handled in a
+  background task. New `CodedHTTPException` for errors with their own code.
+- **Numbers** (`services/ops_metrics.py`): cases by status and outcome, rescued (Q3
+  default), LLM calls and tokens, LLM cost and cost per rescued shipment as exact
+  `Decimal` rupees from `LLM_INR_PER_MILLION_INPUT_TOKENS` / `_OUTPUT_TOKENS` (both or
+  neither, never negative; unset = unknown), median minutes to rescue.
+- **CLI** `python -m app.cli.manage_ops_user deactivate|activate|reset-password`:
+  switching off and a new password end every session.
+- **Desk pages** (`frontend/src/app/(desk)`): `/login`, `/desk`, `/desk/<id>`, `/metrics`.
+  Two panes (list and conversation), one below `lg`. Case slip, thread with dashed desk
+  notes, action bar per state (bot / waiting / review / mine / colleague / closed),
+  reply box, "Copy chat link" (clipboard only, never shown), two-step close. Refresh every
+  4 s (conversation), 10 s (list), 60 s (numbers). Numbers page: rescued count first,
+  then a ₹0–₹15 ruler with the dashed ₹10 finance line, then tables with bars.
+- **Session handling:** the Next.js server keeps the API token in the `httpOnly` cookie
+  `rf_desk_session` (`secure` in staging and production, `SameSite=Lax`, expiry = the
+  session's). Every change is a Server Action. Every API answer is validated before use
+  (`src/lib/ops/types.ts`). Refusals come back in words; the draft survives a refusal.
+- Shared validators moved to `src/lib/validate.ts`; `groupByDay` is generic so the desk
+  thread reuses it.
+- Docs: new `docs/10-ops-dashboard.md`; updated 04 (Q3, Q4 as implemented), 05 (schema,
+  conventions, two decisions), 07 (lock rule done, abuse queue), 08 (8 threat rows, 4
+  accepted risks, 3 open items closed), 09, `docs/README.md`, README (URLs, CLI, env),
+  CLAUDE.md (repo map, desk rules), `.env.example`, `frontend/.env.example`.
+
+No new dependency (lockfiles untouched).
+
+### Verification (all observed 2026-12-24 and 2026-12-25)
+
+| Check | Result |
+|---|---|
+| TDD | ✅ Red first for the schema, desk service, API, metrics, CLI, schemas, the abuse queue (ImportError, then 5 failures) and every `src/lib/ops` function (the review state: 1 failure). The `never` guards in the two `switch`es were seen failing the typecheck before the review cases existed. One lapse: the lost-draft bug's reproduction was an end-to-end check (39/40), not a unit test, because there are no component tests |
+| Mutation checks | ✅ backend 40/41 after two test fixes (below), the 41st is equivalent; abuse rules 4/4; frontend 28/28 |
+| Backend tests (`uv run pytest`) | ✅ **1356 passed** (1045 unit + 311 integration), 4 skipped (opt-in live tests) |
+| ruff check / format | ✅ clean (173 files) |
+| `alembic check` | ✅ no new operations (models and migration `0004` agree) |
+| Rules on the 300 gold conversations | ✅ output identical to the committed code's (29 lines diffed) |
+| Frontend | ✅ 301 tests (17 files), lint 0, typecheck 0, production build OK (`/desk`, `/desk/[id]`, `/metrics` partial prerender; `/login` static) |
+| End to end, main run (backend on :8001, `next start` on :3000, synthetic cases and users from the CLI, headless Chrome) | ✅ **40/40**: sign-in redirect, wrong password refused and username kept; cookie `httpOnly` + `Lax` + path `/` + expiry, unreadable from scripts; take over, reply, the customer's chat shows the reply but no note and says `desk`; copy link = `chat_url`, link not on the page; close → `closed_by_desk`; colleague takeover and the old holder's refused reply in words; numbers for the head, refusal for a desk user; narrow screen; sign-out clears the cookie and the backend session (401) |
+| End to end, abuse review | ✅ **14/14**: queue lists it as "To review"; no reply box or copy link; "Mark as seen" → "Closed: Ended politely." with the note; off the queue; still closed; a second pick-up is `409 case_closed`; the customer's chat still says `closed` and shows no note |
+| Numbers page with prices | ✅ 5/5 twice, with **placeholder** prices set only in the server's process environment (never in a file): ₹8.75 within the line, ₹11.75 above it (red, icon, words) |
+| Headers | ✅ data pages `private, no-cache, no-store`; `X-Frame-Options: DENY`; `nosniff`; no `X-Powered-By` |
+| Logs | ✅ 0 passwords, bearer tokens, 43-character tokens, reply texts, names or cities, query strings or AWBs. Main run: 147×200, 13×204, 4×401 and 2×409 (all expected), no 5xx. Review run: 12×200, 1×204, 1×409 (expected) |
+| Leftovers | ✅ 0 `rf_test_*` schemas, 0 advisory locks, 0 `rf:*` keys; demo data deleted, row counts identical to the baseline (2001 cases) |
+| Secrets | ✅ guard script OK (291 tracked files); no API-key patterns or 10+ digit runs in the staged diff; no price values in any file |
+| Pilot values in the commit | ✅ none of the pack's 6,416 private values in the staged diff |
+
+**Found on the way:**
+
+- Two tests passed for the wrong reason (mutation run). The negative-price test failed
+  only because of the both-or-neither rule; it now sets both prices. The tie-break test
+  could not see a missing `id` in the sort, because the index scan returns id order
+  anyway; it now forces a sort plan. One mutant is equivalent ("the bot tab includes
+  desk conversations": handler and status always change together); the check stays.
+- End to end: a refused reply lost its reason and its draft, because the refresh swapped
+  the reply box for the colleague bar and unmounted its state. The notice and the draft
+  now live in the action bar, keyed by conversation. Also corrected: the close prompt
+  wrongly said the customer could no longer write, and a timeout claimed nothing was
+  changed when that is not known.
+- The abuse queue (R-34) was missing until the last day of the phase.
+- The two `switch`es on the desk state were not exhaustive: a new state would have
+  rendered nothing. They now end with `unhandledState()`.
+- Layout: numbers labels wrapped word by word; the ₹0 tick overflowed (a `first:` variant
+  never matched); the tabs overflowed at 400 px.
+
+### Security review (backend-security-checklist, scope: Phase 9 diff)
+
+```
+Security review: ops desk (desk service, ops API, metrics, CLI, desk pages, cookie session)
+PASS  secrets: none added; LLM prices are not secrets and have no defaults; token only in an httpOnly cookie
+PASS  secrets in logs: live log scan found no token, password, reply text, name, city or AWB
+PASS  input: view enum; awb and cursor length + [A-Za-z0-9_-] pattern; limit 1-100; UUID path ids;
+      desk reply = the chat message rules (1-1000 chars, no NUL, extra fields refused)
+PASS  input (pages): query, AWB, cursor and conversation id parsed before use; sign-in lengths capped
+PASS  output: response models only; no phone hash, password hash or token; staff shown by username
+PASS  SQL: SQLAlchemy bound parameters; the migration's back-fill takes no input
+PASS  routes: every ops route needs a signed-in user (route-guard test); metrics need ops_head (403)
+PASS  object access: reads are open to every desk user by design (R-30); writes need the holder,
+      checked under the conversation lock and a row lock; closed cases take no reply
+PASS  live role / is_active on every request; switch-off and reset end all sessions (CLI)
+PASS  STOP: a desk reply checks the opt-out list in the same transaction; one desk send path (test)
+PASS  web: cookie httpOnly, secure in staging/production, SameSite=Lax; changes are Server Actions
+      (POST + Origin check); no raw HTML rendering; data pages no-store; DENY, nosniff
+PASS  errors: fixed envelope with codes; 409 messages name no person or customer data
+PASS  dependencies: none added; lockfiles unchanged
+N/A   webhooks, outbound user-supplied URLs, uploads, multi-tenancy
+Needs a human decision:
+  - Every desk user can open every conversation, and the customer's own chat via the link.
+  - Desk messages skip the promise check (a person answers for them).
+  - No per-user limit on desk replies; no admin screen (the CLI manages accounts).
+```
+
+### Open items
+
+- **Phase 10 needs Q1** (the evaluator's endpoint contract). Nothing is guessed.
+- LLM prices: set `LLM_INR_PER_MILLION_*` from the provider's bill; until then the cost
+  shows as unknown. The placeholder prices above were for the screenshots only.
+- No React component tests, and the browser checks are scratch scripts, not in the repo:
+  Playwright in Phase 13.
+- Accepted for now (docs/08): a STOP typed at the same moment as a desk reply; no per-user
+  reply limit. MFA, CSP (Phase 13) and per-IP limits (Phase 14) still open.
+- Still open from earlier phases: Q1 to Q5 unconfirmed (Q2, Q3 and Q4 run on their
+  proposed defaults), live LLM (no key), Docker unverified, native Hindi and Tamil review.

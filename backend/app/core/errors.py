@@ -32,6 +32,18 @@ def _error_body(
     return {"error": error}
 
 
+class CodedHTTPException(StarletteHTTPException):
+    """An HTTP error with its own `code`, when the status alone is ambiguous.
+
+    Two 409s can mean different things to a client ("busy, try again" vs "take it
+    over first"); the code tells them apart.
+    """
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(status_code, message)
+        self.code = code
+
+
 def _code_for_status(status_code: int) -> str:
     try:
         phrase = HTTPStatus(status_code).phrase
@@ -45,7 +57,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
         message, details = exc.detail, None
     else:
         message, details = HTTPStatus(exc.status_code).phrase, exc.detail
-    code = _code_for_status(exc.status_code)
+    code = exc.code if isinstance(exc, CodedHTTPException) else _code_for_status(exc.status_code)
     return JSONResponse(
         status_code=exc.status_code,
         content=_error_body(code, message, _request_id(request), details),

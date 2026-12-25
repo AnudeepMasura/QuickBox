@@ -20,17 +20,22 @@ export function tokenFromHash(hash: string): string | null {
   return isChatToken(token) ? token : null;
 }
 
-export interface DayGroup {
+export interface DayGroup<T extends { sent_at: string } = ChatMessage> {
   key: string;
   label: string;
-  messages: ChatMessage[];
+  messages: T[];
 }
 
 /** Consecutive messages of one calendar day, in `timeZone`, labelled like "24 December". */
-export function groupByDay(messages: ChatMessage[], locale: string, timeZone: string): DayGroup[] {
+// Generic: the desk's thread uses it too, with internal notes among the messages.
+export function groupByDay<T extends { sent_at: string }>(
+  messages: T[],
+  locale: string,
+  timeZone: string,
+): DayGroup<T>[] {
   const dayKey = new Intl.DateTimeFormat("en-CA", { timeZone, dateStyle: "short" });
   const dayLabel = new Intl.DateTimeFormat(locale, { timeZone, day: "numeric", month: "long" });
-  const groups: DayGroup[] = [];
+  const groups: DayGroup<T>[] = [];
   for (const message of messages) {
     const sentAt = new Date(message.sent_at);
     const key = dayKey.format(sentAt);

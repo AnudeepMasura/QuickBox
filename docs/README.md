@@ -14,6 +14,7 @@ Long-lived project documentation. Phase status and decisions live in
 | [07-conversation-workflows.md](07-conversation-workflows.md) | Conversation flow: stages, policy rules, exactly-once writes, who may be messaged, the one send path |
 | [08-security.md](08-security.md) | Threat model, ops sign-in, controls and where they are tested, accepted risks |
 | [09-customer-chat.md](09-customer-chat.md) | Customer chat: the signed link, chat API, the page and its route handlers, limits |
+| [10-ops-dashboard.md](10-ops-dashboard.md) | Ops desk and numbers: the list, takeover/reply/close, abuse review, audit notes, metrics definitions, the API, cookie sessions |
 
 Rule for everything in this folder: **no customer PII** (names, phones, addresses).
 Use aggregates, field shapes, or obviously synthetic examples.

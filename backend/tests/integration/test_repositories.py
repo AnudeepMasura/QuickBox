@@ -6,8 +6,15 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Conversation, NdrCase, TmsAction
-from app.models.enums import CaseOutcome, CaseStatus, Language, TmsActionStatus, TmsActionType
+from app.models import Conversation, Message, NdrCase, TmsAction
+from app.models.enums import (
+    CaseOutcome,
+    CaseStatus,
+    Language,
+    MessageSender,
+    TmsActionStatus,
+    TmsActionType,
+)
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
@@ -16,7 +23,7 @@ from app.repositories.tms_actions import (
     IdempotencyKeyReuseError,
     TmsActionRepository,
 )
-from tests.factories import make_new_case, synthetic_phone_hash
+from tests.factories import make_new_case, make_ops_user, synthetic_phone_hash
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -283,3 +290,42 @@ async def test_an_awb_without_a_conversation_finds_nothing(db_session: AsyncSess
     await CaseRepository(db_session).add_if_new(make_new_case(awb="AWBREPO00000003"))
 
     assert await ConversationRepository(db_session).for_awb("AWBREPO00000003") == []
+
+
+async def test_a_new_message_moves_its_conversation_to_the_top(db_session: AsyncSession) -> None:
+    # The desk list sorts on last_message_at; whoever stores a message keeps it current.
+    case = await _case(db_session)
+    repository = ConversationRepository(db_session)
+    conversation = await repository.open(case.id, language=Language.EN)
+    await db_session.execute(
+        update(Conversation)
+        .where(Conversation.id == conversation.id)
+        .values(last_message_at=func.now() - timedelta(days=1))
+    )
+
+    message = await repository.add_message(
+        conversation.id, sender=MessageSender.CUSTOMER, body="hello"
+    )
+
+    row = (
+        await db_session.execute(
+            select(Conversation.last_message_at, Message.created_at)
+            .join(Message, Message.conversation_id == Conversation.id)
+            .where(Message.id == message.id)
+        )
+    ).one()
+    assert row.last_message_at == row.created_at
+
+
+async def test_a_desk_message_records_its_author(db_session: AsyncSession) -> None:
+    case = await _case(db_session)
+    user = make_ops_user()
+    db_session.add(user)
+    repository = ConversationRepository(db_session)
+    conversation = await repository.open(case.id, language=Language.EN)
+
+    message = await repository.add_message(
+        conversation.id, sender=MessageSender.DESK, body="Hello from the desk", author_id=user.id
+    )
+
+    assert message.author_id == user.id

@@ -2,7 +2,7 @@
 
 PostgreSQL 16, SQLAlchemy 2 models in `backend/app/models/`, Alembic migrations in
 `backend/migrations/` (`0001` Phase 2, `0002` Phase 6 conversation state, `0003` Phase 7
-ops users and sessions). This page
+ops users and sessions, `0004` Phase 9 desk takeover and audit notes). This page
 explains **why** the schema
 looks the way it does; the models and the migration are the source of truth for details.
 
@@ -15,6 +15,8 @@ erDiagram
     ndr_cases ||--o{ tms_actions : "writes to TMS"
     ndr_cases |o--o{ suppressions : "triggered (optional)"
     ops_users ||--o{ ops_sessions : "signed in"
+    ops_users |o--o{ conversations : "holds (desk)"
+    ops_users |o--o{ messages : "wrote (desk, notes)"
 
     ndr_cases {
         uuid id PK
@@ -36,6 +38,8 @@ erDiagram
         uuid case_id FK,UK
         string language "en|hi|hinglish|ta"
         string handler "bot|desk"
+        uuid desk_user_id FK "who holds it; only when handler = desk"
+        timestamptz last_message_at "desk list order"
         timestamptz reminder_sent_at "exactly one reminder"
         string stage "open|collecting_*|confirming|submitting|done"
         jsonb draft "the change being collected; PII while it lasts"
@@ -48,6 +52,7 @@ erDiagram
         uuid conversation_id FK
         string sender "customer|bot|desk|system"
         text body "PII possible, never logged"
+        uuid author_id FK "the ops user, for desk messages and desk notes"
     }
     tms_actions {
         uuid id PK
@@ -72,7 +77,7 @@ erDiagram
 | `messages` | chat message, immutable | chat (6, 8), desk (9) |
 | `tms_actions` | intended TMS write (outbox) | workflows (6) via TMS client (3) |
 | `suppressions` | customer who said STOP | STOP handling (6, 7) |
-| `ops_users` | ops staff account (no customer data) | `python -m app.cli.create_ops_user` (7) |
+| `ops_users` | ops staff account (no customer data) | `python -m app.cli.create_ops_user` (7), `manage_ops_user` (9) |
 | `ops_sessions` | signed-in browser: SHA-256 of the token, expiry | sign-in / sign-out (7) |
 
 ## Rules the database enforces
@@ -93,6 +98,9 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | Only known enum values | `ck_<table>_<column>` on every enum column | data integrity |
 | `attempt_no ≥ 1`, `cod_amount_inr ≥ 0`, `attempts ≥ 0`, non-empty message body | `ck_…` | data integrity |
 | Conversation counters never negative (`unclear_count`, `llm_calls`, the three token counts) | `ck_conversations_<column>_not_negative` (Phase 6) | Q4 cost figures stay trustworthy |
+| Only a desk conversation has a desk user | `ck_conversations_desk_user_only_for_desk` (Phase 9) | R-31: "who holds it" can't outlive a hand-back |
+| Every desk message names the person who sent it | `ck_messages_desk_message_has_author` (Phase 9) | audit trail of desk replies |
+| Only staff messages carry an author (`desk`, `system`) | `ck_messages_author_only_for_staff` (Phase 9) | a customer or bot message is never attributed to a person |
 | An outbox row only moves `pending → succeeded` or `pending → failed`, never back | `UPDATE … WHERE status = 'pending'` in `TmsActionRepository.finish()` (Phase 3) | a late or conflicting result cannot rewrite history |
 | `attempts` is counted **before** each send | `TmsActionRepository.start_attempt()`, committed before the HTTP call (Phase 3) | after a crash, `attempts > 0` tells the retry the TMS may already have it |
 
@@ -109,6 +117,19 @@ Conventions from Phase 4:
   (opener or reminder): the case is closed and nothing is sent.
 - No-reply hand-off: `handler = desk`, case `handed_off`, plus a `system` message
   (internal note for the desk, not sent to the customer).
+
+Conventions from Phase 9 (`docs/10-ops-dashboard.md`):
+
+- Takeover: `handler = desk`, `desk_user_id` = the person, case `handed_off`, plus a
+  `system` note with `author_id` ("Took over the conversation." / "Took over from …").
+- Desk close: outcome `closed_by_desk` (not a rescue), plus a note with `author_id`.
+- Abuse pick-up: a case the bot ended politely stays `closed`; picking it up sets
+  `handler = desk` and `desk_user_id`, plus a note. A NULL `desk_user_id` on such a
+  case is what keeps it on the desk queue (R-34).
+- The audit trail is these authored `system` notes: who took over, from whom, who
+  closed, who looked at an abuse case. The customer never sees them.
+- `messages` inserts go through `ConversationRepository.add_message()`, which also
+  moves `conversations.last_message_at`.
 
 ## PII policy
 
@@ -148,13 +169,14 @@ hash unrecognisable, and opted-out customers would be messaged again.
 | All timestamps `timestamptz` | `timestamp` | Re-attempt windows are IST while the TMS speaks UTC; naive times cause wrong-day bookings (K6). |
 | Repositories never commit | commit inside repository methods | The caller decides the unit of work (e.g. close case + record action + suppress, all or nothing). |
 | Chat links derived from the conversation id (HMAC), not stored | a token column per conversation | Nothing to store or leak, and the link can be shown again; expiry comes from `conversations.created_at` (`docs/09-customer-chat.md`). |
+| Desk list paged by `(last_message_at, id)` keyset, cursor in base64url | `OFFSET` pages | New messages reorder the list all day; an offset would skip or repeat rows. The id breaks ties between equal times. Index `ix_conversations_last_message_at_id`. |
+| Audit trail as authored `system` messages (Phase 9) | a separate case-event table | The desk reads them in the thread, in order, where they explain the conversation; one table, one insert path. An event table can come if reporting needs it. |
 | Integration tests in a throwaway schema per run | separate test database | The `rescueflow` role can't create databases; a schema gives the same isolation and is dropped afterwards. |
 
 ## Deferred (added when the first consumer needs it)
 
 - Per-call LLM usage records. Phase 6 keeps running totals per conversation (`llm_calls`
   and token counts), which is enough for cost per rescue (R-33/Q4).
-- Case event/audit timeline (Phase 9 dashboard).
+- A separate case-event table: Phase 9 records desk actions as authored `system` notes
+  (see conventions above).
 - Data retention/purging of names and messages (Phase 13).
-- "Rescued" = outcome in {`reattempt_booked`, `address_updated`, `prepaid_switched`}: the
-  proposed Q3 default, to be confirmed before the Phase 9 metrics are built.

@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from app import SERVICE_NAME, __version__
 from app.api.deps import get_health_service
 from app.core.config import Settings
+from app.core.errors import CodedHTTPException
 from app.main import create_app
 from app.services.conversation import ConversationService
 from app.services.health import HealthCheck, HealthService
@@ -160,6 +161,24 @@ def test_validation_error_lists_fields_without_echoing_input(settings: Settings)
     assert error["code"] == "validation_error"
     assert error["details"][0]["loc"] == ["path", "item_id"]
     assert "9876543210" not in response.text
+
+
+def test_an_error_can_name_its_own_code(settings: Settings) -> None:
+    # Two 409s can mean different things to a client ("busy" vs "not yours").
+    app = create_app(settings)
+
+    @app.post("/thing")
+    async def thing() -> None:
+        raise CodedHTTPException(409, "thing_busy", "Try again in a moment")
+
+    with TestClient(app) as client:
+        response = client.post("/thing")
+
+    assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "thing_busy"
+    assert error["message"] == "Try again in a moment"
+    assert error["request_id"] == response.headers["x-request-id"]
 
 
 def test_unhandled_exception_returns_generic_500_without_internals(settings: Settings) -> None:

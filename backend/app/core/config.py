@@ -4,6 +4,7 @@ Settings are validated once at startup so a missing or malformed value stops
 the app immediately instead of failing on the first request that needs it.
 """
 
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -93,6 +94,12 @@ class Settings(BaseSettings):
     # (one per customer turn the rules cannot settle); past this the rules decide
     # alone, so an endless chat ends at the desk instead of costing more.
     llm_max_calls_per_conversation: int = Field(default=8, ge=0)
+    # What the provider charges, for the cost per rescued shipment (R-33, Q4). No
+    # default: prices change, and a made-up one would be a wrong number on the ops
+    # head's screen. Unset, the dashboard shows token counts instead. Thinking
+    # tokens are billed at the output price.
+    llm_inr_per_million_input_tokens: Decimal | None = Field(default=None, ge=0)
+    llm_inr_per_million_output_tokens: Decimal | None = Field(default=None, ge=0)
     # LangSmith, LangGraph's tracing service, reads these from the environment and
     # would receive every graph state, customer messages included. Declared only
     # so that turning one on fails at startup.
@@ -146,6 +153,16 @@ class Settings(BaseSettings):
     def _llm_key_needs_a_model(self) -> "Settings":
         if self.gemini_api_key is not None and not self.llm_model:
             raise ValueError("LLM_MODEL is required when GEMINI_API_KEY is set")
+        return self
+
+    @model_validator(mode="after")
+    def _llm_prices_come_in_pairs(self) -> "Settings":
+        prices = (self.llm_inr_per_million_input_tokens, self.llm_inr_per_million_output_tokens)
+        if (prices[0] is None) != (prices[1] is None):
+            raise ValueError(
+                "set both LLM_INR_PER_MILLION_INPUT_TOKENS and LLM_INR_PER_MILLION_OUTPUT_TOKENS,"
+                " or neither"
+            )
         return self
 
     @model_validator(mode="after")

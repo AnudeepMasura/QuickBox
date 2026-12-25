@@ -6,12 +6,14 @@ from typing import Any
 
 from pydantic import SecretStr
 
-from app.models import NdrCase
-from app.models.enums import Language, ReasonCode
+from app.models import NdrCase, OpsUser
+from app.models.enums import Language, OpsRole, ReasonCode
 from app.schemas.cases import NewCase
 from app.security.pii import hash_phone
 
 TEST_PII_KEY = SecretStr("factory-pii-hash-key-not-a-real-secret-0123")
+# Rows that never sign in need no real argon2 hash (that is slow on purpose).
+PLACEHOLDER_HASH = "not-a-password-hash"
 FIXED_ATTEMPT_TIME = datetime(2026, 12, 23, 6, 30, tzinfo=UTC)
 
 _sequence = count(1)
@@ -45,3 +47,13 @@ def make_new_case(**overrides: Any) -> NewCase:
 def make_case(**overrides: Any) -> NdrCase:
     """ORM row built from a valid NewCase, then overridden (may be invalid on purpose)."""
     return NdrCase(**(make_new_case().model_dump() | overrides))
+
+
+def make_ops_user(**overrides: Any) -> OpsUser:
+    n = next(_sequence)
+    values: dict[str, Any] = {
+        "username": f"desk.user{n}",
+        "password_hash": PLACEHOLDER_HASH,
+        "role": OpsRole.DESK,
+    }
+    return OpsUser(**(values | overrides))

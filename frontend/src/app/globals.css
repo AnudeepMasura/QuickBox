@@ -149,8 +149,10 @@
     "Noto Sans Tamil", system-ui, sans-serif;
 }
 
-/* A shipping label torn from a thermal roll: a zig-zag bottom edge. */
-.chat-label {
+/* A shipping label torn from a thermal roll: a zig-zag bottom edge. The desk's
+   case slip is the same label, seen from the warehouse side. */
+.chat-label,
+.desk-slip {
   --tooth: 9px;
   padding-bottom: calc(var(--tooth) + 0.75rem);
   mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% /
@@ -185,4 +187,24 @@
     animation: none;
     opacity: 0.7;
   }
+}
+
+/* ---------- Ops desk (app/(desk)) ----------
+   The customer chat's family, made denser and calmer for all-day use. Amber means
+   one thing only here: a customer is waiting for a person. */
+@theme {
+  --color-desk-ink: #14233a;
+  --color-desk-floor: #e9edf1;
+  --color-desk-paper: #ffffff;
+  --color-desk-rule: #cfd6de;
+  --color-desk-muted: #5b6b80;
+  --color-desk-amber: #f2a900;
+  --color-desk-amber-tint: #ffedb8;
+  --color-desk-alert: #b42318;
+}
+
+@theme inline {
+  --font-desk:
+    var(--font-desk-latin), var(--font-desk-tamil), "Nirmala UI", "Noto Sans Devanagari",
+    "Noto Sans Tamil", system-ui, sans-serif;
 }

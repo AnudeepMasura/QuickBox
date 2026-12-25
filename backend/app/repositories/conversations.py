@@ -3,7 +3,7 @@
 import uuid
 from collections.abc import Collection
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation, Message, NdrCase
@@ -44,12 +44,29 @@ class ConversationRepository:
         return (await self._session.scalars(query)).one_or_none()
 
     async def add_message(
-        self, conversation_id: uuid.UUID, *, sender: MessageSender, body: str
+        self,
+        conversation_id: uuid.UUID,
+        *,
+        sender: MessageSender,
+        body: str,
+        author_id: uuid.UUID | None = None,
     ) -> Message:
-        """Flushed, so the returned message has its id (its place in the conversation)."""
-        message = Message(conversation_id=conversation_id, sender=sender, body=body)
+        """Flushed, so the returned message has its id (its place in the conversation).
+
+        `author_id`: the ops user behind a desk message or a note on a desk action.
+        Also moves the conversation to the top of the desk list.
+        """
+        message = Message(
+            conversation_id=conversation_id, sender=sender, body=body, author_id=author_id
+        )
         self._session.add(message)
         await self._session.flush()
+        # now() is the transaction's time, the same the message's created_at got.
+        await self._session.execute(
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(last_message_at=func.now())
+        )
         return message
 
     async def latest_messages(

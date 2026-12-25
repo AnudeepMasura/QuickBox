@@ -76,6 +76,10 @@ class UsernameTakenError(ValueError):
     pass
 
 
+class UnknownOpsUserError(ValueError):
+    pass
+
+
 class SignInRefusedError(Exception):
     """Wrong username or password, or a switched-off account: one error for all."""
 
@@ -124,6 +128,39 @@ async def create_ops_user(
         if violated_constraint(error) == _USERNAME_TAKEN:
             raise UsernameTakenError(f"the username {username} is taken") from None
         raise
+
+
+async def set_ops_user_active(
+    sessions: async_sessionmaker[AsyncSession], *, username: str, active: bool
+) -> None:
+    """Switch a user off (every session ends at once) or back on (the CLI's job)."""
+    async with sessions.begin() as session:
+        user = await _existing_user(session, username)
+        await OpsUserRepository(session).set_active(user.id, active=active)
+        if not active:
+            await OpsSessionRepository(session).remove_all(user.id)
+
+
+async def reset_ops_user_password(
+    sessions: async_sessionmaker[AsyncSession], *, username: str, password: str
+) -> None:
+    """A new password; every session signed in with the old one ends (the CLI's job)."""
+    problem = password_problem(password)
+    if problem is not None:
+        raise WeakPasswordError(problem)
+    async with sessions.begin() as session:
+        user = await _existing_user(session, username)
+    password_hash = await anyio.to_thread.run_sync(hash_password, password)
+    async with sessions.begin() as session:
+        await OpsUserRepository(session).set_password_hash(user.id, password_hash)
+        await OpsSessionRepository(session).remove_all(user.id)
+
+
+async def _existing_user(session: AsyncSession, username: str) -> OpsUser:
+    user = await OpsUserRepository(session).by_username(normalize_username(username))
+    if user is None:
+        raise UnknownOpsUserError(f"no ops user is called {normalize_username(username)}")
+    return user
 
 
 class OpsAuthService:

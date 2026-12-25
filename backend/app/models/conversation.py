@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Identity, Index, Text, text
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Identity, Index, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -31,8 +31,15 @@ class Conversation(UuidPrimaryKeyMixin, TimestampsMixin, Base):
     __tablename__ = "conversations"
     __table_args__ = (
         *(CheckConstraint(f"{column} >= 0", name=f"{column}_not_negative") for column in _COUNTERS),
+        # A person holds only a conversation the desk has (R-31).
+        CheckConstraint(
+            f"handler = '{ConversationHandler.DESK.value}' OR desk_user_id IS NULL",
+            name="desk_user_only_for_desk",
+        ),
         # Serves the jobs that look for conversations at a stage (pending writes).
         Index("ix_conversations_stage", "stage"),
+        # Serves the desk list: latest activity first, paged by (time, id).
+        Index("ix_conversations_last_message_at_id", "last_message_at", "id"),
     )
 
     case_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("ndr_cases.id"), unique=True)
@@ -44,6 +51,10 @@ class Conversation(UuidPrimaryKeyMixin, TimestampsMixin, Base):
         default=ConversationHandler.BOT,
         server_default=ConversationHandler.BOT.value,
     )
+    # The desk user working it; None while it waits in the desk queue (or the bot has it).
+    desk_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("ops_users.id"), index=True)
+    # Time of the newest message, kept by ConversationRepository.add_message().
+    last_message_at: Mapped[datetime] = mapped_column(server_default=func.now())
     # R-04 allows exactly one reminder; a timestamp (not a counter) also tells
     # the hand-off timer when it was sent.
     reminder_sent_at: Mapped[datetime | None]
@@ -76,6 +87,17 @@ class Message(CreatedAtMixin, Base):
     __tablename__ = "messages"
     __table_args__ = (
         CheckConstraint("length(body) > 0", name="body_not_empty"),
+        # The audit trail: every desk message says which person wrote it ...
+        CheckConstraint(
+            f"sender <> '{MessageSender.DESK.value}' OR author_id IS NOT NULL",
+            name="desk_message_has_author",
+        ),
+        # ... and only staff entries (desk messages, notes on desk actions) have one.
+        CheckConstraint(
+            f"author_id IS NULL OR sender IN ('{MessageSender.DESK.value}', "
+            f"'{MessageSender.SYSTEM.value}')",
+            name="author_only_for_staff",
+        ),
         # Serves "messages of a conversation, in order" (and the FK lookups).
         Index("ix_messages_conversation_id_id", "conversation_id", "id"),
     )
@@ -86,3 +108,5 @@ class Message(CreatedAtMixin, Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"))
     sender: Mapped[MessageSender] = mapped_column(str_enum(MessageSender, "sender"))
     body: Mapped[str] = mapped_column(Text)
+    # The ops user behind a desk message or a note on a desk action.
+    author_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("ops_users.id"))
