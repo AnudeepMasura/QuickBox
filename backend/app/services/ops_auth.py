@@ -203,7 +203,6 @@ class OpsAuthService:
         )
         if not matches:
             raise _refused()  # already counted by reserve()
-        await self._throttle.succeeded(username)
         upgraded = None
         if needs_rehash(stored_hash):
             upgraded = await anyio.to_thread.run_sync(
@@ -213,6 +212,12 @@ class OpsAuthService:
         token = secrets.token_urlsafe(TOKEN_BYTES)
         expires_at = now + self._session_ttl
         async with self._sessions.begin() as session:
+            # The verify ran on a copy read earlier. A new password or a switch-off since
+            # then must win: the CLI locks this row before it ends the sessions, so the
+            # two take turns and neither undoes the other.
+            current = await OpsUserRepository(session).locked(user.id)
+            if current is None or not current.is_active or current.password_hash != stored_hash:
+                raise _refused()
             ops_sessions = OpsSessionRepository(session)
             # Keeps the table to live sessions without a cleanup job.
             await ops_sessions.remove_expired(user.id, now=now)
@@ -221,6 +226,7 @@ class OpsAuthService:
             )
             if upgraded is not None:
                 await OpsUserRepository(session).set_password_hash(user.id, upgraded)
+        await self._throttle.succeeded(username)
         logger.info("ops user signed in", extra={"ops_user_id": str(user.id)})
         return SignedIn(token=SecretStr(token), expires_at=expires_at, user=user)
 

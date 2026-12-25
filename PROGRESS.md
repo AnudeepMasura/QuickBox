@@ -1280,7 +1280,38 @@ Needs a human decision:
   shows as unknown. The placeholder prices above were for the screenshots only.
 - No React component tests, and the browser checks are scratch scripts, not in the repo:
   Playwright in Phase 13.
-- Accepted for now (docs/08): a STOP typed at the same moment as a desk reply; no per-user
-  reply limit. MFA, CSP (Phase 13) and per-IP limits (Phase 14) still open.
+- Accepted for now (docs/08): no per-user reply limit. MFA, CSP (Phase 13) and per-IP
+  limits (Phase 14) still open.
 - Still open from earlier phases: Q1 to Q5 unconfirmed (Q2, Q3 and Q4 run on their
   proposed defaults), live LLM (no key), Docker unverified, native Hindi and Tamil review.
+
+### Follow-up: security review of the Phase 9 commit (`4ea846d`, 2026-12-25)
+
+**A sign-in could outlive a new password or a switch-off.** `sign_in()` read the user,
+closed the connection and verified the password outside any transaction. A
+`reset-password` landing during that verify was followed by a fresh session for the
+**old** password; if the old hash also needed an upgrade, the sign-in then wrote a rehash
+of the old password over the new one, undoing the reset. A switch-off in the same window
+left a session that came back to life if the user was switched on again. Now the final
+transaction re-reads the row with `FOR UPDATE` and refuses unless it is still active with
+the hash that was verified; the CLI updates (and so locks) that row before it ends the
+sessions. A refused sign-in no longer clears the failure count.
+
+**A STOP waiting behind the desk's lock did not block a desk reply.** It was listed as an
+accepted risk; the review was right that it is cheap to close and STOP is a legal rule.
+`DeskService.reply()` now also refuses (`409 customer_opted_out`) while any customer
+message after `last_handled_message_id` reads as a STOP (`is_opt_out`, the rule the bot
+applies to a desk conversation). The desk holds the conversation lock, so nobody else is
+handling those messages at that moment.
+
+Tests first, seen failing for the right reason (a session for the old password; the desk
+reply stored): three sign-in tests with the change run during the verify, one on separate
+connections that holds a reset open across the sign-in's last step (only it can see the
+row lock), and four desk tests (STOP in English, Hinglish, Hindi; a waiting message that
+is not a STOP still lets the reply through). Mutation checks 5/5: no row lock, hash change
+ignored, switch-off ignored, unhandled STOP ignored, wrong message range. The
+separate-connection test first broke the test runner's own task when it failed (an
+assertion inside an anyio task group); it now asserts after the group.
+
+**Result:** 1364 passed (1045 unit + 319 integration), 4 skipped (opt-in live tests);
+ruff clean; no schema change.

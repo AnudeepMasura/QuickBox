@@ -6,7 +6,7 @@ import hashlib
 import logging
 import secrets
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -16,7 +16,7 @@ import pytest
 from argon2 import PasswordHasher
 from fastapi import Depends
 from redis.asyncio import Redis
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -505,6 +505,134 @@ async def test_a_weak_new_password_changes_nothing(world: World) -> None:
         )
 
     assert (await world.me(token)).status_code == 200
+
+
+def _during_the_verify(
+    monkeypatch: pytest.MonkeyPatch, change: Callable[[], Awaitable[None]]
+) -> None:
+    """`change` runs to the end while sign_in waits for its (slow) password verify."""
+
+    def verify_then_change(hashed: str, password: str) -> bool:
+        matches = verify_password(hashed, password)
+        anyio.from_thread.run(change)
+        return matches
+
+    monkeypatch.setattr("app.services.ops_auth.verify_password", verify_then_change)
+
+
+async def test_a_new_password_set_during_a_sign_in_refuses_the_old_one(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    username = await world.user()
+    new_password = secrets.token_urlsafe(18)
+    _during_the_verify(
+        monkeypatch,
+        lambda: reset_ops_user_password(world.sessions, username=username, password=new_password),
+    )
+
+    with pytest.raises(SignInRefusedError):
+        await world.auth.sign_in(username, PASSWORD)
+
+    assert await world.session_rows(username) == []
+
+
+async def test_switching_a_user_off_during_a_sign_in_leaves_no_session(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session left behind would come back to life if the user were switched on again.
+    username = await world.user()
+    _during_the_verify(
+        monkeypatch,
+        lambda: set_ops_user_active(world.sessions, username=username, active=False),
+    )
+
+    with pytest.raises(SignInRefusedError):
+        await world.auth.sign_in(username, PASSWORD)
+
+    assert await world.session_rows(username) == []
+
+
+async def test_an_upgrade_during_a_sign_in_never_brings_back_the_old_password(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    username = await world.user()
+    weak = PasswordHasher(time_cost=1, memory_cost=8192, parallelism=1).hash(PASSWORD)
+    await world.set_user(username, password_hash=weak)  # sign_in will want to upgrade it
+    new_password = secrets.token_urlsafe(18)
+    _during_the_verify(
+        monkeypatch,
+        lambda: reset_ops_user_password(world.sessions, username=username, password=new_password),
+    )
+
+    with pytest.raises(SignInRefusedError):
+        await world.auth.sign_in(username, PASSWORD)
+
+    async with world.sessions() as session:
+        stored = await session.scalar(
+            select(OpsUser.password_hash).where(OpsUser.username == username)
+        )
+    assert stored is not None and verify_password(stored, new_password)
+
+
+async def test_a_sign_in_waits_for_a_new_password_being_set_then_refuses(
+    world: World, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real connections: the row lock only shows when two transactions overlap
+    # (db_sessions shares one). The reset has ended the sessions but not committed when
+    # the sign-in reaches its last step; without the lock it would add a session the
+    # reset never sees.
+    sessions = async_sessionmaker(db_engine, expire_on_commit=False)
+    auth = OpsAuthService(
+        sessions,
+        throttle=world.throttle,
+        session_ttl=SESSION_TTL,
+        hash_limiter=anyio.CapacityLimiter(2),
+        clock=world.clock,
+    )
+    username = world.new_username()
+    user = await create_ops_user(sessions, username=username, password=PASSWORD, role=OpsRole.DESK)
+    new_hash = hash_password(secrets.token_urlsafe(18))
+    reset = await db_engine.connect()
+    try:
+        reset_tx = await reset.begin()
+
+        async def start_reset() -> None:
+            await reset.execute(
+                update(OpsUser).where(OpsUser.id == user.id).values(password_hash=new_hash)
+            )
+            await reset.execute(delete(OpsSession).where(OpsSession.user_id == user.id))
+
+        async def commit_reset_later() -> None:
+            await anyio.sleep(0.3)
+            await reset_tx.commit()
+
+        async with anyio.create_task_group() as tasks:
+
+            def verify_then_start_reset(hashed: str, password: str) -> bool:
+                matches = verify_password(hashed, password)
+                anyio.from_thread.run(start_reset)
+                anyio.from_thread.run_sync(tasks.start_soon, commit_reset_later)
+                return matches
+
+            monkeypatch.setattr("app.services.ops_auth.verify_password", verify_then_start_reset)
+            # Asserted after the task group: a failed assertion inside it would break the
+            # test runner's own task, and the fixtures' clean-up with it.
+            refused = False
+            try:
+                await auth.sign_in(username, PASSWORD)
+            except SignInRefusedError:
+                refused = True
+    finally:
+        await reset.close()
+        async with sessions() as session:
+            left = await session.scalar(
+                select(func.count()).select_from(OpsSession).where(OpsSession.user_id == user.id)
+            )
+        async with sessions.begin() as session:
+            await session.execute(delete(OpsSession).where(OpsSession.user_id == user.id))
+            await session.execute(delete(OpsUser).where(OpsUser.id == user.id))
+    assert refused
+    assert left == 0
 
 
 async def test_an_unknown_user_cannot_be_changed(world: World) -> None:

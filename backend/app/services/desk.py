@@ -23,6 +23,7 @@ from sqlalchemy.orm import aliased
 from app.core.locks import LockNamespace, advisory_lock
 from app.models import Conversation, Message, NdrCase, OpsUser
 from app.models.enums import CaseOutcome, CaseStatus, ConversationHandler, MessageSender
+from app.nlu.opt_out import is_opt_out
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
@@ -212,7 +213,15 @@ class DeskService:
             _check_holder(conversation, case, user)
             if await SuppressionRepository(session).is_suppressed(case.customer_phone_hash):
                 raise CustomerOptedOutError
-            await ConversationRepository(session).add_message(
+            messages = ConversationRepository(session)
+            # A STOP stored while the desk held the lock is not on the list yet: the bot
+            # handles it once the lock is free. The rule the bot applies at the desk.
+            if any(
+                is_opt_out(body)
+                for body in await messages.unhandled_customer_texts(conversation.id)
+            ):
+                raise CustomerOptedOutError
+            await messages.add_message(
                 conversation.id, sender=MessageSender.DESK, body=text, author_id=user.id
             )
 

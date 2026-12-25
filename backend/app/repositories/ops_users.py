@@ -17,6 +17,16 @@ class OpsUserRepository:
     async def by_username(self, username: str) -> OpsUser | None:
         return await self._session.scalar(select(OpsUser).where(OpsUser.username == username))
 
+    async def locked(self, user_id: uuid.UUID) -> OpsUser | None:
+        """The row as it is now, locked until the transaction ends (FOR UPDATE)."""
+        query = (
+            select(OpsUser)
+            .where(OpsUser.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return await self._session.scalar(query)
+
     async def add(self, *, username: str, password_hash: str, role: OpsRole) -> OpsUser:
         user = OpsUser(username=username, password_hash=password_hash, role=role)
         self._session.add(user)

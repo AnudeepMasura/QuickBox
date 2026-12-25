@@ -155,6 +155,13 @@ class DeskWorld:
         async with self.sessions.begin() as session:
             await SuppressionRepository(session).add(case.customer_phone_hash)
 
+    async def store(self, conversation_id: uuid.UUID, text: str) -> None:
+        """A customer message nobody has handled yet: it arrived while the desk held the lock."""
+        async with self.sessions.begin() as session:
+            await ConversationRepository(session).add_message(
+                conversation_id, sender=MessageSender.CUSTOMER, body=text
+            )
+
     async def say(self, conversation_id: uuid.UUID, text: str) -> None:
         async with self.sessions.begin() as session:
             await ConversationRepository(session).add_message(
@@ -503,6 +510,29 @@ async def test_an_opted_out_customer_is_never_messaged(world: DeskWorld) -> None
         await world.desk.reply(conversation_id, world.me, "Hello")
 
     assert await world.messages(conversation_id, MessageSender.DESK) == []
+
+
+@pytest.mark.parametrize("stop", ["STOP", "message band karo", "मैसेज मत भेजो"])
+async def test_a_stop_not_yet_handled_blocks_a_reply(world: DeskWorld, stop: str) -> None:
+    # Not on the opt-out list yet: the bot handles it once the desk lets go of the lock.
+    conversation_id = await world.conversation("mine")
+    await world.store(conversation_id, stop)
+
+    with pytest.raises(CustomerOptedOutError):
+        await world.desk.reply(conversation_id, world.me, "Hello")
+
+    assert await world.messages(conversation_id, MessageSender.DESK) == []
+
+
+async def test_a_waiting_message_that_is_not_a_stop_lets_the_reply_through(
+    world: DeskWorld,
+) -> None:
+    conversation_id = await world.conversation("mine")
+    await world.store(conversation_id, "Please call me after 6")
+
+    await world.desk.reply(conversation_id, world.me, "We will call you at 6.")
+
+    assert len(await world.messages(conversation_id, MessageSender.DESK)) == 1
 
 
 async def test_a_closed_case_takes_no_reply(world: DeskWorld) -> None:

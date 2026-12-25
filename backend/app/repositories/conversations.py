@@ -43,6 +43,24 @@ class ConversationRepository:
         )
         return (await self._session.scalars(query)).one_or_none()
 
+    async def unhandled_customer_texts(self, conversation_id: uuid.UUID) -> list[str]:
+        """Every customer message after `last_handled_message_id`, oldest first."""
+        handled = (
+            select(Conversation.last_handled_message_id)
+            .where(Conversation.id == conversation_id)
+            .scalar_subquery()
+        )
+        query = (
+            select(Message.body)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.sender == MessageSender.CUSTOMER,
+                Message.id > func.coalesce(handled, 0),
+            )
+            .order_by(Message.id)
+        )
+        return list((await self._session.scalars(query)).all())
+
     async def add_message(
         self,
         conversation_id: uuid.UUID,

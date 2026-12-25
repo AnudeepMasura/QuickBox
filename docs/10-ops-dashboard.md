@@ -54,7 +54,10 @@ Backend rules (`app/services/desk.py`), the same whatever the page shows:
   is `409 conversation_busy` ("try again in a moment"), never a wait on a slow TMS call.
 - Only the person holding a conversation may reply or close it (`409 not_your_conversation`).
   A closed case takes no reply (`409 case_closed`).
-- A reply checks the opt-out list in the same transaction (`409 customer_opted_out`).
+- A reply checks the opt-out list in the same transaction (`409 customer_opted_out`), and
+  is refused the same way while a STOP the bot has not handled yet is waiting (it arrived
+  while the desk held the lock; `is_opt_out`, the rule the bot applies at the desk). The
+  bot handles that STOP right after, or `recover()` within minutes.
   Desk messages are stored only by `DeskService.reply()` (`tests/test_desk_send_path.py`).
 - Closing sets the outcome `closed_by_desk`. It is **not** counted as rescued: nothing
   of ours proves the delivery was saved.

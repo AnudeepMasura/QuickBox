@@ -192,7 +192,10 @@ bash scripts/check-sensitive-files.sh
   tokens are opaque and stored only as SHA-256; passwords are argon2id (`app/security/passwords.py`),
   hashed in a worker thread behind the app's hash limiter. Role and `is_active` are read
   from the DB on every request. Accounts come only from `app.cli.create_ops_user`: no
-  default users, never a password as a command-line argument. Threat model: `docs/08-security.md`.
+  default users, never a password as a command-line argument. `sign_in` re-reads the user
+  row `FOR UPDATE` before adding a session (a reset or switch-off in the meantime wins);
+  anything that changes a password or `is_active` must update that row before it ends
+  sessions, in one transaction. Threat model: `docs/08-security.md`.
 - **Customer chat** (`docs/09-customer-chat.md`): routes under `/api/v1/chat` depend on
   `open_chat` (the signed link in `X-Chat-Token`, checked before the body; anything wrong is
   a 404) and are listed in `CHAT_LINK` in `tests/test_route_guards.py`. The token never goes
@@ -201,7 +204,8 @@ bash scripts/check-sensitive-files.sh
   answers them in a background task, and `recover()` is the safety net.
 - **Ops desk** (`docs/10-ops-dashboard.md`): desk actions live in `DeskService` and each one
   holds the conversation lock (try-lock; busy = `409 conversation_busy`) plus a row lock.
-  Only the holder replies or closes; a reply checks the opt-out list; **desk messages are
+  Only the holder replies or closes; a reply checks the opt-out list and any STOP not yet
+  handled (`unhandled_customer_texts` + `is_opt_out`); **desk messages are
   stored only by `DeskService.reply()`** (`tests/test_desk_send_path.py`). Every desk action
   adds a SYSTEM note with `author_id` (the audit trail). A desk close is `closed_by_desk`,
   never a rescue. Abuse cases (`ended_politely`) sit on the queue until picked up and stay
