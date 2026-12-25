@@ -17,7 +17,7 @@ verified. Never record a result that was not observed.
 | 9 | Operations dashboard | **Done**: desk list, takeover / reply / close under the conversation lock, abuse cases on the queue (R-34), audit notes, ops head's numbers with the ₹10 line, cookie sessions, `manage_ops_user` CLI. Checked end to end in a real browser (54 checks). LLM prices not set (cost shows as unknown); no React component tests |
 | 10 | Evaluator endpoints | Not started: needs the evaluator's contract (Q1) |
 | 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
-| 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. Same author for set and rules; Gemini still never run |
+| 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. A post-commit security review closed a yes-gate bypass (questions, cut messages). Same author for set and rules; Gemini still never run |
 | 13 | Testing and security audit | Not started |
 | 14 | Deployment and submission | Not started |
 
@@ -1529,6 +1529,36 @@ Needs a human decision:
   - the phrase lists are one author's; native speakers or desk staff should review them and write a
     second held-out set before the numbers are quoted as real-world recall
 ```
+
+### After the commit: automated security review (fix in a follow-up commit)
+
+An automated review of `b845eb8` flagged the composed yes (`app/nlu/confirmation.py`) as a
+**confirmation-gate bypass** (medium). It was right, and the hole was wider than flagged:
+
+- **A question read as a yes.** "Is that right?", "is it correct", "सही है?" are built only
+  from words in the yes sets, and the composed rule was an unordered bag of words; the
+  normaliser drops the "?". The older exact-match path had the same gap ("Correct?",
+  "ok?", "yes?"). A yes after a read-back submits the TMS write.
+- **The cut could hide a "but".** The yes rule read the message after the 2,000-character
+  cut, so "yes, yes, … but not tomorrow" read as a yes. Removing the 6-word cap earlier in
+  the phase made this reachable; the claim then that the cap "added no safety" was wrong.
+- **The LLM path had both holes** (the second one since Phase 5): the policy submits on any
+  `confirm`, and the LLM reads only the first 1,000 characters.
+
+Fixed test-first (14 failing tests first): any "?" (ASCII or full-width) means no yes; a
+composed yes must start with a yes word, after at most one opener ("ji", "that's", "it
+is"); the yes rule reads the whole message; an LLM `confirm` on a question or on a message
+the LLM saw only part of becomes `unclear`, and the bot asks again.
+
+| Check (observed 2026-12-25) | Result |
+|---|---|
+| Rules on the 300 gold conversations | ✅ identical: final yes 209/209, request turns not read as yes / no 220/220 |
+| Replays (pack and held-out, rules only and oracle) | ✅ all four identical to before the fix (284/300, 300/300, 61/62, 62/62) |
+| Mutation checks | ✅ **31/31** caught (8 new: questions allowed, unordered yes, no yes word, no openers, no full-width mark, yes read on the cut message, LLM confirm on a cut message, LLM confirm on a question, cut ignoring the rules' cut) |
+| Backend tests | ✅ **1571 passed** (1249 unit + 322 integration), 4 skipped (opt-in live tests) |
+| ruff check / format | ✅ clean |
+
+Cost: a customer who answers the read-back with "ok?" or "sahi hai?" is asked again.
 
 ### How much to trust these numbers
 

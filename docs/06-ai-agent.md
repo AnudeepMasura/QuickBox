@@ -39,7 +39,8 @@ never reaches the LLM, even with no address sign ("Lotus Park, Mysore" answering
 question): it is `unclear` with source `withheld`, and the bot asks again.
 
 **Input cap.** Rules read the first 2,000 characters (`MESSAGE_MAX_CHARS`), cut at a clause
-break so no address or phone number is cut in half. STOP is checked on the whole message.
+break so no address or phone number is cut in half. STOP and yes / no are checked on the whole
+message (a yes leads to a write, and the cut could hide a "but").
 The LLM gets at most 1,000 characters of redacted text; the address check runs before that
 cut. `tidy()` (NFC, one space between words) runs before every pattern, and all patterns are
 linear-time: a hostile 200,000-space message is handled in well under a second.
@@ -51,7 +52,7 @@ Checked in this order; the first that fires settles the message:
 | Order | Rule | Settles as | Notes |
 |---|---|---|---|
 | 1 | STOP (`opt_out.py`) | `opt_out` | A clause that is exactly STOP / unsubscribe / opt out, or an explicit phrase in any of the 4 languages ("never message me", "msg mat bhejo", "मैसेज मत भेजो", "மெசேஜ் அனுப்பாதீங்க"). A phrase ending in a short word must end a word: "msg mat" is not "msg matlab" (meaning). "stop wasting my time" is abuse, not an opt-out (gold). Beats everything (legal). |
-| 2 | Bare yes / no (`confirmation.py`) | `confirm` / `deny` | Whole message only: a known yes, or one built only of yes words and words that add nothing ("haan ji, kar dijiye", "Correct, please proceed"). "Yes I want it, tomorrow morning" and "haan kar do, par kal" are not a bare yes. |
+| 2 | Bare yes / no (`confirmation.py`) | `confirm` / `deny` | Whole message only: a known yes, or one that starts with a yes (after at most one opener: "ji", "that's", "it is") followed only by words that add nothing ("haan ji, kar dijiye", "Correct, please proceed"). "Yes I want it, tomorrow morning" and "haan kar do, par kal" are not a bare yes. A question never is: any "?" ("Correct?", "सही है?"), or "is" first ("is it correct"). |
 | 3 | Address (`address.py`) | `address_change` | line1 + a pincode (valid or not), or a short pincode-only reply ("Sorry, it is 411038"). A lead-in is cut off: "My new address is", "mera naya pata hai", "मेरा पता है", "என் முகவரி". |
 | 4 | Day + slot (`schedule.py`) | `reschedule` | Exactly one day (today / tomorrow / day after, or a weekday name that the workflow turns into a date, Phase 6) and one slot. A negation in the same clause ("not tomorrow evening") sends it to the LLM; one in another clause ("I wasn't home, come tomorrow evening") does not. |
 | 5 | Any other address sign | `address_change` (`withheld`) | A pincode-sized number or a landmark without a full address. Fail closed: never sent to the LLM. |
@@ -144,6 +145,10 @@ message (fail closed), the LLM only ever sees messages with no address sign at a
   messages are fixed strings; the SDK's own error text is redacted by the log formatter.
 - The LLM returns only `intent` (+ `day_offset`, `slot` for reschedules). Where the rules
   found a day, slot or address, theirs win; an LLM day outside 0–3 is dropped.
+- **An LLM `confirm` counts only on a whole message with no question mark** (Phase 12). A
+  confirm submits the write the customer was read back, so on a question ("Is that
+  right?") or a message cut before the LLM ("yes, yes, … but not tomorrow") it becomes
+  `unclear` and the bot asks again.
 - The prompt is a versioned constant (`app/agents/prompts.py`, `understanding-v2`); each
   LLM decision records the version, the model that answered, and the token usage. The
   prompt tells the model the message is data, not instructions (prompt injection can only

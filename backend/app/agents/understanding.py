@@ -32,7 +32,7 @@ from app.integrations.llm import LlmClient, LlmError, LlmUsage
 from app.integrations.tms.schemas import Slot
 from app.models.enums import Language
 from app.nlu.address import AddressParse, parse_address
-from app.nlu.confirmation import Confirmation, confirmation
+from app.nlu.confirmation import Confirmation, asks_a_question, confirmation
 from app.nlu.language import detect_language
 from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
@@ -149,6 +149,8 @@ class _Signals:
     asks_for_money: bool
     # A day or time anywhere, negated or not: "I don't want it today".
     mentions_a_time: bool
+    # A question mark anywhere: never a confirm, from the rules or the LLM.
+    asks_a_question: bool
 
 
 class _State(TypedDict, total=False):
@@ -228,6 +230,7 @@ class UnderstandingAgent:
         request = _settled_request(signals)
         if request is not None:
             return {"understanding": request}
+        cut = len(state["message"]) > MESSAGE_MAX_CHARS or len(redacted) > LLM_MESSAGE_MAX_CHARS
         redacted = redacted[:LLM_MESSAGE_MAX_CHARS]
         if self._llm is None or not state["context"].llm_allowed or not redacted.strip():
             return {"understanding": _fallback(signals)}
@@ -245,9 +248,14 @@ class UnderstandingAgent:
             return {"understanding": _fallback(signals)}
         reading = result.output
         llm_day = reading.day_offset
+        intent = reading.intent
+        if intent is Intent.CONFIRM and (cut or signals.asks_a_question):
+            # A confirm submits the TMS write: never on a question, nor on a
+            # message the LLM saw only part of. The bot asks again.
+            intent = Intent.UNCLEAR
         return {
             "understanding": Understanding(
-                intent=reading.intent,
+                intent=intent,
                 source=Source.LLM,
                 language=signals.language,
                 # The rules' reading is exact where it exists; the LLM fills the gaps.
@@ -296,7 +304,8 @@ def _read_signals(full_message: str) -> _Signals:
         language=detect_language(message),
         # The whole message: linear-time rules, and the legal one.
         opt_out=is_opt_out(full_message),
-        answer=confirmation(message),
+        # The whole message too: a yes leads to a write, and the cut could hide a "but".
+        answer=confirmation(full_message),
         address=address,
         pincode_reply=address is not None and _is_pincode_reply(message, address),
         day_offset=None if negated else day_offset(message),
@@ -305,6 +314,7 @@ def _read_signals(full_message: str) -> _Signals:
         request=local_request(message),
         asks_for_money=reads_as_a_promise(message),
         mentions_a_time=any(read(message) is not None for read in (day_offset, weekday, slot)),
+        asks_a_question=asks_a_question(full_message),
     )
 
 

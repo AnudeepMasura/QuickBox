@@ -177,7 +177,8 @@ bash scripts/check-sensitive-files.sh
   address checks, in `_classify` and `read_locally`; a new fast path goes after them too.
   A rule that ends a conversation without a read-back (abuse) takes only unmistakable words.
   Every regex runs on `tidy()` text with bounded quantifiers (linear time, tested). The LLM picks
-  from a schema (intent, day, slot); it never decides a write. Prompts are versioned
+  from a schema (intent, day, slot); it never decides a write, and its `confirm` counts
+  only on a whole message with no question mark (rules: a question is never a yes). Prompts are versioned
   constants in `app/agents/prompts.py`: change the text, bump the version. Test with
   `tests/llm_fakes.py` (records every prompt: assert no PII in it); never log a prompt,
   an answer or an SDK error message. LangSmith tracing stays off (Settings refuses it).

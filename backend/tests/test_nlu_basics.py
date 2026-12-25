@@ -143,6 +143,10 @@ def test_other_messages_are_not_opt_outs(text: str) -> None:
         "ஆமா, சரிதான்",
         # Long, but every word only confirms.
         "haan ji bilkul sahi hai kar dijiye",
+        # What may come before the yes itself.
+        "That's right",
+        "it is correct",
+        "ji haan",
     ],
 )
 def test_a_plain_yes_is_a_confirmation(text: str) -> None:
@@ -179,6 +183,28 @@ def test_a_plain_no_is_a_denial(text: str) -> None:
     ],
 )
 def test_a_yes_or_no_with_more_to_say_is_not_a_bare_answer(text: str) -> None:
+    assert confirmation(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Asked back, with or without a question mark: never an explicit yes (R-15).
+        "Is that right?",
+        "is it correct",
+        "Is that ok?",
+        "is it confirmed?",
+        "Do it right?",
+        "सही है?",
+        "sahi hai?",
+        "சரி?",
+        "Correct?",
+        "ok?",
+        "yes?",
+        "Yes\uff1f",  # a full-width question mark
+    ],
+)
+def test_a_question_is_never_a_yes(text: str) -> None:
     assert confirmation(text) is None
 
 

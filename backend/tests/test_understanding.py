@@ -173,7 +173,40 @@ def test_read_locally_leaves_the_rest_to_the_llm() -> None:
     assert read_locally("Aaj match kaun jeeta?") is None
 
 
+def test_a_long_run_of_yes_hiding_more_is_not_a_yes() -> None:
+    # Past the rules' 2,000-character cut the customer says more: the yes rule
+    # must read the whole message, or the cut would hide the "but".
+    understanding = read_locally("yes, " * 500 + "but not tomorrow")
+
+    assert understanding is None or understanding.intent is not Intent.CONFIRM
+
+
 # ---------- the LLM, on redacted text ----------
+
+
+@pytest.mark.parametrize("message", ["Is that right?", "Is that right\uff1f", "सही है?"])
+async def test_the_llm_cannot_confirm_a_question(message: str) -> None:
+    # A confirm leads straight to a TMS write: a question is never one, whoever reads it.
+    understanding = await UnderstandingAgent(FakeLlm({"intent": "confirm"})).understand(message)
+
+    assert understanding.intent is Intent.UNCLEAR
+    assert understanding.source is Source.LLM
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "go ahead and book it, " * 60 + "actually wait, not tomorrow",
+        # Past the rules' cut, though its redacted part is short ([PHONE]).
+        (str(10**24) + " ") * 90 + "actually wait, not tomorrow",
+    ],
+    ids=["past-the-llm-cut", "past-the-rules-cut"],
+)
+async def test_the_llm_cannot_confirm_what_it_did_not_see(message: str) -> None:
+    # The LLM reads only part of a long message; the rest may take the yes back.
+    understanding = await UnderstandingAgent(FakeLlm({"intent": "confirm"})).understand(message)
+
+    assert understanding.intent is Intent.UNCLEAR
 
 
 async def test_the_llm_decides_what_the_rules_cannot() -> None:
