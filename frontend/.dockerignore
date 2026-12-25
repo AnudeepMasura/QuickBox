@@ -2,6 +2,12 @@
 node_modules/
 .next/
 coverage/
+# Browser tests run against a local build, never inside the image.
+e2e/
+playwright.config.ts
+test-results/
+playwright-report/
+blob-report/
 *.tsbuildinfo
 .env
 .env.*

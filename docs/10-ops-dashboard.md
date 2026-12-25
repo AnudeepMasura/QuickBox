@@ -123,7 +123,11 @@ envelope `{"error": {"code", "message", "request_id"}}`.
 - The browser never sees the session token. `/login` is a Server Action: it signs in
   against the API and sets `rf_desk_session`, an `httpOnly` cookie (`secure` in staging
   and production, `SameSite=Lax`, with the session's own expiry). Sign-out deletes the
-  session in the API and the cookie.
+  session in the API and the cookie. Sign-in waits up to 10 s for the API
+  (`SIGN_IN_TIMEOUT_MS`), other calls 3 s: password checks queue behind the API's hash
+  limiter (4 at a time, about 0.16 s each here) when a shift signs in together, and a
+  shorter wait would report a sign-in the API completes as "not answering" (Phase 14, seen
+  in the browser tests on a loaded machine).
 - Pages are Server Components. They read the cookie, call the API with a bearer token
   (`src/lib/ops/backend.ts`) and validate every answer's shape before rendering it
   (`src/lib/ops/types.ts`). An expired session sends you to `/login`.

@@ -1,5 +1,7 @@
 import type { NextConfig } from "next";
 
+import { contentSecurityPolicy } from "./src/lib/security/csp";
+
 const nextConfig: NextConfig = {
   // Self-contained server bundle in .next/standalone, so the Docker image
   // ships without the full node_modules tree.
@@ -21,6 +23,10 @@ const nextConfig: NextConfig = {
           // Browsers ignore it over plain http, so local development is unaffected;
           // over https it keeps the session cookie off any http request.
           { key: "Strict-Transport-Security", value: "max-age=31536000" },
+          {
+            key: "Content-Security-Policy",
+            value: contentSecurityPolicy({ development: process.env.NODE_ENV === "development" }),
+          },
         ],
       },
       // The customer chat: its link is a password for one conversation. The token

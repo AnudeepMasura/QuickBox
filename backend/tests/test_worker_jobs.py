@@ -5,7 +5,7 @@ from collections.abc import Callable
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import Settings
-from app.core.database import create_db_engine
+from app.core.database import create_lock_engine
 from app.services.conversation import STALE_MESSAGE_AFTER
 from app.workers.jobs import (
     CONVERSATION_RECOVERY_INTERVAL_SECONDS,
@@ -22,7 +22,7 @@ def intervals(settings: Settings) -> dict[str, float]:
     jobs = build_jobs(
         settings,
         sessions=async_sessionmaker(),
-        engine=create_db_engine(settings),  # never connects: the jobs are not run
+        lock_engine=create_lock_engine(settings),  # never connects: the jobs are not run
         tms=make_client(FakeTms(), FakeLimiter(), Recorder()),
         llm=FakeLlm(),
     )

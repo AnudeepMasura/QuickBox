@@ -25,6 +25,12 @@ import {
 import { isIsoTime, isOneOf, isRecord } from "@/lib/validate";
 
 export const LOGIN_PATH = "/api/v1/auth/login";
+/**
+ * Sign-in checks an argon2id hash behind the backend's hash limiter: when a shift
+ * signs in at once the checks queue, and the default 3 s would report a sign-in the
+ * backend completes as "not answering".
+ */
+export const SIGN_IN_TIMEOUT_MS = 10_000;
 export const LOGOUT_PATH = "/api/v1/auth/logout";
 export const ME_PATH = "/api/v1/auth/me";
 export const CONVERSATIONS_PATH = "/api/v1/ops/conversations";
@@ -107,7 +113,9 @@ export async function signIn(client: ApiClient, username: string, password: stri
   if (!fits(username, MAX_USERNAME_LENGTH) || !fits(password, MAX_PASSWORD_LENGTH)) {
     return { kind: "invalid" };
   }
-  const response = await reach(() => client.post(LOGIN_PATH, { username, password }));
+  const response = await reach(() =>
+    client.post(LOGIN_PATH, { username, password }, { timeoutMs: SIGN_IN_TIMEOUT_MS }),
+  );
   if (response === null) return { kind: "unavailable" };
   switch (response.status) {
     case HTTP_OK: {

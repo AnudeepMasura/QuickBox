@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import nextConfig from "../next.config";
+import { contentSecurityPolicy } from "./lib/security/csp";
 
 async function headersFor(source: string): Promise<Record<string, string>> {
   if (!nextConfig.headers) throw new Error("next.config.ts sets no headers");
@@ -37,5 +38,13 @@ describe("next.config headers", () => {
     const sources = (await nextConfig.headers()).map((r) => r.source);
 
     expect(sources.indexOf("/:path*")).toBeLessThan(sources.indexOf("/chat"));
+  });
+});
+
+describe("next.config Content-Security-Policy", () => {
+  it("sends the production policy on every page", async () => {
+    const every = await headersFor("/:path*");
+
+    expect(every["content-security-policy"]).toBe(contentSecurityPolicy({ development: false }));
   });
 });

@@ -18,8 +18,8 @@ verified. Never record a result that was not observed.
 | 10 | Evaluator endpoints | Not started: needs the evaluator's contract (Q1) |
 | 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
 | 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. A post-commit security review closed a yes-gate bypass (questions, cut messages). Same author for set and rules; Gemini still never run |
-| 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them; a review of the commit then found the pincode cap resettable and pending write bodies kept by retention, both fixed. 26/26 and 10/10 mutants caught. CSP, Playwright, DB pool sizing open. **Retention period needs a human decision** |
-| 14 | Deployment and submission | Not started |
+| 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them; a review of the commit then found the pincode cap resettable and pending write bodies kept by retention, both fixed. 26/26 and 10/10 mutants caught. CSP, Playwright, DB pool sizing open (done in Phase 14). **Retention period needs a human decision** |
+| 14 | Deployment and submission | **Done**: a separate lock engine and a cap on concurrent answers (a burst of 65 answers, STOPs and takeovers runs with no pool timeout); a Playwright suite in Chrome against the standalone server (9 tests: sign-in, desk, metrics per role, customer chat, headers, no console error); a Content-Security-Policy on every page (`'unsafe-inline'` needed, proven in the browser); a 10 s sign-in wait; demo data CLI; deployment runbook; README with results, demo script and limitations. **Docker and CI still never run** (no Docker here) |
 
 ---
 
@@ -1691,3 +1691,125 @@ when nobody knows whether the first one landed.
   still reach the LLM: accepted residual risk (docs/06).
 - Phase 10 still needs Q1. Earlier open items stand: Q1 to Q5, Docker unverified, native
   Hindi and Tamil review, MFA, per-IP limits, base-image CVE scan (needs Docker, Phase 14).
+
+---
+
+## Phase 14: Deployment and submission
+
+Started 2026-12-25 after approval ("go"), with Phase 10 still waiting for Q1.
+
+### Completed
+
+- **Database pool under load** (Phase 13 open item). A load test came first
+  (`tests/integration/test_conversation_load.py`: 20 answers with a slow LLM, 25 STOPs and
+  20 desk takeovers at once, on pools sized like production). On the old setup it failed
+  with 6–10 pool timeouts, and 25+ once the STOP burst was added: an answer holds a lock
+  connection while it waits for a session from the same pool. The fix:
+  - advisory locks take their connection from their own engine (`create_lock_engine`,
+    5 + 15), used by `ConversationService`, `TmsWriteService`, `DeskService` and the job
+    runner;
+  - each process answers at most `MAX_CONCURRENT_ANSWERS` (5) messages at once
+    (`anyio.CapacityLimiter` around `drain()` and `_resume`).
+- **Demo data**: `python -m app.cli.demo_data create|remove`. Three synthetic cases
+  (English, Hindi, Tamil, `AWBDEMO…`) with their conversations opened through
+  `OutreachService.open_for()`, which only opens their own. It refuses to run in staging or
+  production, and `remove` takes only demo rows.
+- **Playwright browser tests** (`frontend/e2e`, `npm run e2e`): the real API on port 8001
+  and the standalone production server (what the Docker image runs) on 3100, in the
+  installed Chrome. The global setup seeds demo data and two accounts with random passwords
+  (sent on stdin); the teardown removes the data and switches the accounts off. 9 tests:
+  - sign-in, wrong then right;
+  - anonymous visitors sent to sign-in;
+  - the desk finds a case by AWB, takes it over and replies;
+  - metrics for the head, not for the desk;
+  - the customer chat (the bot reads back a switch to paying online), and a broken link;
+  - security headers on public, desk and head pages.
+  Every test fails on a console error or a page error, which is how a CSP violation shows.
+- **Content-Security-Policy** on every page (`src/lib/security/csp.ts`, sent by
+  `next.config.ts`): only this origin for scripts, styles, fonts, images and requests; no
+  plugins, no framing, no `<base>` or form-target rewrites; `'unsafe-eval'` only in
+  `next dev`. Tried strict first (below).
+- **Sign-in waits 10 s** for the API (`SIGN_IN_TIMEOUT_MS`; other calls keep 3 s), through
+  a new per-request `timeoutMs` in the API client.
+- **Docker** (read, not run): the frontend healthcheck uses `/login` (static; `/` now
+  redirects anonymous visitors), and the E2E files stay out of the image's build context.
+- **Docs**: `docs/12-deployment.md`, the runbook (what runs and what is public, settings,
+  first deploy, reverse proxy, connection budget, backups, operations, checks before going
+  live). README: status, measured results, demo script, limitations. CLAUDE.md: the
+  lock-engine and CSP rules, the new commands. docs/08 and docs/10 updated.
+
+### Verification
+
+| Check (observed 2026-12-25) | Result |
+|---|---|
+| Backend tests | ✅ **1693 passed**, 4 skipped (opt-in live tests). After that run, only the Hindi demo case's amount changed; its 6 tests were rerun and passed |
+| ruff check / format, `alembic check` | ✅ clean (201 files); no new migration |
+| Load test | ✅ 12/12 runs passed after the Windows filter (below). Mutants: no cap, a cap too high, and desk locks on the session pool are all caught. One survivor, "answers lock on the session pool", is equivalent at this size: the cap of 5 keeps a process at 15 connections, exactly the session pool. The lock engine stays: moving the desk's locks to the session pool is caught |
+| Frontend | ✅ **319 tests** (18 files), lint, typecheck, production build |
+| Browser tests (Chrome) | ✅ **9/9** in 3 runs on the standalone server, after the fixes below. Strict `script-src 'self'` was seen failing (every page), and the head's metrics page under `style-src 'self'`. Teardown leaves 0 demo cases and 0 active test accounts; ports free afterwards |
+| `next dev` under its policy | ✅ the sign-in page loads in Chrome with no console error |
+| Red step for the new unit tests | ✅ seen failing first: the CSP module and header tests, the per-request timeout, sign-in's timeout |
+| Replays | ✅ all four unchanged: pack rules only 284/300, oracle 300/300 (51 LLM calls), held-out 61/62 (HELD029) and 62/62 (9 calls); `safety/one_write`, `safety/no_promise` and `privacy/llm` passed in every conversation |
+| `npm audit` | ✅ 0 vulnerabilities (with `@playwright/test`); backend dependencies unchanged |
+| Secret scan (all history and this diff, against the real `.env` values and key patterns) | ✅ nothing found |
+| Sensitive-files guard, leak scan, two-way digit check | ✅ clean after one fix (below) |
+| `docker compose up --build`, the CI workflow on GitHub | ❌ **not run**: no Docker on this machine, nothing pushed. The compose file parses (`healthcheck` checked) |
+
+### Security review (backend-security-checklist, scope: Phase 14 diff)
+
+| Area | Result |
+|---|---|
+| Secrets | PASS: no key, token or password in the diff or history; E2E passwords are random, go in on stdin and are never logged |
+| Test accounts in a deployed database | PASS: the E2E setup runs `demo_data` first, which refuses in staging/production (tested) |
+| Shell and SQL | PASS: `execFileSync` with argument arrays; the only shell command is a constant; ORM with bound parameters |
+| Auth | PASS: no new routes; the longer sign-in wait changes no rule (lockout counted before the password check) |
+| Logs and DB errors | PASS: the lock engine shares `ENGINE_OPTIONS` (`hide_parameters=True`); the CLI prints synthetic AWBs and counts |
+| Web surface | PASS: CSP on every page. Accepted: `'unsafe-inline'` for scripts and styles (docs/08) |
+| Dependencies | PASS: `npm audit` 0; lockfile updated |
+
+### Found on the way
+
+- **The guide's SRI recipe does not work here.** The Next.js CSP guide pairs experimental
+  SRI with `script-src 'self'`. In Chrome every page lost hydration: SRI hashes script
+  files, but the App Router puts the page's RSC payload in inline scripts. The policy uses
+  the guide's no-nonce form instead, and SRI was removed (it no longer bought anything).
+- **The metrics page sizes its bars with `style` attributes**, which `style-src 'self'`
+  blocks. The desk user's visit didn't catch it (a desk user sees no numbers). Allowed
+  `'unsafe-inline'` for styles rather than rebuilding approved Phase 9 UI, and the head's
+  page now has its own security test.
+- **A flaky test was a real timeout.** On a loaded machine one run failed with "Sign-in is
+  not answering": the 3 s client timeout ran out while the API was still checking the
+  password. One argon2id check takes about 0.16 s here, behind a limiter of 4, so a shift
+  of 40 signing in together queues for about 1.6 s before any load: the API completes
+  sign-ins the page reports as failed. Fixed with the 10 s sign-in wait (tests first).
+- **A second test race:** after a refused sign-in React resets the form, and a test that
+  typed before the reset lost its password. The test now waits for the reset, which also
+  checks that a refused password is cleared.
+- **`next start` does not support `output: "standalone"`** (a warning my first output
+  filter hid). The tests now run `.next/standalone/server.js` with the static files copied
+  next to it, as `frontend/Dockerfile` does: they test the artifact that ships.
+- **A synthetic amount matched the pack.** The Hindi demo case's COD amount appears in the
+  pack (the two-way digit check). Changed to a value that appears in neither pack file.
+- **A CPython bug on Windows:** a pool closing connections can raise a stray
+  `ConnectionResetError` from the Proactor event loop's `_call_connection_lost`. It was
+  reproduced with SQLAlchemy and asyncpg alone, with no app code. The load test filters
+  exactly that error (Windows, that exception, that callback) and passes every other loop
+  error on, with a test. The replay prints the same message once at start-up, and its
+  scores are unaffected.
+- **Demo cases cannot complete a TMS write**: the sandbox refuses their made-up AWBs
+  (404, docs/03), so a confirmed change goes to the desk with a note, and a STOP's TMS call
+  is refused too (our own opt-out list still holds). The README's demo script says so and
+  points to sandbox shipments for a write-back that succeeds. Found by reading the code and
+  the TMS docs, not by running it.
+
+### Open items
+
+- **Docker and CI never run.** Install Docker, run `docker compose up --build`, sign in
+  and send a chat message through the containers; push (with approval) and watch CI. A CI
+  job for the browser tests was not added, because it could not be checked here.
+- Base images are not pinned by digest or scanned for CVEs (needs Docker).
+- **Decisions for Dellivery:** `PERSONAL_DATA_RETENTION_DAYS` (90 is our default), the LLM
+  prices for the cost figure, a Gemini key (the LLM path has never run live), Q1 to Q5.
+- Phase 10 still needs Q1 (the evaluator's contract).
+- Earlier open items stand: native Hindi and Tamil review of the replies, MFA, per-IP
+  limits (documented as the reverse proxy's job in docs/12), no `server-only` guard.

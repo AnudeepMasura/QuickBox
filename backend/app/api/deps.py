@@ -70,7 +70,7 @@ def get_desk_service(request: Request) -> DeskService:
     settings: Settings = state.settings
     return DeskService(
         state.db_sessions,
-        lock_engine=state.db_engine,
+        lock_engine=state.db_lock_engine,
         links=ChatLinkSigner(settings.secret_key),
         frontend_url=str(settings.frontend_url),
         link_ttl=timedelta(days=settings.chat_link_ttl_days),

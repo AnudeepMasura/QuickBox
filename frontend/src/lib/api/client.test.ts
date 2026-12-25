@@ -135,6 +135,23 @@ describe("createApiClient", () => {
     expect(response.body).toBeNull();
   });
 
+  it("lets one request wait longer than the client's timeout", async () => {
+    // Answers after 50 ms unless the abort signal fires first.
+    const slowFetch: typeof fetch = (_input, init) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(jsonResponse({ ok: true })), 50);
+        const signal = init?.signal;
+        signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        });
+      });
+    const client = createApiClient({ baseUrl: BASE_URL, timeoutMs: 10, fetchImpl: slowFetch });
+
+    await expect(client.post("/slow", {}, { timeoutMs: 1000 })).resolves.toMatchObject({ status: 200 });
+    await expect(client.post("/slow", {})).rejects.toMatchObject({ kind: "timeout" });
+  });
+
   it("times out a post like a get", async () => {
     const client = createApiClient({ baseUrl: BASE_URL, timeoutMs: 10, fetchImpl: hangingFetch });
 

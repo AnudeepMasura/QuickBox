@@ -18,7 +18,7 @@ from app import __version__
 from app.api import health
 from app.api.v1.router import api_v1_router
 from app.core.config import DEPLOYED_ENVIRONMENTS, Settings, get_settings
-from app.core.database import create_db_engine, create_session_factory
+from app.core.database import create_db_engine, create_lock_engine, create_session_factory
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import (
@@ -53,13 +53,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # One pooled engine and one Redis client per process, shared by requests.
+        # Pooled engines (sessions, advisory locks) and one Redis client per process.
         app.state.db_engine = create_db_engine(settings)
+        app.state.db_lock_engine = create_lock_engine(settings)
         app.state.db_sessions = create_session_factory(app.state.db_engine)
         app.state.redis = create_redis_client(settings)
         app.state.password_hash_limiter = anyio.CapacityLimiter(PASSWORD_HASH_CONCURRENCY)
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(app.state.db_engine.dispose)
+            cleanup.push_async_callback(app.state.db_lock_engine.dispose)
             cleanup.push_async_callback(app.state.redis.aclose)
             app.state.conversations = _conversation_service(app, cleanup)
             yield
@@ -77,7 +79,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return build_conversation_service(
             settings,
             sessions=app.state.db_sessions,
-            engine=app.state.db_engine,
+            lock_engine=app.state.db_lock_engine,
             tms=tms,
             llm=build_llm_client(settings, http=llm_http),
         )

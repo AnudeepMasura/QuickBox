@@ -6,13 +6,28 @@ fixes it (reschedule, address correction, prepaid conversion, return-to-origin, 
 or hand-off to a human) and updates the Transport Management System (TMS). An
 operations dashboard lets staff watch and take over.
 
-> **Status:** Phase 0 (project foundation). See [PROGRESS.md](PROGRESS.md).
-> Conventions and rules: [CLAUDE.md](CLAUDE.md).
+> **Status:** phases 0–9 and 11–14 are done; Phase 10 (evaluator endpoints) waits for
+> the evaluators' contract. See [PROGRESS.md](PROGRESS.md). Conventions and rules:
+> [CLAUDE.md](CLAUDE.md). Deploying: [docs/12-deployment.md](docs/12-deployment.md).
+
+## Results so far
+
+Measured on this machine; how each is produced is in
+[docs/11-evaluation-harness.md](docs/11-evaluation-harness.md).
+
+| Check | Result |
+|---|---|
+| Pilot pack, 300 gold conversations, rules only (no LLM) | 284 / 300 reach the gold outcome |
+| Same, with an oracle LLM (the gold label as the LLM's answer: an upper bound, **not** the agent's score) | 300 / 300 |
+| Held-out set, 62 synthetic conversations written before the last rule changes, rules only | 61 / 62 |
+| Gemini on the pack | **not measured**: no Gemini key was available |
+| Safety checks in every replay above: one write at most (`safety/one_write`), no promise words (`safety/no_promise`), no phone number or address in an LLM prompt (`privacy/llm`) | passed in every conversation |
+| Backend tests / frontend unit tests / browser tests (Chrome) | 1693 passed, 4 opt-in live tests skipped / 317 passed / 9 passed |
 
 ## Stack
 
 Next.js 16 · TypeScript · Tailwind v4 · shadcn/ui ┃ FastAPI · Pydantic v2 · SQLAlchemy 2 (async)
-┃ PostgreSQL 16 · Redis 7 ┃ Docker Compose ┃ pytest · Vitest
+┃ PostgreSQL 16 · Redis 7 ┃ Docker Compose ┃ pytest · Vitest · Playwright
 
 ## URLs (local)
 
@@ -41,7 +56,11 @@ cp .env.example .env
 # Use URL-safe characters for the password, e.g.:
 #   python -c "import secrets; print(secrets.token_urlsafe(24))"
 docker compose up --build
+docker compose run --rm backend python -m app.cli.create_ops_user --username <name> --role ops_head
 ```
+
+> The Docker files have been reviewed but **not yet built or run** (no Docker on the
+> build machine). The native setup below is the tested path.
 
 Compose starts Postgres → Redis → `migrate` (runs `alembic upgrade head`, then exits) →
 backend → frontend in dependency order, each gated on a health check or on the
@@ -129,8 +148,8 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. The status cards show whether the backend, database and
-Redis are reachable.
+Sign in at http://localhost:3000/login. The status page (`/`) shows whether the
+backend, database and Redis are reachable; it needs a desk session.
 
 **Port 8000 already taken?** (e.g. another service inside WSL binds it). Run the
 backend on another port and point the frontend at it in your local, git-ignored
@@ -196,8 +215,16 @@ cd backend  && uv run python -m evals.replay --heldout
 #              ^ the same, on 62 synthetic held-out conversations (no pack needed)
 cd backend  && uv run alembic check          # models and migrations agree
 cd frontend && npm test && npm run lint && npm run typecheck
+cd frontend && npm run build && npm run e2e  # browser tests in Chrome (needs Postgres/Redis)
 bash scripts/check-sensitive-files.sh       # from repo root
 ```
+
+The browser tests start the API on port 8001 and the frontend's standalone production
+server (what the Docker image runs) on 3100, seed three synthetic demo cases and two test accounts, and clean both up
+afterwards. They cover sign-in, the desk (find, take over, reply), the metrics page per
+role, the customer chat and the security headers, and fail on any console error or
+Content-Security-Policy violation. They use the installed Google Chrome; set
+`E2E_BROWSER_CHANNEL` to use another.
 
 Integration tests never touch your development tables: each run migrates a
 throwaway schema (`rf_test_<random>`) and drops it at the end.
@@ -208,6 +235,41 @@ throwaway sandbox tenant (about 8 requests), so your development tenant is never
 
 On Windows, run the frontend tests from PowerShell or cmd. Launched from Git Bash,
 Vitest fails with "failed to find the current suite".
+
+## Demo script
+
+1. Start the backend, the frontend and (for real shipments) the worker, as above.
+2. Seed demo data: `cd backend && uv run python -m app.cli.demo_data create`. It prints
+   three AWBs (`AWBDEMO…`), one conversation each in English, Hindi and Tamil, with the
+   opening message already sent. `remove` deletes them. Refused in staging/production.
+3. **The customer:** `uv run python -m app.cli.chat_link --awb <AWB>` and open the link in
+   a phone-sized window. Ask to pay online ("can I pay with my debit card"): the bot
+   reads the change back and waits for a yes. Type STOP in another one: it stops for good.
+4. **The desk:** sign in as a desk user at `/login`. Every conversation is in the list
+   (Waiting for a person / Mine / With the bot / Closed / All). Open one, take over and
+   reply: the bot stops, and the customer sees the reply in their chat.
+5. **The ops head:** sign in as the ops head and open `/metrics`: rescued shipments, the
+   cost per rescued shipment against the ₹10 finance line, outcomes and time to rescue.
+   The cost shows as unknown until the `LLM_INR_PER_MILLION_*` prices are set.
+
+A confirmed change on a **demo** case goes to the TMS sandbox, which does not know the
+demo AWB and refuses it (404, [docs/03-tms-api.md](docs/03-tms-api.md)): the case then
+goes to the desk with a note. A STOP's TMS opt-out call is refused the same way; our own
+opt-out list still holds, and the desk gets a note. To show a write-back that succeeds,
+run the worker so it pulls shipments from the sandbox feed and open one of those instead.
+
+## Limitations
+
+- **No SMS or WhatsApp channel** in the pilot: customers reach the chat by a signed link.
+- **No LLM measured live:** without a Gemini key the agent runs on its rules (284/300 on
+  the pack). The LLM path is tested with fakes and an oracle only.
+- **Evaluator endpoints (Phase 10)** are not built: no source defines their contract.
+- **Docker and CI** are reviewed, not run here (see above).
+- **Decisions for Dellivery:** the personal-data retention period (default 90 days), the
+  LLM prices for the cost figure, and the open questions in
+  [docs/04-open-questions-and-risks.md](docs/04-open-questions-and-risks.md).
+- The Content-Security-Policy allows inline scripts and styles: Next.js's prerendered
+  pages cannot carry a nonce ([docs/08-security.md](docs/08-security.md)).
 
 ## Data and security
 

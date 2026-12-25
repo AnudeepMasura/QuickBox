@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ApiError, type ApiClient, type ApiResponse, type RequestOptions } from "@/lib/api/client";
+import { ApiError, DEFAULT_TIMEOUT_MS, type ApiClient, type ApiResponse, type RequestOptions } from "@/lib/api/client";
 import {
   closeCase,
   getConversationDetail,
@@ -8,6 +8,7 @@ import {
   getMetrics,
   listConversations,
   sendReply,
+  SIGN_IN_TIMEOUT_MS,
   signIn,
   signOut,
   takeOver,
@@ -69,8 +70,18 @@ describe("signIn", () => {
       user: { username: "asha", role: "desk" },
     });
     expect(calls).toEqual([
-      { method: "POST", path: "/api/v1/auth/login", body: { username: "asha", password: "a long passphrase" } },
+      {
+        method: "POST",
+        path: "/api/v1/auth/login",
+        body: { username: "asha", password: "a long passphrase" },
+        options: { timeoutMs: SIGN_IN_TIMEOUT_MS },
+      },
     ]);
+  });
+
+  it("waits longer for sign-in than for other calls", () => {
+    // Password checks queue behind the backend's hash limiter when a shift signs in at once.
+    expect(SIGN_IN_TIMEOUT_MS).toBeGreaterThan(DEFAULT_TIMEOUT_MS);
   });
 
   it("says a wrong password is refused", async () => {

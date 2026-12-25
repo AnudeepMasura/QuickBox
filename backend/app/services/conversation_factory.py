@@ -15,7 +15,7 @@ def build_conversation_service(
     settings: Settings,
     *,
     sessions: async_sessionmaker[AsyncSession],
-    engine: AsyncEngine,
+    lock_engine: AsyncEngine,
     tms: TmsClient,
     llm: LlmClient | None,
 ) -> ConversationService:
@@ -24,8 +24,8 @@ def build_conversation_service(
         sessions,
         agent=UnderstandingAgent(llm),
         tms=tms,
-        writes=TmsWriteService(sessions, tms, lock_engine=engine),
-        lock_engine=engine,
+        writes=TmsWriteService(sessions, tms, lock_engine=lock_engine),
+        lock_engine=lock_engine,
         ops_contact=settings.ops_contact,
         llm_call_limit=settings.llm_max_calls_per_conversation,
     )

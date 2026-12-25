@@ -1,0 +1,178 @@
+# 12. Deployment runbook
+
+How to run RescueFlow AI somewhere other than a laptop: what runs, what to set,
+the first deploy, the reverse proxy, the database budget, backups and day-to-day
+operations. Security background: [08-security.md](08-security.md).
+
+**Verification status.** Everything here was tested natively on the build machine
+(backend suite, frontend tests and build, browser tests in Chrome against the standalone
+production server, `.next/standalone/server.js`, the same artifact the image ships). **The Docker images and `docker-compose.yml` were not built or run**: Docker
+is not installed on that machine. They were reviewed by reading only. Build and run
+them once (section 9) before relying on them.
+
+## 1. What runs
+
+| Process | Command | How many | Public? |
+|---|---|---|---|
+| Postgres 16 | image `postgres:16-alpine` | 1 | **No** |
+| Redis 7 | image `redis:7-alpine` (append-only file on) | 1 | **No** |
+| `migrate` | `alembic upgrade head`, then exits | once per deploy, before the API | No |
+| `backend` (API) | `uvicorn app.main:create_app --factory --no-access-log` | 1 or more | **No** |
+| `worker` | `python -m app.workers` | **exactly 1** | No |
+| `frontend` | Next.js standalone server (`node server.js`) | 1 or more | **Yes, behind TLS** |
+
+Only the frontend faces the internet. Customers' browsers call the frontend's Route
+Handlers (`/api/chat/*`) and the desk uses Server Components and Server Actions, so
+the browser never talks to the API directly; the Content-Security-Policy
+(`connect-src 'self'`) enforces that. Keep the API, Postgres and Redis on a private
+network. `docker-compose.yml` publishes every port on `127.0.0.1` only.
+
+Every job run holds an advisory lock, so a second worker is safe, but it only adds
+load. The worker finishes runs in progress on SIGTERM (compose gives it 30 s).
+
+## 2. Settings
+
+The backend reads environment variables through `Settings` (`backend/app/core/config.py`);
+names are case-insensitive. `.env.example` documents the common ones. In a deployment,
+put them in the platform's secret store, never in a committed file.
+
+**Required everywhere**
+
+| Variable | What it is |
+|---|---|
+| `APP_ENV` | `production` (or `staging`). Turns on JSON logs, the strong-key check, `Secure` session cookies (frontend too), and turns off the API docs. |
+| `SECRET_KEY` | Signs the customer chat links. Random, 32+ characters in staging/production (the API refuses to start otherwise). Rotating it breaks every chat link already sent. |
+| `PII_HASH_KEY` | HMAC key for phone numbers. Random, 32+ characters. **Never rotate it**: every stored hash, opt-outs included, would stop matching. |
+| `DATABASE_URL` | `postgresql+asyncpg://…` (the async driver is required). |
+| `REDIS_URL` | `redis://…`, holding rate limits and the login throttle. |
+| `TMS_BASE_URL` | The TMS base URL. |
+| `TMS_API_KEY` | The TMS key. Without it the API stores chat messages but cannot answer them, and the worker cannot run. |
+| `FRONTEND_URL` | The public https address of the frontend. Chat links are built from it; it is also the only CORS origin. |
+
+Generate a key: `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+
+**Frontend** (the Next.js server): `BACKEND_URL` (the API's private address, e.g.
+`http://backend:8000`) and `APP_ENV` (same value as the backend; a production server
+refuses to start without it). Neither reaches the browser.
+
+**Optional, with defaults**
+
+| Variable | Default | Notes |
+|---|---|---|
+| `GEMINI_API_KEY` + `LLM_MODEL` | none | Without a key the agent runs on rules alone (pilot pack: 284/300 vs 300/300 with the oracle LLM, [11-evaluation-harness.md](11-evaluation-harness.md)). A key needs a model name. |
+| `LLM_INR_PER_MILLION_INPUT_TOKENS` / `…_OUTPUT_TOKENS` | none | Set both or neither. Without them the metrics page shows the cost as unknown, never ₹0. |
+| `PERSONAL_DATA_RETENTION_DAYS` | 90 | **Needs a decision by Dellivery.** Closed cases lose personal data after this many days. |
+| `CHAT_LINK_TTL_DAYS` | 7 | Max 30. |
+| `OPS_SESSION_TTL_HOURS` | 12 | Desk sign-in lifetime; max one week. |
+| `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | 5 / 15 | Per username. |
+| `CHAT_MAX_MESSAGES_PER_MINUTE` | 8 | Per conversation. |
+| `OPS_CONTACT` | "the Dellivery support team" | Named in the reply that ends an abusive chat. |
+| `TMS_REQUESTS_PER_MINUTE` | 28 | Shared budget under the TMS's 30; every process shares it through Redis. |
+| `ENABLE_EVAL_ENDPOINTS` | false | Keep false. |
+| `LOG_LEVEL` | INFO | |
+
+Turning on LangSmith/LangChain tracing (`LANGSMITH_TRACING` and the like) makes the API
+refuse to start: tracing would send customer messages to a third party.
+
+## 3. First deploy
+
+1. Create Postgres 16 and Redis 7 on a private network, with backups (section 6).
+2. Put the settings above in the secret store.
+3. Build the images: `docker compose build` (or the platform's build from
+   `backend/Dockerfile` and `frontend/Dockerfile`).
+4. Run `migrate` and wait for it to succeed. Compose does this before starting the API
+   and the worker.
+5. Start `backend`, `worker` and `frontend`.
+6. Check health:
+   - `GET /health` on the API: liveness (the process answers).
+   - `GET /api/v1/health` on the API: readiness (database and Redis reachable; 503 if not).
+   - `GET /login` on the frontend: the compose healthcheck uses it.
+7. Create the first accounts. There are no default users; the password is typed at
+   the prompt, never passed as an argument:
+   ```bash
+   docker compose run --rm backend python -m app.cli.create_ops_user --username <name> --role ops_head
+   docker compose run --rm backend python -m app.cli.create_ops_user --username <name> --role desk
+   ```
+8. Sign in at `https://<frontend>/login` and check the status page (`/`) shows the
+   database and Redis as reachable.
+
+## 4. Reverse proxy
+
+Put a proxy (nginx, Caddy, a cloud load balancer) in front of the frontend only.
+
+- **TLS** on, plain http redirected to https. The frontend already sends HSTS and the
+  Content-Security-Policy.
+- **Body size:** the API caps bodies at 16 KiB; cap requests at the proxy too (64 KiB
+  is plenty for the desk and the chat).
+- **Per-IP limits** on `POST /login` and `/api/chat/*`. The app limits sign-ins per
+  username and messages per conversation, never per IP: that part is the proxy's job.
+- **Timeouts:** about 30 s. A chat message is stored at once and answered in the
+  background, so no request waits on the LLM.
+- **Do not log query strings or bodies.** Chat tokens stay in the URL fragment, which
+  browsers never send, but keep proxy logs to method, path and status anyway.
+
+## 5. Database connection budget
+
+Each API process and the worker open two pools (`backend/app/core/database.py`):
+
+| Pool | Steady | Burst | Used for |
+|---|---|---|---|
+| Sessions | 5 | +10 | ordinary queries |
+| Locks | 5 | +15 | advisory locks held during an answer, a desk action or a job run |
+
+So one process can open up to **35** connections. One API process plus the worker
+need 70, plus a few for `migrate` and admin tools: Postgres's default
+`max_connections = 100` covers that. Each extra API replica adds 35. Each API process
+answers at most 5 customer messages at once (`MAX_CONCURRENT_ANSWERS`); more wait
+their turn instead of exhausting the pools (`tests/integration/test_conversation_load.py`).
+
+## 6. Backups and personal data
+
+- Back up Postgres daily (`pg_dump` or the provider's snapshots), encrypted, stored
+  away from the database host. Test a restore once.
+- **Backups hold personal data** (names, message text). Delete backups older than
+  `PERSONAL_DATA_RETENTION_DAYS`, or the retention job's work is undone by the archive.
+- Redis holds only counters (rate limits, the login throttle, the TMS budget). Losing
+  it resets those limits; no customer data is lost.
+- The retention job runs hourly in the worker: closed cases older than the retention
+  period lose their name, remark, message text (desk notes kept), draft and TMS
+  payloads. The opt-out list stays.
+
+## 7. Day-to-day operations
+
+All commands run in the backend image (`docker compose run --rm backend …`) or from
+`backend/` with `uv run`:
+
+| Task | Command |
+|---|---|
+| Add a desk user or ops head | `python -m app.cli.create_ops_user --username <name> --role desk\|ops_head` |
+| Switch an account off / on | `python -m app.cli.manage_ops_user deactivate\|activate --username <name>` (ends its sessions) |
+| Reset a password | `python -m app.cli.manage_ops_user reset-password --username <name>` |
+| Print a customer's chat link | `python -m app.cli.chat_link --awb <AWB>` |
+| Lift a sign-in lockout early | delete the Redis key `rf:login-failures:<sha256 of the username>` (it also expires on its own) |
+
+Logs are JSON lines in staging/production with counts and ids only, never message
+text, phone numbers, addresses, TMS URLs or tokens.
+
+## 8. Demo data
+
+`python -m app.cli.demo_data create` adds three synthetic cases (AWBs `AWBDEMO…`, one
+each in English, Hindi and Tamil) and opens their conversations; `remove` deletes them
+and everything attached. It refuses to run when `APP_ENV` is staging or production.
+The browser tests use it (section 9).
+
+## 9. Checks before going live
+
+1. Backend: `uv run pytest`, `uv run ruff check .`, `uv run alembic check`.
+2. Frontend: `npm test`, `npm run lint`, `npm run typecheck`, `npm run build`.
+3. Browser tests (Chrome, the standalone production server the Docker image runs, the
+   real API and database):
+   `npm run build` then `npm run e2e` from `frontend/`. They start the API on port 8001
+   and the frontend on 3100, seed demo data and two test accounts, and remove the data
+   and switch the accounts off afterwards. They check sign-in, the desk (find, take
+   over, reply), the metrics page per role, the customer chat (a read-back from the
+   bot), the security headers, and that no page logs an error or a CSP violation.
+4. **Not yet done:** `docker compose up --build` end to end, and the CI workflow on
+   GitHub. Run both once Docker is available, then sign in and send a chat message
+   through the containers.
+5. `bash scripts/check-sensitive-files.sh` before every commit.

@@ -13,7 +13,7 @@ import anyio
 import httpx2
 
 from app.core.config import DEPLOYED_ENVIRONMENTS, get_settings
-from app.core.database import create_db_engine, create_session_factory
+from app.core.database import create_db_engine, create_lock_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.redis_client import create_redis_client
 from app.integrations.llm.factory import build_llm_client
@@ -39,12 +39,17 @@ async def main() -> None:
     settings = get_settings()
     configure_logging(settings.log_level, json_logs=settings.app_env in DEPLOYED_ENVIRONMENTS)
     engine = create_db_engine(settings)
+    lock_engine = create_lock_engine(settings)
     redis = create_redis_client(settings)
     tms = create_tms_client(settings, redis)
     llm_http = httpx2.AsyncClient()  # GeminiClient sets its own per-call timeout
     llm = build_llm_client(settings, http=llm_http)
     jobs = build_jobs(
-        settings, sessions=create_session_factory(engine), engine=engine, tms=tms, llm=llm
+        settings,
+        sessions=create_session_factory(engine),
+        lock_engine=lock_engine,
+        tms=tms,
+        llm=llm,
     )
     stop = anyio.Event()
     logger.info(
@@ -54,13 +59,14 @@ async def main() -> None:
     try:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(_stop_on_signal, stop)
-            await run_jobs(jobs, engine, stop)
+            await run_jobs(jobs, lock_engine, stop)
             tasks.cancel_scope.cancel()  # jobs done; the signal watcher may still wait
     finally:
         await llm_http.aclose()
         await tms.aclose()
         await redis.aclose()
         await engine.dispose()
+        await lock_engine.dispose()
 
 
 if __name__ == "__main__":

@@ -33,6 +33,8 @@ export interface ApiResponse {
 
 export interface RequestOptions {
   headers?: Record<string, string>;
+  /** This request's own limit, instead of the client's. */
+  timeoutMs?: number;
 }
 
 export interface ApiClient {
@@ -60,8 +62,9 @@ export function createApiClient({
     body: unknown,
     options: RequestOptions = {},
   ): Promise<ApiResponse> {
+    const limitMs = options.timeoutMs ?? timeoutMs;
     // The signal also covers reading the body, not just the response headers.
-    const signal = AbortSignal.timeout(timeoutMs);
+    const signal = AbortSignal.timeout(limitMs);
     const headers: Record<string, string> = { ...options.headers, Accept: "application/json" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -77,7 +80,7 @@ export function createApiClient({
       });
     } catch (error) {
       if (signal.aborted) {
-        throw new ApiError("timeout", `${method} ${path} timed out after ${timeoutMs}ms`, undefined, {
+        throw new ApiError("timeout", `${method} ${path} timed out after ${limitMs}ms`, undefined, {
           cause: error,
         });
       }

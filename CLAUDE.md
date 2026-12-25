@@ -22,7 +22,7 @@ Requirements come from the pilot pack in `data/raw/dellivery_pack_v1.1/`
 | AI (Phase 5+) | LangGraph, Gemini Flash, behind a provider abstraction (`LLM_PROVIDER`) |
 | Data | PostgreSQL 16, Redis 7 |
 | Tooling | uv (Python deps), npm (Node deps), ruff, ESLint, Docker Compose, GitHub Actions |
-| Tests | pytest, Vitest; Playwright for E2E later |
+| Tests | pytest, Vitest; Playwright browser tests in `frontend/e2e` (Chrome) |
 
 ## Repository structure
 
@@ -53,7 +53,8 @@ rescueflow-ai/
 │   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call),
 │   │   │                    promises.py (K4 check), passwords.py (argon2id),
 │   │   │                    chat_links.py (signed customer chat links)
-│   │   ├── cli/             operator commands: create_ops_user, manage_ops_user, chat_link
+│   │   ├── cli/             operator commands: create_ops_user, manage_ops_user, chat_link,
+│   │   │                    demo_data (synthetic demo cases; refused in staging/production)
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
 │   ├── evals/               evaluation: replay.py (gold conversations through the real
 │   │                        pipeline, scoring.py judges), rules.py (the rules alone),
@@ -63,12 +64,13 @@ rescueflow-ai/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app: src/app/(ops) internal status page, src/app/(desk)
 │                            the ops desk (/login, /desk, /metrics; lib/ops), src/app/chat the
-│                            customer chat, src/app/api/chat its route handlers
+│                            customer chat, src/app/api/chat its route handlers; e2e/ the
+│                            Playwright browser tests (playwright.config.ts)
 ├── data/                    local-only datasets (raw/ is git-ignored)
-├── docs/                    long-lived documentation
+├── docs/                    long-lived documentation (12-deployment.md: the runbook)
 ├── evals/                   README pointing to backend/evals; results/ (git-ignored)
 ├── scripts/                 helper scripts (check-sensitive-files.sh)
-├── tests/                   cross-service E2E (Playwright, later)
+├── tests/                   README pointing to frontend/e2e
 ├── .github/workflows/ci.yml
 ├── docker-compose.yml
 ├── .env.example             documented env template (root, shared with Compose)
@@ -88,6 +90,7 @@ uv run python -m app.workers                               # background worker (
 uv run python -m app.cli.create_ops_user --username <name> --role desk   # or ops_head; prompts
 uv run python -m app.cli.manage_ops_user deactivate|activate|reset-password --username <name>
 uv run python -m app.cli.chat_link --awb <AWB>                            # a customer chat link
+uv run python -m app.cli.demo_data create|remove                          # synthetic demo cases (dev/test only)
 
 # Frontend (from frontend/)
 npm install
@@ -119,6 +122,7 @@ npm test                               # Vitest
 npm run lint
 npm run typecheck
 npm run build
+npm run e2e                            # Playwright in Chrome, after `npm run build` (needs Postgres + Redis)
 
 # Repo hygiene (from repo root)
 bash scripts/check-sensitive-files.sh
@@ -155,6 +159,12 @@ bash scripts/check-sensitive-files.sh
 - Integration tests run in a throwaway schema (`tests/integration/conftest.py`):
   use the `db_session` fixture (or `db_sessions` for code that commits several
   times), never the dev tables.
+- **Advisory locks** (conversation, per-case write, job runs) take their connection from
+  the **lock engine** (`create_lock_engine()` in `app/core/database.py`, its own pool),
+  never from the session pool: a lock holder also waits for a session, so one shared pool
+  deadlocks under load. `ConversationService` answers at most `MAX_CONCURRENT_ANSWERS`
+  messages per process; a new lock holder must fit `LOCK_POOL_OPTIONS`
+  (`tests/integration/test_conversation_load.py` is the load test).
 - **TMS calls** go only through `TmsClient` (`app/integrations/tms/client.py`): it
   owns the shared Redis rate limiter, retries and error mapping. **Writes** go only
   through `TmsWriteService.execute()` (per-case advisory lock, outbox row first,
@@ -265,6 +275,10 @@ bash scripts/check-sensitive-files.sh
   (`src/app/api/chat`); its link token stays in the URL fragment and the `X-Chat-Token` header.
   They rebuild every backend answer from the fields the chat shows, never pass it through.
   A production server (`NODE_ENV=production`) refuses to start without `APP_ENV`.
+- Every page gets the Content-Security-Policy built in `src/lib/security/csp.ts` (sent by
+  `next.config.ts`). A new outside source (CDN, analytics, image host) goes there on purpose;
+  `npm run e2e` fails on any CSP violation or console error. No nonce: Partial Prerendering
+  cannot carry one, so inline scripts and styles need `'unsafe-inline'` (docs/08-security.md).
 - Next.js 16 differs from older versions: check `frontend/node_modules/next/dist/docs/`
   before using an API you're unsure about.
 

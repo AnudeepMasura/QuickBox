@@ -25,6 +25,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import anyio
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Select, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -82,6 +83,10 @@ logger = logging.getLogger(__name__)
 STALE_MESSAGE_AFTER = timedelta(minutes=2)
 # Per recover() run; the rest follow on the next run.
 RECOVERY_BATCH_SIZE = 50
+# Answers one process works on at once. Each holds up to two lock connections (its
+# conversation, then a TMS write: LOCK_POOL_OPTIONS) across LLM and TMS calls; the
+# rest wait their turn before taking any connection, so a burst never stalls the pool.
+MAX_CONCURRENT_ANSWERS = 5
 NOTE_BOT_FAILED = "The bot failed on a message: handed to the ops desk."
 NOTE_BOT_FAILED_ON_STOP = (
     "The bot failed on a STOP message. The customer is on our opt-out list and the case "
@@ -137,6 +142,7 @@ class ConversationService:
         self._ops_contact = ops_contact
         self._llm_call_limit = llm_call_limit
         self._clock = clock
+        self._answering = anyio.CapacityLimiter(MAX_CONCURRENT_ANSWERS)
 
     async def receive(self, conversation_id: uuid.UUID, body: str) -> None:
         """Store a customer message, then handle it (and any before it)."""
@@ -152,6 +158,10 @@ class ConversationService:
         If another process holds the conversation, return at once: it handles
         this message too, because it looks again after releasing the lock.
         """
+        async with self._answering:
+            return await self._drain(conversation_id)
+
+    async def _drain(self, conversation_id: uuid.UUID) -> bool:
         handled = False
         while True:
             async with self._conversation_lock(conversation_id) as held:
@@ -239,7 +249,7 @@ class ConversationService:
             await self._send(conversation_id, snapshot.case_id, decision.state, first=True)
 
     async def _resume(self, conversation_id: uuid.UUID) -> bool:
-        async with self._conversation_lock(conversation_id) as held:
+        async with self._answering, self._conversation_lock(conversation_id) as held:
             if not held:
                 return False  # a message is being handled; it may be sending this write
             snapshot = await self._snapshot(conversation_id)

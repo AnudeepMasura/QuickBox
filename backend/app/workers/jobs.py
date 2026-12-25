@@ -32,7 +32,7 @@ def build_jobs(
     settings: Settings,
     *,
     sessions: async_sessionmaker[AsyncSession],
-    engine: AsyncEngine,
+    lock_engine: AsyncEngine,
     tms: TmsClient,
     llm: LlmClient | None,
 ) -> list[PeriodicJob]:
@@ -48,7 +48,7 @@ def build_jobs(
         hand_off_after=timedelta(minutes=settings.no_reply_hand_off_after_minutes),
     )
     conversations = build_conversation_service(
-        settings, sessions=sessions, engine=engine, tms=tms, llm=llm
+        settings, sessions=sessions, lock_engine=lock_engine, tms=tms, llm=llm
     )
     retention = RetentionService(
         sessions, retain_for=timedelta(days=settings.personal_data_retention_days)

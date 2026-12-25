@@ -8,6 +8,7 @@ right at the send (K5): a suppressed customer's case is closed, never messaged.
 
 import logging
 import uuid
+from collections.abc import Sequence
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
@@ -61,7 +62,10 @@ class OutreachService:
                 .limit(self._batch_size)
             )
             case_ids = list((await session.scalars(query)).all())
+        return await self.open_for(case_ids)
 
+    async def open_for(self, case_ids: Sequence[uuid.UUID]) -> OutreachResult:
+        """Contact these cases if they are still pending (a demo opens only its own)."""
         done = {contact: 0 for contact in _Contact}
         for case_id in case_ids:
             # One transaction per case: one bad case must not hold back the rest.
