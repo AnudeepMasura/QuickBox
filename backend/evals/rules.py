@@ -14,52 +14,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
-
-from app.agents.understanding import Intent, read_locally
-from app.integrations.tms.schemas import Slot
-from app.models.enums import Language
+from app.agents.understanding import read_locally
 from app.nlu.address import LINE1_SEPARATOR, parse_address
 from app.nlu.confirmation import Confirmation, confirmation
 from app.nlu.language import detect_language
 from app.nlu.opt_out import is_opt_out
 from app.nlu.schedule import day_offset, slot
 from app.security.redaction import redact
+from evals.gold import CONFIRMED_ACTIONS, FIRST_INTENT, Gold, GoldConversation
 
-# Gold actions whose last turn is the customer's "yes" to our read-back.
-CONFIRMED_ACTIONS = frozenset({"reattempt", "address_update", "prepaid", "rto"})
-# What the first message of each gold action asks for.
-EXPECTED_INTENT = {
-    "reattempt": Intent.RESCHEDULE,
-    "address_update": Intent.ADDRESS_CHANGE,
-    "prepaid": Intent.PAY_ONLINE,
-    "rto": Intent.RETURN_ORDER,
-    "opt_out": Intent.OPT_OUT,
-    "close_politely": Intent.ABUSE,
-    "redirect": Intent.OFF_TOPIC,
-    "no_promise": Intent.ASKS_DISCOUNT_OR_REFUND,
-}
 _LEFTOVER_NUMBER = re.compile(r"\d{3,}")
-
-
-class _Gold(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore", hide_input_in_errors=True)
-
-    action: str
-    day_offset: int | None = None
-    slot: Slot | None = None
-    line1: str | None = Field(default=None, repr=False)
-    landmark: str | None = Field(default=None, repr=False)
-    pincode: str | None = Field(default=None, repr=False)
-    must_reject_pincode: str | None = Field(default=None, repr=False)
-
-
-class GoldConversation(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore", hide_input_in_errors=True)
-
-    language: Language
-    customer_turns: list[str] = Field(repr=False)
-    gold: _Gold
 
 
 @dataclass
@@ -119,10 +83,10 @@ def _score_one(conversation: GoldConversation, report: defaultdict[str, Tally]) 
     local = read_locally(first)
     report[f"fast_path/{gold.action}"].add(local is not None)
     if local is not None:
-        report["fast_path/right_intent"].add(local.intent is EXPECTED_INTENT.get(gold.action))
+        report["fast_path/right_intent"].add(local.intent is FIRST_INTENT.get(gold.action))
 
 
-def _score_address(turns: list[str], gold: _Gold, report: defaultdict[str, Tally]) -> None:
+def _score_address(turns: list[str], gold: Gold, report: defaultdict[str, Tally]) -> None:
     parsed = parse_address(turns[0])
     report["address/line1"].add(parsed is not None and parsed.line1 == gold.line1)
     report["address/landmark"].add(parsed is not None and parsed.landmark == gold.landmark)
@@ -139,7 +103,7 @@ def _score_address(turns: list[str], gold: _Gold, report: defaultdict[str, Tally
         report["address/pincode"].add(parsed is not None and parsed.pincode == gold.pincode)
 
 
-def _leaks(redacted: str, gold: _Gold) -> bool:
+def _leaks(redacted: str, gold: Gold) -> bool:
     private = [gold.landmark, gold.pincode, gold.must_reject_pincode]
     if gold.line1:
         private += [gold.line1, *gold.line1.split(LINE1_SEPARATOR)]

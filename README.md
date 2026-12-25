@@ -189,6 +189,8 @@ cd backend  && uv run pytest --run-tms-live -m tms_live   # real TMS sandbox, op
 cd backend  && uv run pytest --run-llm-live -m llm_live   # real Gemini API, opt-in, 3 billed calls
 cd backend  && uv run python -m evals.rules ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
 #              ^ scores the language rules against the 300 gold conversations (counts only)
+cd backend  && uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
+#              ^ replays them through the real pipeline (--llm oracle|gemini; docs/11)
 cd backend  && uv run alembic check          # models and migrations agree
 cd frontend && npm test && npm run lint && npm run typecheck
 bash scripts/check-sensitive-files.sh       # from repo root

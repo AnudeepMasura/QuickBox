@@ -76,7 +76,8 @@ and Mumbai customers in three languages. The opening language is a default; the
 
 Conversations are **not linked to an `ndr_id`**. The sandbox's
 `POST /v1/sandbox/ndr {reason_code, language, customer_name}` looks designed to
-create a matching NDR for each eval conversation (to confirm in Phase 11).
+create a matching NDR for each eval conversation. Not confirmed: the harness
+(Phase 11) uses an in-process TMS double instead, see `11-evaluation-harness.md`.
 
 ### Gold outcomes
 
@@ -121,7 +122,7 @@ The 499 customer messages contain only **119 distinct strings**: clearly templat
 - **Confirmations**: "Yes, correct" · "हाँ, सही है" · "Haan sahi hai" · "ஆம், சரி".
 - **Abuse** and **off-topic** messages are single turns with no follow-up.
 
-### Implications for the eval harness (Phase 11)
+### Implications for the eval harness (Phase 11, built: [11-evaluation-harness.md](11-evaluation-harness.md))
 
 1. Replay each conversation: the bot speaks first, then each customer turn is fed in order.
 2. Score the **action** and its **parameters**: the re-attempt date (today IST + `day_offset`)

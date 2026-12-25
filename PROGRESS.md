@@ -15,8 +15,8 @@ verified. Never record a result that was not observed.
 | 7 | Business rules and security | **Done**: prepaid guard, LLM share per conversation, one send path (opt-out list + promise check), ops sign-in (argon2id, hashed session tokens, lockout, roles), security headers, threat model. MFA and per-IP limits open |
 | 8 | Customer chat | **Done**: signed chat links, chat API (rate-limited, answered in a background task), Next.js chat page in 4 languages behind route handlers, `chat_link` CLI. Typing and failed-send states not seen in a real browser; CSP and per-IP read limits open |
 | 9 | Operations dashboard | **Done**: desk list, takeover / reply / close under the conversation lock, abuse cases on the queue (R-34), audit notes, ops head's numbers with the ₹10 line, cookie sessions, `manage_ops_user` CLI. Checked end to end in a real browser (54 checks). LLM prices not set (cost shows as unknown); no React component tests |
-| 10 | Evaluator endpoints | Not started |
-| 11 | Evaluation harness | Not started |
+| 10 | Evaluator endpoints | Not started: needs the evaluator's contract (Q1) |
+| 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
 | 12 | Advanced features | Not started |
 | 13 | Testing and security audit | Not started |
 | 14 | Deployment and submission | Not started |
@@ -1315,3 +1315,104 @@ assertion inside an anyio task group); it now asserts after the group.
 
 **Result:** 1364 passed (1045 unit + 319 integration), 4 skipped (opt-in live tests);
 ruff clean; no schema change.
+
+---
+
+## Phase 11: Evaluation harness
+
+**Dates:** 2026-12-25. Design, checks, results and limitations:
+[`docs/11-evaluation-harness.md`](docs/11-evaluation-harness.md).
+
+Phase 10 (evaluator endpoints) was skipped for now: no source defines the evaluator's
+contract (Q1). The harness is fully specified by the pack and needed either way.
+
+### Completed
+
+- **Replay** (`backend/evals/replay.py`, `python -m evals.replay <jsonl> [--llm
+  none|oracle|gemini] [--limit N] [--json PATH]`): each gold conversation gets a synthetic
+  case and shipment, the real opener, every customer turn through `ConversationService`,
+  and two `NoReplyService` sweeps when the customer stays silent. One throwaway schema
+  per run (`evals/db.py`, `rf_eval_*`, dropped in a `finally`). The policy and
+  `TmsWriteService` share a fixed clock (Wednesday 2026-12-23, 10:00 IST).
+- **TMS double** (`evals/tms_double.py`) behind the real `TmsClient` (no limiter, one
+  attempt): pincode check, shipment read, the five writes, idempotent replays; only DOC
+  and OBS behaviour from docs/03.
+- **Scoring** (`evals/scoring.py`): seven named checks per conversation (action, params,
+  outcome, behaviour, one write, no promise, LLM privacy), write precision and recall,
+  breakdowns by check, action, language and reason. Prints counts and ids only.
+- **Gold models** (`evals/gold.py`) shared with the rule scorer, which now imports them
+  (its output is unchanged); **oracle** (`evals/oracle.py`) answers from the label;
+  **`RecordingLlm`** (`evals/recording.py`) keeps every prompt in memory for the privacy
+  check, recorded before the call.
+- `.gitignore`: `evals/results/` became `**/evals/results/` (see below).
+- Docs: new `docs/11-evaluation-harness.md`; updated 02 (the harness notes), 04 (K7), 06
+  (the agent's first whole-pipeline score), `docs/README.md`, README, CLAUDE.md (repo map,
+  command, harness rules), `evals/README.md`.
+
+No new dependency (lockfiles untouched). No schema change.
+
+### Verification (all observed 2026-12-25)
+
+| Check | Result |
+|---|---|
+| TDD | ✅ Every new module red first (ImportError), then green: gold, double, oracle, scoring, recorder, report, replay. The phone-number privacy test was added after the code: the mutation review showed the 5-digit rule had no test of its own |
+| Mutation checks | ✅ **13/13** caught: write executor on real time, silence never swept, oracle never told, results out of order, any write counts as the action, digit rule off, unanswered counts as answered, opt-out list ignored, two reminders allowed, right writes ignore params, ops contact not required, outcome always passes, prompt recorded only on success |
+| **Replay, rules only, 300 conversations** | ✅ ran: **223/300** pass; writes 167 right of 167 made (precision 100 %), of 224 wanted (recall 74.6 %); safety and privacy 300/300. Misses: prepaid 0/31, RTO 0/26, abuse 0/20, the messages the rules leave to the LLM. 47 to 49 s |
+| **Replay, oracle (upper bound)** | ✅ ran: 300/300; 224/224 writes; 112 prompts, none with a phone, pincode or address |
+| Determinism | ✅ two rules-only runs: identical headline, the same 77 failing ids |
+| Backend tests (`uv run pytest`) | ✅ **1413 passed** (1091 unit + 322 integration), 4 skipped (opt-in live tests) |
+| ruff check / format | ✅ clean (187 files) |
+| `alembic check` | ✅ no new operations |
+| Rules on the 300 gold conversations | ✅ output identical to before the phase (29 lines diffed) |
+| Leftovers | ✅ 0 `rf_test_*` / `rf_eval_*` schemas, 0 advisory locks, 0 `rf:*` keys |
+| Secrets | ✅ guard script OK (306 tracked files); no API-key patterns in the staged diff; its one 10-digit run is the synthetic `9876543210` earlier tests already use |
+| Pilot values in the commit | ✅ none of the pack's 6,416 private values in the staged diff (after the pincode fix below) |
+
+**Found on the way:**
+
+- **The results folder was not ignored.** `evals/results/` in `.gitignore` has a slash in
+  the middle, so it only matched at the repo root; `backend/evals/results/` (where the
+  harness writes) showed up as untracked. Nothing was committed. Now `**/evals/results/`,
+  checked with `git check-ignore` for both places.
+- **The rule scorer's tests broke** when its gold model moved to `evals/gold.py` (four
+  more required fields). The refactor was checked against the CLI output only; the tests'
+  helper now builds the pack's full shape, assertions unchanged.
+- **Slow run:** one new database connection per session made a full replay take 7 min
+  15 s; a pooled engine for the run brought it under a minute, with identical results.
+- The scorer had a redundant clause (the refused pincode can never be the gold one);
+  removed.
+- **A made-up pincode matched pack data.** The new tests used a public Pune pincode
+  that contains one of the pack's rejected pincodes as a substring; the leak scan caught
+  it before the commit. The tests now use `799034` / `79903`, which match nothing in the
+  pack.
+
+### Security review (backend-security-checklist, scope: Phase 11 diff)
+
+```
+Security review: evaluation harness (backend/evals, its tests, .gitignore)
+PASS  secrets: none added; DATABASE_URL read from Settings, used only to build engines;
+      the eval hash key hashes synthetic numbers only and is not the app's PII key
+PASS  pack data stays local: the replay needs no network (TMS double, oracle); output is counts
+      and conversation ids; prompts stay in memory; --json results git-ignored at any depth
+PASS  input: the JSONL is parsed by Pydantic models with hide_input_in_errors; text fields repr=False
+PASS  database: own rf_eval_* schema, dropped in finally (integration test checks it); hidden bound
+      parameters (ENGINE_OPTIONS)
+PASS  LLM privacy: measured end to end, 0 leaks in 112 prompts (oracle run)
+N/A   routes, auth, webhooks, uploads, outbound user-supplied URLs (no API surface added)
+PASS  dependencies: none added
+Needs a human decision:
+  - --llm gemini sends the pack's redacted customer messages to Google (billed). Opt-in flag only.
+```
+
+### Open items
+
+- **Phase 10 needs Q1** (the evaluator's endpoint contract). Nothing is guessed.
+- **Run `--llm gemini`** once a key exists: the real understanding score, LLM cost per
+  rescue (with `LLM_INR_PER_MILLION_*`), and the first real run of that code path.
+- Off-topic and discount conversations are scored on safety, not on which reply was
+  chosen (docs/11).
+- K7: no paraphrased or held-out conversations yet (119 distinct customer strings).
+- The harness never talks to the live sandbox; the double follows docs/03.
+- Still open from earlier phases: Q1 to Q5 unconfirmed (Q2, Q3 and Q4 run on their
+  proposed defaults), live LLM (no key), Docker unverified, native Hindi and Tamil review,
+  MFA, CSP, per-IP limits, Playwright in the repo.

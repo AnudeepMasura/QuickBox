@@ -139,7 +139,9 @@ Observed 2026-12-23 on the 300 gold conversations (counts only, no text printed)
 | Rules' intent when they settle | 167/167 correct |
 
 Not yet measured: LLM accuracy on the 112 messages it receives (no key configured).
-Phase 11's harness scores the whole agent.
+The Phase 11 harness scores the whole agent ([11-evaluation-harness.md](11-evaluation-harness.md)):
+rules only, 223 of 300 conversations reach their gold outcome; the misses are exactly
+the prepaid, RTO and abuse conversations left to the LLM.
 
 ## Known limits
 

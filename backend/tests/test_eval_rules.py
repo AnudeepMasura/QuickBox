@@ -1,11 +1,21 @@
 """The offline rule scorer, on made-up conversations shaped like the pilot pack's."""
 
-from evals.rules import GoldConversation, Tally, score
+from evals.gold import GoldConversation
+from evals.rules import Tally, score
 
 
 def conversation(language: str, turns: list[str], **gold: object) -> GoldConversation:
     return GoldConversation.model_validate(
-        {"language": language, "customer_turns": turns, "gold": gold}
+        {
+            # The pack's shape; the rule scorer reads only language, turns and gold.
+            "conversation_id": "conv_test_001",
+            "brand": "Test Brand",
+            "city": "Pune",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "language": language,
+            "customer_turns": turns,
+            "gold": gold,
+        }
     )
 
 

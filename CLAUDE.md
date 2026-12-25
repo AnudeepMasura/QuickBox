@@ -53,7 +53,9 @@ rescueflow-ai/
 │   │   │                    chat_links.py (signed customer chat links)
 │   │   ├── cli/             operator commands: create_ops_user, manage_ops_user, chat_link
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
-│   ├── evals/               offline rule scorer: `uv run python -m evals.rules <jsonl>`
+│   ├── evals/               evaluation: replay.py (gold conversations through the real
+│   │                        pipeline, scoring.py judges), rules.py (the rules alone),
+│   │                        tms_double.py, oracle.py, recording.py, db.py (rf_eval_* schema)
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app: src/app/(ops) internal status page, src/app/(desk)
@@ -61,7 +63,7 @@ rescueflow-ai/
 │                            customer chat, src/app/api/chat its route handlers
 ├── data/                    local-only datasets (raw/ is git-ignored)
 ├── docs/                    long-lived documentation
-├── evals/                   evaluation harness (Phase 11)
+├── evals/                   README pointing to backend/evals; results/ (git-ignored)
 ├── scripts/                 helper scripts (check-sensitive-files.sh)
 ├── tests/                   cross-service E2E (Playwright, later)
 ├── .github/workflows/ci.yml
@@ -106,6 +108,7 @@ uv run alembic check                   # models and migrations agree (dev DB at 
 uv run pytest --run-tms-live -m tms_live   # real TMS sandbox smoke test (opt-in, ~8 requests)
 uv run pytest --run-llm-live -m llm_live   # real Gemini smoke test (opt-in, 3 billed calls)
 uv run python -m evals.rules ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
+uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl  # --llm none|oracle|gemini
 
 # Frontend (from frontend/), run from PowerShell/cmd on Windows, NOT Git Bash
 npm test                               # Vitest
@@ -212,6 +215,12 @@ bash scripts/check-sensitive-files.sh
   closed. After a desk action the route drains waiting customer messages
   (`answer_in_background`). Rescued = `RESCUE_OUTCOMES` in `ops_metrics.py`; with no LLM
   prices the cost is `None`, never 0.
+- **Evaluation harness** (`docs/11-evaluation-harness.md`): `evals.replay` drives the real
+  services (never a copy of their logic) in a throwaway `rf_eval_*` schema against the TMS
+  double; the policy and `TmsWriteService` share one fixed clock. It prints counts and
+  conversation ids only, never a message or a gold value; prompts stay in memory. The oracle
+  score is an upper bound, never reported as the agent's. A new check starts as a failing
+  case in `tests/test_eval_scoring.py`.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
