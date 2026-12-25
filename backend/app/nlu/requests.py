@@ -1,0 +1,280 @@
+"""Requests the rules can settle without an LLM: pay online, send it back, abuse.
+
+Precision first, as for every rule here. Paying online and a return are read back
+and need an explicit yes before any write (R-15), so a false hit costs one turn.
+Abuse ends the conversation (R-22) with no read-back, so only unmistakable insults
+count: borderline words ("pagal", "useless", "bakwas", "லூசு"), words said of things
+("stupid phone") and complaints go to the LLM, and so does an insult in a clause about
+the speaker ("I'm such an idiot"). Two requests in one message are never settled here.
+"""
+
+from enum import StrEnum
+
+from app.nlu.negation import has_negation
+from app.nlu.text import clauses, has_phrase, normalize
+
+
+class Request(StrEnum):
+    PAY_ONLINE = "pay_online"
+    RETURN = "return"
+    ABUSE = "abuse"
+
+
+def _normalized(*phrases: str) -> tuple[str, ...]:
+    """In the form normalize() gives messages (NFC: "क़" is two code points after it).
+    A trailing space survives: the phrase must end a word ("fool " is not "foolproof")."""
+    return tuple(normalize(p) + (" " if p.endswith(" ") else "") for p in phrases)
+
+
+# A way to pay, never a bare "online" or "card": "I ordered it online" asks for nothing.
+_PAY_ONLINE = _normalized(
+    # English
+    "pay online",
+    "online pay",
+    "online payment",
+    "payment online",
+    "payment link",
+    "link to pay",
+    "pay by card",
+    "pay with card",
+    "pay with my card",
+    "pay by my card",
+    "debit card",
+    "credit card",
+    "net banking",
+    "netbanking",
+    "upi",
+    "gpay",
+    "google pay",
+    "phonepe",
+    "phone pe",
+    "paytm",
+    "prepaid",
+    # Hinglish
+    "card se",
+    # Hindi
+    "ऑनलाइन पेमेंट",
+    "ऑनलाइन भुगतान",
+    "ऑनलाइन पे",
+    "पेमेंट लिंक",
+    "यूपीआई",
+    "कार्ड से",
+    "गूगल पे",
+    "फोनपे",
+    "पेटीएम",
+    # Tamil
+    "ஆன்லைன் பேமெண்ட்",
+    "ஆன்லைனில் கட்ட",
+    "ஆன்லைனில் பணம்",
+    "ஆன்லைனில் செலுத்த",
+    "பேமெண்ட் லிங்க்",
+    "ஜிபே",
+    "ஜி பே",
+    "கூகுள் பே",
+    "போன்பே",
+    "கார்டு மூலம்",
+)
+
+# "I don't want it", never "I don't want to ...": that negates something else.
+_RETURN = _normalized(
+    # English
+    "send it back",
+    "send this back",
+    "send back",
+    "return it",
+    "return this",
+    "return my order",
+    "return the parcel",
+    "return the package",
+    "return the order",
+    "return the item",
+    "return the product",
+    "return the shipment",
+    "return to sender",
+    "never ordered",
+    "didnt order",
+    "did not order",
+    "dont want it",
+    "dont want this",
+    "dont want the",
+    "do not want it",
+    "do not want this",
+    "do not want the",
+    "cancel my order",
+    "cancel the order",
+    "cancel this order",
+    "cancel it",
+    "not interested",
+    # Hinglish
+    "wapas bhej",
+    "vapas bhej",
+    "wapas kar",
+    "vapas kar",
+    "return kar",
+    "nahi chahiye",
+    "nai chahiye",
+    "order nahi kiya",
+    "maine order nahi",
+    "cancel kar",
+    "nahi lena",
+    "nahi leni",
+    # Hindi
+    "वापस भेज",
+    "वापस कर",
+    "लौटा द",
+    "नहीं चाहिए",
+    "ऑर्डर नहीं किया",
+    "आर्डर नहीं किया",
+    "कैंसल कर",
+    "कैंसिल कर",
+    "रद्द कर",
+    # Tamil
+    "திருப்பி அனுப்ப",
+    "ரிட்டர்ன்",
+    "எனக்கு வேண்டாம்",
+    "பார்சல் வேண்டாம்",
+    "ஆர்டர் வேண்டாம்",
+    "ஆர்டர் பண்ணவே இல்லை",
+    "ஆர்டர் செய்யவில்லை",
+    "கேன்சல்",
+)
+# A return turned down: these win over the phrases above.
+_NOT_RETURN = _normalized(
+    "dont send",
+    "do not send",
+    "dont return",
+    "do not return",
+    "dont cancel",
+    "do not cancel",
+    "wapas mat",
+    "vapas mat",
+    "return mat",
+    "cancel mat",
+    "वापस मत",
+    "मत लौटा",
+    "कैंसल मत",
+    "रद्द मत",
+    "அனுப்ப வேண்டாம்",
+    "கேன்சல் செய்ய வேண்டாம்",
+    "கேன்சல் பண்ண வேண்டாம்",
+    "ரிட்டர்ன் வேண்டாம்",
+)
+
+# Insults that name a person. Not "stupid" or "dumb" (a phone, a network can be) and
+# not "fool" (also a verb: "don't fool me"). "gadha " must end a word: Gadhada is a town.
+_ABUSE = _normalized(
+    # English
+    "idiot",
+    "moron",
+    "fools ",
+    "bastard",
+    "shut up",
+    # Hinglish
+    "bewakoof",
+    "bevkoof",
+    "bewkoof",
+    "ullu ke pat",  # patthe, pathe
+    "kamine",
+    "kamina",
+    "gadhe",
+    "gadha ",
+    "nalayak",
+    "nalaayak",
+    "harami",
+    "chutiya",
+    # Hindi
+    "बेवकूफ",
+    "बेवक़ूफ़",
+    "उल्लू के पट्ठे",
+    "कमीने",
+    "कमीना",
+    "गधे",
+    "गधा ",
+    "नालायक",
+    "हरामी",
+    # Tamil
+    "முட்டாள்",
+    "அறிவில்லா",
+    "மடைய",
+)
+# I / me / my: an insult in the same clause may be aimed at the speaker.
+_FIRST_PERSON = frozenset(
+    normalize(word)
+    for word in (
+        # English
+        "i",
+        "im",
+        "ive",
+        "me",
+        "my",
+        "mine",
+        "myself",
+        # Hinglish
+        "main",
+        "mai",
+        "mera",
+        "meri",
+        "mere",
+        "mujhe",
+        "maine",
+        "mujhse",
+        # Hindi
+        "मैं",
+        "मै",
+        "मेरा",
+        "मेरी",
+        "मेरे",
+        "मुझे",
+        "मैंने",
+        "मुझसे",
+        # Tamil
+        "நான்",
+        "என்",
+        "எனக்கு",
+        "என்னை",
+        "என்னுடைய",
+    )
+)
+
+
+def local_request(text: str) -> Request | None:
+    found = {
+        request
+        for request, present in (
+            (Request.PAY_ONLINE, _asks_to_pay_online(text)),
+            (Request.RETURN, _asks_for_a_return(text)),
+            (Request.ABUSE, _insults_someone(text)),
+        )
+        if present
+    }
+    return found.pop() if len(found) == 1 else None
+
+
+def _asks_to_pay_online(text: str) -> bool:
+    """A way to pay, in a clause that does not say no to it."""
+    return any(
+        _any(_padded(clause), _PAY_ONLINE) and not has_negation(clause) for clause in clauses(text)
+    )
+
+
+def _asks_for_a_return(text: str) -> bool:
+    padded = _padded(text)
+    return _any(padded, _RETURN) and not _any(padded, _NOT_RETURN)
+
+
+def _insults_someone(text: str) -> bool:
+    """An insult, in a clause that is not about the speaker."""
+    for clause in clauses(text):
+        padded = _padded(clause)
+        if _any(padded, _ABUSE) and _FIRST_PERSON.isdisjoint(padded.split()):
+            return True
+    return False
+
+
+def _padded(text: str) -> str:
+    # The extra space lets a phrase that must end a word also end the text.
+    return normalize(text) + " "
+
+
+def _any(padded: str, phrases: tuple[str, ...]) -> bool:
+    return any(has_phrase(padded, phrase) for phrase in phrases)

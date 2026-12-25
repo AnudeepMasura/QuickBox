@@ -45,7 +45,8 @@ rescueflow-ai/
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
 │   │   │                    llm/ (LlmClient protocol, GeminiClient, factory)
-│   │   ├── nlu/             deterministic rules: language, STOP, yes/no, day/slot, address
+│   │   ├── nlu/             deterministic rules: language, STOP, yes/no, day/slot, address,
+│   │   │                    requests.py (pay online / return / abuse, precision first)
 │   │   ├── agents/          LangGraph: understanding (rules → redact → LLM), prompts
 │   │   ├── workflows/       state, pure policy, replies (docs/07-conversation-workflows.md)
 │   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call),
@@ -55,7 +56,8 @@ rescueflow-ai/
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
 │   ├── evals/               evaluation: replay.py (gold conversations through the real
 │   │                        pipeline, scoring.py judges), rules.py (the rules alone),
-│   │                        tms_double.py, oracle.py, recording.py, db.py (rf_eval_* schema)
+│   │                        tms_double.py, oracle.py, recording.py, db.py (rf_eval_* schema),
+│   │                        heldout.py (62 synthetic conversations, frozen)
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app: src/app/(ops) internal status page, src/app/(desk)
@@ -109,6 +111,7 @@ uv run pytest --run-tms-live -m tms_live   # real TMS sandbox smoke test (opt-in
 uv run pytest --run-llm-live -m llm_live   # real Gemini smoke test (opt-in, 3 billed calls)
 uv run python -m evals.rules ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
 uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl  # --llm none|oracle|gemini
+uv run python -m evals.replay --heldout                   # the frozen held-out set
 
 # Frontend (from frontend/), run from PowerShell/cmd on Windows, NOT Git Bash
 npm test                               # Vitest
@@ -170,7 +173,9 @@ bash scripts/check-sensitive-files.sh
   any address sign (from the rules or an `[ADDRESS]`/`[LANDMARK]` placeholder) keeps the
   whole message away from the LLM (`Source.WITHHELD`); widen the net, never weaken it.
   While an address is in play (`MessageContext.expecting_address`), nothing unsettled
-  goes to the LLM either.
+  goes to the LLM either. Clear requests (`app/nlu/requests.py`) settle only **after** both
+  address checks, in `_classify` and `read_locally`; a new fast path goes after them too.
+  A rule that ends a conversation without a read-back (abuse) takes only unmistakable words.
   Every regex runs on `tidy()` text with bounded quantifiers (linear time, tested). The LLM picks
   from a schema (intent, day, slot); it never decides a write. Prompts are versioned
   constants in `app/agents/prompts.py`: change the text, bump the version. Test with
@@ -220,7 +225,8 @@ bash scripts/check-sensitive-files.sh
   double; the policy and `TmsWriteService` share one fixed clock. It prints counts and
   conversation ids only, never a message or a gold value; prompts stay in memory. The oracle
   score is an upper bound, never reported as the agent's. A new check starts as a failing
-  case in `tests/test_eval_scoring.py`.
+  case in `tests/test_eval_scoring.py`. The held-out set (`evals/heldout.py`) is frozen:
+  never edit it to make a rule pass; new cases go into a new, separately measured set.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.

@@ -17,7 +17,7 @@ verified. Never record a result that was not observed.
 | 9 | Operations dashboard | **Done**: desk list, takeover / reply / close under the conversation lock, abuse cases on the queue (R-34), audit notes, ops head's numbers with the ₹10 line, cookie sessions, `manage_ops_user` CLI. Checked end to end in a real browser (54 checks). LLM prices not set (cost shows as unknown); no React component tests |
 | 10 | Evaluator endpoints | Not started: needs the evaluator's contract (Q1) |
 | 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
-| 12 | Advanced features | Not started |
+| 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. Same author for set and rules; Gemini still never run |
 | 13 | Testing and security audit | Not started |
 | 14 | Deployment and submission | Not started |
 
@@ -1416,3 +1416,138 @@ Needs a human decision:
 - Still open from earlier phases: Q1 to Q5 unconfirmed (Q2, Q3 and Q4 run on their
   proposed defaults), live LLM (no key), Docker unverified, native Hindi and Tamil review,
   MFA, CSP, per-IP limits, Playwright in the repo.
+
+## Phase 12: Advanced features
+
+**Dates:** 2026-12-25. No source defines "advanced features", so the scope is the one
+recommended at the start of the phase: **make the agent work without an LLM key, and
+measure that honestly**. Ruled out: a TMS webhook receiver (UNVERIFIED in docs/03, needs a
+public URL, payload undocumented; Phase 14 at the earliest) and a re-attempt-success metric
+(the sandbox has never shown a DELIVERED status). Phase 10 still waits for Q1.
+
+Details: [`docs/06-ai-agent.md`](docs/06-ai-agent.md) (the rules),
+[`docs/11-evaluation-harness.md`](docs/11-evaluation-harness.md) (the held-out set and scores).
+
+### Completed
+
+- **Held-out set first** (`backend/evals/heldout.py`, `HELD001`–`HELD062`): 62 synthetic
+  conversations in the pack's shape, written before any Phase 12 rule without looking at
+  pack customer text, then frozen and measured (the baseline). Fictional brand, synthetic
+  pincodes (checked against the pack). `evals.replay --heldout` runs it;
+  `tests/test_eval_heldout.py` checks its shape, `tests/test_eval_cli.py` the new options.
+- **STOP** (`app/nlu/opt_out.py`): more phrases in all 4 languages ("never message me",
+  "msg mat bhejo", "मैसेज मत भेजो", "மெசேஜ் அனுப்பாதீங்க"). A phrase ending in a short word
+  must end a word ("msg mat" is not "msg matlab").
+- **Yes** (`app/nlu/confirmation.py`): a yes built only of yes words and words that add
+  nothing ("haan ji, kar dijiye", "Correct, please proceed", "ஆமா, சரிதான்"). Anything
+  with a time or another request ("haan kar do, par kal") is not a bare yes.
+- **Address lead-ins** (`app/nlu/address.py`): "My new address is", "mera naya pata hai",
+  "मेरा पता है", "என் முகவரி" are cut off before the parser reads line1.
+- **Requests** (`app/nlu/requests.py`, new): pay online, return and abuse settle without
+  the LLM, precision first. Pay online needs a way to pay and no negation in its clause;
+  return has blockers ("don't send it back") and goes to the LLM when a day or slot is
+  named; abuse takes only insults that name a person, never in a clause about the speaker.
+  Two requests in one message, or any refund / discount words, go to the LLM.
+- **Wiring** (`app/agents/understanding.py`): requests settle in `_classify` **after** the
+  redactor's address net and the address-in-play check, and in `read_locally` after the
+  redactor too, so an address sign always wins.
+- Tests that used "can I pay online" as their example of an LLM-only message now use
+  phrasings no rule knows ("Cash ka intezaam nahi ho paya, koi aur tareeka hai?"); their
+  assertions are unchanged. The opt-in live LLM test got the same new examples (not run:
+  no key).
+- Docs: 06 (rules, flow, results, limits), 11 (held-out set, before / after tables, how
+  much to trust it), 04 (K7), `docs/README.md`, README and `evals/README.md` (`--heldout`),
+  CLAUDE.md (repo map, command, the order rule, the freeze rule).
+
+No new dependency (lockfiles untouched). No schema change.
+
+### Verification (all observed 2026-12-25)
+
+| Check | Result |
+|---|---|
+| TDD | ✅ Every rule change red first: new STOP, yes, address and request cases failed before the code. Bugs found on the way (below) each got a failing test first |
+| Mutation checks | ✅ **23/23** caught: two requests settle, no clause negation, no return blockers, short word without word end, no first-person blocker, blocker on the whole message, "stupid" / "fool" / "dumb" put back, trailing space or padding dropped, money words settle, a return with a time settles, request before the redactor check, request before the address-in-play check, `read_locally` skipping the redactor, opt-out padding and word end, yes without a yes word, three address lead-ins |
+| **Held-out, rules only** | ✅ ran: **15/62 before, 61/62 after**; writes 5 of 44 wanted before, 44/44 after (precision 100 % both); the one miss (`HELD029`) is a borderline insult left to the LLM by design |
+| Held-out, oracle (upper bound) | ✅ ran: 58/62 before (the 4 addresses: lead-ins blocked the parser), 62/62 after; 71 → 9 prompts |
+| **Pack, rules only** | ✅ ran: **223/300 → 284/300**; writes 224/224 (precision and recall 100 %, was 167 of 224); safety and privacy 300/300. The 16 misses are abuse conversations whose words the rules leave to the LLM |
+| Pack, oracle (upper bound) | ✅ ran: 300/300; **51 prompts (was 112)**, none with a phone, pincode or address |
+| Rules on the 300 gold conversations | ✅ only 4 lines changed since Phase 11: settled first messages prepaid 0 → 31/31, RTO 0 → 26/26, abuse 0 → 4/20, rules' intent 167/167 → **228/228 correct**. STOP 15/15 with 0/484 false alarms, yes 209/209, address 55/55, unchanged |
+| Hostile input | ✅ 20,000-character inputs for the request rules and the address lead-ins each under a second (new tests) |
+| Backend tests (`uv run pytest`) | ✅ **1550 passed** (1228 unit + 322 integration), 4 skipped (opt-in live tests) |
+| ruff check / format | ✅ clean (192 files) |
+| `alembic check` | ✅ no new operations |
+| Leftovers | ✅ 0 `rf_test_*` / `rf_eval_*` schemas, 0 advisory locks, 0 `rf:*` keys |
+| Secrets | ✅ guard script OK (311 tracked files); no API-key patterns and no 10+ digit runs in the staged diff |
+| Pilot values in the commit | ✅ none of the pack's 6,416 private values in the staged diff (after the pincode fix below). A stricter two-way check of every 5+ digit run flags only `400701`, which contains the digits of a pack NDR id (an id, not customer data) |
+
+**Found on the way:**
+
+- **"msg mat" matched "msg matlab"** (meaning). A prefix match on a phrase that ends in a
+  short word reaches into the next word, so "is msg matlab kya hai?" read as STOP. Fixed
+  with a trailing space in the phrase and a padded message (the phrase must end a word).
+- **A request rule first ran before the address checks.** The privacy tests caught it: a
+  message with an address only the redactor sees ("Lotus Park Nashik-799038, can I pay
+  online") was settled as pay online instead of withheld. Moved after both checks; two
+  mutants now pin the order.
+- **"I don't want it today" read as a return.** The negation rule drops the day, so the
+  return rule saw no time. The time check now reads the raw message.
+- **A 6-word cap on a composed yes** rejected "haan ji bilkul sahi hai kar dijiye". The cap
+  added no safety (every word must already be a confirming word); removed.
+- **"ullu ke path"** was not a prefix of "patthe"; now "ullu ke pat".
+- **Insult words said of things or oneself.** The security walk-through found that
+  "Sorry, my stupid phone was switched off", "Don't try to fool me" and "I'm such an idiot"
+  would end a rescuable conversation. Neither eval set has such a line, so their 100 %
+  precision could not show it. "stupid", "dumb" and "fool" now go to the LLM, and an insult
+  in a clause about the speaker does too. Scores unchanged.
+- Two mutants survived the first round (an insult as the last word; `read_locally` without
+  the redactor check); both now have tests.
+- **A synthetic held-out pincode was a pack pincode.** The Jaipur pincode in the Hindi
+  address conversation is real and also appears in the pack's NDR events; it had been
+  checked against the gold conversations only. The leak scan caught it before the commit.
+  Swapped for another Jaipur pincode found in neither pack file; both held-out replays gave
+  identical results. Synthetic numbers are now checked against both files.
+
+### Security review (backend-security-checklist, scope: Phase 12 diff)
+
+```
+Security review: rules without an LLM + held-out set (app/nlu, app/agents/understanding.py, evals, tests)
+PASS  secrets: none added
+PASS  LLM privacy: the new fast path sits after the redactor's address net and the address-in-play
+      check (tests + mutants); fewer messages reach an LLM (51 of 279 first messages, was 112);
+      privacy/llm 300/300 and 62/62
+PASS  input: requests.py uses no regex; the widened address lead-in regex is anchored, has no nested
+      quantifiers and runs on tidy() text; hostile-input timing tests for both
+PASS  writes: the rules choose an intent, never a write; pay online and return are still read back and
+      need an explicit yes (R-15); precision 100 % on both sets
+PASS  wrong ends: abuse closes a conversation without a read-back, so only insults that name a person
+      settle, never in a clause about the speaker; abuse cases still reach the desk queue (R-34)
+PASS  data: the held-out set is synthetic (fictional brand, pincodes checked against the pack); output
+      is counts and ids
+N/A   routes, auth, webhooks, uploads, outbound URLs (no API surface added)
+PASS  dependencies: none added
+Needs a human decision:
+  - the phrase lists are one author's; native speakers or desk staff should review them and write a
+    second held-out set before the numbers are quoted as real-world recall
+```
+
+### How much to trust these numbers
+
+- One author wrote the held-out lines and the rules, so the held-out set shares that
+  author's idea of how customers write. Abuse shows the gap: 7/8 there, 4/20 on the pack.
+- The pack's prepaid and RTO themes were summarised in docs/02 before the rules were
+  written, so neither set is blind for those two.
+- The Hindi and Tamil lines (set and rules) are not native-reviewed.
+- The rules were tuned while pack scores were visible. The held-out set was edited once
+  after its baseline run, only to swap a pincode the pack also uses (results identical).
+
+### Open items
+
+- **Phase 10 needs Q1** (the evaluator's endpoint contract). Nothing is guessed.
+- **A second held-out set** by desk staff or native speakers (K7), measured once.
+- **Run `--llm gemini`** once a key exists: understanding on the 51 messages the rules
+  leave, cost per rescue, the first real run of that path. The live LLM test's new
+  examples are unverified.
+- Without an LLM key, off-topic, refund / discount and borderline-abuse messages, and
+  requests in words no rule knows, still get "unclear" (a second miss goes to the desk).
+- Still open from earlier phases: Q1 to Q5 unconfirmed, Docker unverified, native Hindi and
+  Tamil review, MFA, CSP, per-IP limits, Playwright in the repo.

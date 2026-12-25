@@ -1,7 +1,8 @@
 """Understanding one customer message: what they want, plus details we can act on.
 
-Rules first (app/nlu): STOP, a bare yes/no, an address, a day and a slot. They
-are exact, free, and keep customer data on our side. Only what they cannot
+Rules first (app/nlu): STOP, a bare yes/no, an address, a day and a slot, a clear
+request to pay online or send the parcel back, unmistakable abuse. They are exact,
+free, and keep customer data on our side. Only what they cannot
 settle goes to the LLM, redacted, and the LLM only names an intent (and a day
 and slot). It never writes, books or promises anything: the workflow decides,
 and every TMS write is read back to the customer first.
@@ -35,8 +36,10 @@ from app.nlu.confirmation import Confirmation, confirmation
 from app.nlu.language import detect_language
 from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
+from app.nlu.requests import Request, local_request
 from app.nlu.schedule import day_offset, slot, weekday
 from app.nlu.text import clauses, words
+from app.security.promises import reads_as_a_promise
 from app.security.redaction import ADDRESS, LANDMARK, PINCODE, redact
 
 logger = logging.getLogger(__name__)
@@ -141,6 +144,11 @@ class _Signals:
     day_offset: int | None
     weekday: int | None
     slot: Slot | None
+    request: Request | None
+    # Refund, discount or free delivery: the LLM names that (ASKS_DISCOUNT_OR_REFUND).
+    asks_for_money: bool
+    # A day or time anywhere, negated or not: "I don't want it today".
+    mentions_a_time: bool
 
 
 class _State(TypedDict, total=False):
@@ -152,8 +160,18 @@ class _State(TypedDict, total=False):
 
 
 def read_locally(message: str) -> Understanding | None:
-    """The rules' decision, or None when the message needs the LLM."""
-    return _decide(_read_signals(message))
+    """What the agent decides without an LLM, or None when it would ask one.
+
+    The agent's order: the rules, then the redactor's address net, then a clear
+    request. No context, so no address question is in play.
+    """
+    signals = _read_signals(message)
+    decided = _decide(signals)
+    if decided is not None:
+        return decided
+    if _has_address_placeholder(redact(bounded_message(message))):
+        return _withheld(signals)
+    return _settled_request(signals)
 
 
 class UnderstandingAgent:
@@ -200,13 +218,16 @@ class UnderstandingAgent:
 
     async def _classify(self, state: _State) -> _State:
         signals, redacted = state["signals"], state["redacted"]
-        if any(placeholder in redacted for placeholder in (ADDRESS, LANDMARK, PINCODE)):
+        if _has_address_placeholder(redacted):
             # The redactor's wider net found an address sign the parser did not;
             # the words around it may be the rest of that address. Checked on the
             # whole text: the cut below must not hide a late address.
             return {"understanding": _withheld(signals)}
         if state["context"].expecting_address:
             return {"understanding": _not_sent(signals)}
+        request = _settled_request(signals)
+        if request is not None:
+            return {"understanding": request}
         redacted = redacted[:LLM_MESSAGE_MAX_CHARS]
         if self._llm is None or not state["context"].llm_allowed or not redacted.strip():
             return {"understanding": _fallback(signals)}
@@ -281,6 +302,9 @@ def _read_signals(full_message: str) -> _Signals:
         day_offset=None if negated else day_offset(message),
         weekday=None if negated else weekday(message),
         slot=None if negated else slot(message),
+        request=local_request(message),
+        asks_for_money=reads_as_a_promise(message),
+        mentions_a_time=any(read(message) is not None for read in (day_offset, weekday, slot)),
     )
 
 
@@ -336,6 +360,30 @@ def _decide(signals: _Signals) -> Understanding | None:
         # surrounds it may be the rest of one, so the LLM never sees it.
         return _withheld(signals)
     return None
+
+
+def _settled_request(signals: _Signals) -> Understanding | None:
+    """A clear request, once no address sign and no address question are in play."""
+    request = signals.request
+    if request is None or signals.asks_for_money:
+        return None
+    # "I don't want it today" is more likely a reschedule than a return.
+    if request is Request.RETURN and signals.mentions_a_time:
+        return None
+    return Understanding(
+        intent=_REQUEST_INTENT[request], source=Source.RULES, language=signals.language
+    )
+
+
+def _has_address_placeholder(redacted: str) -> bool:
+    return any(placeholder in redacted for placeholder in (ADDRESS, LANDMARK, PINCODE))
+
+
+_REQUEST_INTENT = {
+    Request.PAY_ONLINE: Intent.PAY_ONLINE,
+    Request.RETURN: Intent.RETURN_ORDER,
+    Request.ABUSE: Intent.ABUSE,
+}
 
 
 def _withheld(signals: _Signals) -> Understanding:

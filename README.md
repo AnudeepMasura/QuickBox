@@ -191,6 +191,8 @@ cd backend  && uv run python -m evals.rules ../data/raw/dellivery_pack_v1.1/samp
 #              ^ scores the language rules against the 300 gold conversations (counts only)
 cd backend  && uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
 #              ^ replays them through the real pipeline (--llm oracle|gemini; docs/11)
+cd backend  && uv run python -m evals.replay --heldout
+#              ^ the same, on 62 synthetic held-out conversations (no pack needed)
 cd backend  && uv run alembic check          # models and migrations agree
 cd frontend && npm test && npm run lint && npm run typecheck
 bash scripts/check-sensitive-files.sh       # from repo root

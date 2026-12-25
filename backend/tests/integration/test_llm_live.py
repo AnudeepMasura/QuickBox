@@ -28,8 +28,9 @@ async def live_agent(live_settings: Settings) -> AsyncIterator[UnderstandingAgen
 @pytest.mark.parametrize(
     ("message", "intent"),
     [
-        ("Cash nahi tha. Online pay kar sakta hoon kya?", Intent.PAY_ONLINE),
-        ("I never ordered this. Cancel it.", Intent.RETURN_ORDER),
+        # Wordings no rule settles (Phase 12 rules settle the plain ones first).
+        ("Cash ka intezaam nahi ho paya, koi aur tareeka hai?", Intent.PAY_ONLINE),
+        ("Ye maine kabhi manga hi nahi tha", Intent.RETURN_ORDER),
         ("Discount do toh le lunga", Intent.ASKS_DISCOUNT_OR_REFUND),
     ],
 )

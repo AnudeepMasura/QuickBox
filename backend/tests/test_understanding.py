@@ -113,8 +113,62 @@ async def test_rules_settle_a_day_and_slot(message: str, day: int, time_slot: Sl
     assert llm.calls == []
 
 
+@pytest.mark.parametrize(
+    ("message", "intent"),
+    [
+        ("Please share the payment link", Intent.PAY_ONLINE),
+        ("Cash nahi tha. Online pay kar sakta hoon kya?", Intent.PAY_ONLINE),
+        ("please send this back to the seller", Intent.RETURN_ORDER),
+        ("you are a bunch of idiots", Intent.ABUSE),
+    ],
+)
+def test_rules_settle_clear_requests(message: str, intent: Intent) -> None:
+    understanding = read_locally(message)
+
+    assert understanding is not None
+    assert (understanding.intent, understanding.source) == (intent, Source.RULES)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Refunds and discounts are for the LLM to name (ASKS_DISCOUNT_OR_REFUND).
+        "I want a refund, send it back",
+        "Can I pay online and get a discount?",
+        # A return that names a day is more likely a reschedule.
+        "I don't want it today",
+    ],
+)
+def test_a_request_with_more_in_it_goes_to_the_llm(message: str) -> None:
+    assert read_locally(message) is None
+
+
+def test_stop_still_beats_abuse() -> None:
+    understanding = read_locally("idiots, stop messaging me")
+
+    assert understanding is not None
+    assert understanding.intent is Intent.OPT_OUT
+
+
+def test_an_address_sign_still_wins_over_a_request() -> None:
+    understanding = read_locally("send it back, I am near Metro Station")
+
+    assert understanding is not None
+    assert understanding.source is Source.WITHHELD
+
+
+def test_read_locally_keeps_the_redactor_net_before_a_request() -> None:
+    # Only the redactor sees this address (a pincode glued to a city), so the
+    # eval helper must check it as the agent does, before settling the request.
+    understanding = read_locally("Lotus Park Nashik-799038, can I pay online")
+
+    assert understanding is not None
+    assert understanding.source is Source.WITHHELD
+
+
 def test_read_locally_leaves_the_rest_to_the_llm() -> None:
-    assert read_locally("Cash nahi tha. Online pay kar sakta hoon kya?") is None
+    # Asks to pay another way, in words no rule knows.
+    assert read_locally("Cash ka intezaam nahi ho paya, koi aur tareeka hai?") is None
     # A day alone is not a booking.
     assert read_locally("Aaj match kaun jeeta?") is None
 
@@ -126,7 +180,7 @@ async def test_the_llm_decides_what_the_rules_cannot() -> None:
     llm = FakeLlm({"intent": "pay_online"})
 
     understanding = await UnderstandingAgent(llm).understand(
-        "Cash nahi tha. Online pay kar sakta hoon kya?"
+        "Cash ka intezaam nahi ho paya, koi aur tareeka hai?"
     )
 
     assert understanding.intent is Intent.PAY_ONLINE
@@ -136,7 +190,7 @@ async def test_the_llm_decides_what_the_rules_cannot() -> None:
     assert understanding.prompt_version
     assert understanding.language is Language.HINGLISH
     (call,) = llm.calls
-    assert "Online pay kar sakta hoon kya?" in call.prompt
+    assert "koi aur tareeka hai?" in call.prompt
 
 
 async def test_no_private_data_reaches_the_llm() -> None:
@@ -144,7 +198,7 @@ async def test_no_private_data_reaches_the_llm() -> None:
     context = MessageContext(customer_name="Ravi Kumar", identifiers=("DLV1234567",))
 
     await UnderstandingAgent(llm).understand(
-        "Ravi here, about DLV1234567. Can I pay online? Send it to ravi.k@okaxis, "
+        "Ravi here, about DLV1234567. Is there another way than cash? Send it to ravi.k@okaxis, "
         "call 98765 43210 or mail ravi.k@example.com",
         context=context,
     )
@@ -322,7 +376,7 @@ async def test_a_long_message_is_cut_before_it_reaches_the_llm() -> None:
 )
 async def test_an_llm_failure_leaves_the_message_unclear(failure: Exception) -> None:
     understanding = await UnderstandingAgent(FakeLlm(failure)).understand(
-        "Cash nahi tha. Online pay kar sakta hoon kya?"
+        "Cash ka intezaam nahi ho paya, koi aur tareeka hai?"
     )
 
     assert (understanding.intent, understanding.source) == (Intent.UNCLEAR, Source.FALLBACK)
@@ -333,7 +387,7 @@ async def test_without_an_llm_the_rules_still_work() -> None:
     agent = UnderstandingAgent(None)
 
     assert (await agent.understand("STOP")).intent is Intent.OPT_OUT
-    unclear = await agent.understand("Cash nahi tha. Online pay kar sakta hoon kya?")
+    unclear = await agent.understand("Cash ka intezaam nahi ho paya, koi aur tareeka hai?")
     assert (unclear.intent, unclear.source) == (Intent.UNCLEAR, Source.FALLBACK)
 
 
@@ -427,7 +481,7 @@ async def test_the_rules_still_settle_while_an_address_is_in_play(
 async def test_without_an_address_in_play_the_llm_is_still_asked() -> None:
     llm = FakeLlm({"intent": "pay_online"})
 
-    understanding = await UnderstandingAgent(llm).understand("pay online instead")
+    understanding = await UnderstandingAgent(llm).understand("Is there another way than cash?")
 
     assert understanding.intent is Intent.PAY_ONLINE
     assert len(llm.calls) == 1
@@ -440,7 +494,7 @@ async def test_no_llm_call_once_the_conversation_used_its_share() -> None:
     llm = FakeLlm({"intent": "pay_online"})
 
     understanding = await UnderstandingAgent(llm).understand(
-        "pay online instead", context=MessageContext(llm_allowed=False)
+        "Is there another way than cash?", context=MessageContext(llm_allowed=False)
     )
 
     assert (understanding.intent, understanding.source) == (Intent.UNCLEAR, Source.FALLBACK)

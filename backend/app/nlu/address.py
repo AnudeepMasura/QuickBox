@@ -43,9 +43,19 @@ _ABBREVIATION_LOOKBACK = 8
 NOT_AFTER_ABBREVIATION = "".join(rf"(?<!\b{re.escape(a)})" for a in sorted(_ABBREVIATIONS))
 # Pieces checked for a landmark cue: any full stop counts ("Mall.Come" too).
 _CUE_PIECE_BREAK = re.compile(rf"[,!?\n\u0964]|{NOT_AFTER_ABBREVIATION}\.", re.IGNORECASE)
+# How a message may open before the address itself, when no colon or full stop
+# ends the lead-in. "pata" / "पता" alone also means "know" ("pata nahi"), so they
+# need a "my", "new" or "correct" in front; "address" / "முகவரி" never do.
 _STARTER = re.compile(
     r"^(?:it\s+is|it['\u2019]?s|this\s+is"
-    r"|(?:my\s+|the\s+)?(?:new\s+|correct\s+|full\s+|right\s+)?address\s+is)\s+",
+    r"|(?:(?:my|the|mera|meri|hamara|humara)\s+)?"
+    r"(?:(?:new|correct|full|right|naya|sahi|pura)\s+)?address(?:\s+(?:is|hai|h))?"
+    r"|(?:mera|meri|hamara|humara|naya|sahi)\s+(?:(?:naya|sahi|pura)\s+)?pata(?:\s+(?:hai|h))?"
+    r"|(?:(?:मेरा|हमारा)\s+)?(?:(?:नया|सही|पूरा)\s+)?एड्रेस(?:\s+है)?"
+    r"|(?:मेरा|हमारा|नया|सही)\s+(?:(?:नया|सही|पूरा)\s+)?पता(?:\s+है)?"
+    r"|(?:(?:என்|எனது|எங்கள்)\s+)?(?:(?:புது|புதிய|சரியான)\s+)?(?:முகவரி|அட்ரஸ்)"
+    r"(?:\s+(?:இது|இதுதான்))?"
+    r")\s+",
     re.IGNORECASE,
 )
 

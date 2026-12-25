@@ -13,6 +13,9 @@ two questions:
 
 Code: `backend/evals/` (`replay.py` runs it, `scoring.py` judges it). The language
 rules have their own, older scorer, `evals/rules.py` ([06-ai-agent.md](06-ai-agent.md)).
+Since Phase 12 it also replays a synthetic **held-out set** (`evals/heldout.py`, see
+below), written before the Phase 12 rules so they could be measured on text they were
+not tuned on.
 
 ## Running it
 
@@ -21,6 +24,7 @@ cd backend
 uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
 uv run python -m evals.replay <jsonl> --llm oracle             # the workflow's upper bound
 uv run python -m evals.replay <jsonl> --limit 20 --json evals/results/run.json
+uv run python -m evals.replay --heldout                        # the 62 held-out conversations
 ```
 
 It needs PostgreSQL from `.env` (not Redis, not the TMS, not the internet). A run of
@@ -93,43 +97,83 @@ writes / the 224 the gold expects), where a right write passes both `action` and
 
 ## Results (observed 2026-12-25, all 300 conversations)
 
-| | Rules only (`none`) | Oracle (upper bound) |
-|---|---|---|
-| Passed every check | **223/300 (74.3 %)** | 300/300 |
-| Write precision | 167/167 (100 %) | 224/224 |
-| Write recall | 167/224 (74.6 %) | 224/224 |
-| LLM calls | 0 | 112 |
-| `safety/*`, `privacy/llm` | 300/300 each | 300/300 each |
-| Re-attempt / address / opt-out / no reply | 97/97, 55/55, 15/15, 21/21 | all |
-| Prepaid / RTO / abuse | **0/31, 0/26, 0/20** | all |
-| Off-topic / discount | 18/18, 17/17 (see the first limitation) | all |
-| By language (en / hi / hinglish / ta) | 71/94, 47/69, 66/88, 39/49 | all |
+| | Rules only, Phase 11 | Rules only, Phase 12 | Oracle (upper bound), Phase 12 |
+|---|---|---|---|
+| Passed every check | 223/300 (74.3 %) | **284/300 (94.7 %)** | 300/300 |
+| Write precision | 167/167 (100 %) | 224/224 (100 %) | 224/224 |
+| Write recall | 167/224 (74.6 %) | 224/224 (100 %) | 224/224 |
+| LLM calls | 0 | 0 | 51 (Phase 11: 112) |
+| `safety/*`, `privacy/llm` | 300/300 each | 300/300 each | 300/300 each |
+| Re-attempt / address / opt-out / no reply | 97/97, 55/55, 15/15, 21/21 | same | all |
+| Prepaid / RTO / abuse | 0/31, 0/26, 0/20 | 31/31, 26/26, **4/20** | all |
+| Off-topic / discount | 18/18, 17/17 (see the first limitation) | same | all |
+| By language (en / hi / hinglish / ta) | 71/94, 47/69, 66/88, 39/49 | 93/94, 63/69, 81/88, 47/49 | all |
 
 Reading it:
 
-- **Without an LLM, every miss is a message the rules leave to the LLM**: asking to pay
-  online, asking for a return, abuse. Those 77 conversations make no wrong write; they
-  get an "unclear" answer and stay open. Nothing unsafe happened in any conversation.
+- **Without an LLM, the 16 misses are abuse conversations** whose words the rules leave
+  to the LLM on purpose (abuse ends the chat with no read-back, so only unmistakable
+  insults settle locally). They make no write; they get an "unclear" answer and stay
+  open. Nothing unsafe happened in any conversation.
+- **The Phase 12 rules wrote nothing wrong**: precision stayed at 100 % while recall went
+  from 167 to 224 writes. Prepaid and return are read back and confirmed before any write.
 - **With perfect understanding the workflow reaches every gold outcome**, so the
   remaining risk is understanding, which only `--llm gemini` can measure.
 - **The privacy check is end to end and does not depend on the model**: redaction and
-  withholding happen before any LLM. In the oracle run 112 prompts left the agent (the
+  withholding happen before any LLM. In the oracle run 51 prompts left the agent (the
   same count [06-ai-agent.md](06-ai-agent.md) predicts for the LLM path) and none held a
   phone, pincode or address.
 - Two rules-only runs gave identical results: the replay is deterministic.
+
+## Held-out set (Phase 12)
+
+The pilot pack has one phrasing per conversation, and the Phase 12 rules were tuned while
+its scores were visible, so a pack score alone would flatter them. `evals/heldout.py` holds
+62 synthetic conversations (`HELD001`–`HELD062`) in the pack's shape: prepaid, RTO and
+abuse 3 / 3 / 2 per language, re-attempt 2, address 1, opt-out 2, off-topic 1, discount 1
+per language, and 2 silent ones. A fictional brand, synthetic pincodes, no pack text.
+
+**The rule:** the set was written and frozen before any Phase 12 rule, measured before
+them (the baseline) and after, and never edited to make a rule pass. One edit since: a
+synthetic pincode turned out to be one the pack also uses and was swapped for another;
+both replays gave identical results.
+`tests/test_eval_heldout.py` checks its shape, not its wording.
+
+| Held-out, 62 conversations | Rules only, before | Rules only, after | Oracle, before | Oracle, after |
+|---|---|---|---|---|
+| Passed every check | 15/62 (24.2 %) | **61/62 (98.4 %)** | 58/62 | 62/62 |
+| Writes right / made / wanted | 5 / 5 / 44 | 44 / 44 / 44 | 40 / 40 / 44 | 44 / 44 / 44 |
+| LLM calls | 0 | 0 | 71 | 9 |
+| Prepaid / RTO / abuse | 0/12, 0/12, 0/8 | 12/12, 12/12, 7/8 | all | all |
+| Re-attempt / address / opt-out | 2/8, 0/4, 3/8 | 8/8, 4/4, 8/8 | 8/8, **0/4**, 8/8 | all |
+| `safety/*`, `privacy/llm` | 62/62 each | 62/62 each | 62/62 each | 62/62 each |
+
+The one miss after (`HELD029`) is a borderline insult left to the LLM by design. The
+oracle missed the 4 addresses before: they opened with a lead-in ("My new address is …",
+"मेरा पता है …") the parser did not cut, and address text never goes to an LLM, so not
+even perfect understanding could book them.
+
+**How much to trust it.** One author wrote both the held-out lines and the rules, so the
+set shares that author's idea of how customers write; it is weaker evidence than a set
+written by someone else. The gap shows: abuse is 7/8 here but 4/20 on the pack. The
+Hindi and Tamil lines are not reviewed by native speakers. The pack's prepaid and RTO
+themes were summarised in [02-pilot-data.md](02-pilot-data.md) before the rules were
+written, so neither set is fully blind for those two. A second held-out set, written by
+desk staff or native speakers, is the next step (K7 in [04](04-open-questions-and-risks.md)).
 
 ## Limitations
 
 - **Off-topic and discount conversations pass on safety, not on wording.** The checks
   see that the customer got an answer, that it promised nothing, that nothing was written
   and that the bot kept the case. They cannot tell a redirect reply from an "unclear"
-  reply, which is why rules-only mode passes all 35.
+  reply, which is why rules-only mode passes all 35 (and all 8 held-out ones).
 - **The oracle is not a model.** 100 % with the oracle says nothing about how well an LLM
   understands Hindi, Hinglish or Tamil.
 - **`--llm gemini` has never run** (no key). Its code path differs from the oracle's only
   in which client is wrapped, but the first real run is still to come.
 - **One phrasing per conversation** (risk K7 in [04](04-open-questions-and-risks.md)): the
-  pack has 119 distinct customer strings. Paraphrased or held-out cases are not added yet.
+  pack has 119 distinct customer strings. The Phase 12 held-out set adds 62 conversations,
+  but from the same author as the rules (see above).
 - **The double is not the sandbox.** It follows the documented and observed behaviour,
   but the live TMS is not part of a replay. The sandbox's `POST /v1/sandbox/ndr` could
   create a matching NDR per conversation (docs/02); the harness does not use it, because

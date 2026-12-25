@@ -1,4 +1,4 @@
-# 06: AI agent: understanding a customer message (Phase 5)
+# 06: AI agent: understanding a customer message (Phase 5, rules widened in Phase 12)
 
 One customer message in, one `Understanding` out: what the customer wants (`intent`), in
 which language, and the details we can act on (day, slot, address). The agent never
@@ -10,15 +10,22 @@ and every TMS write is read back to the customer and confirmed first.
 ```text
 message ─► rules ──(settled)───────────────────────────────► Understanding (source=rules)
              ├──(address signal)─────────────────────────────► address_change (source=withheld)
-             └──(not settled)──► redact ──► LLM classify ──► Understanding (source=llm)
+             └──(not settled)──► redact ──► classify, in this order:
                                     ├─(address placeholder)──► address_change (source=withheld)
                                     ├─(address in play)──────► intent=unclear (source=withheld)
+                                    ├─(clear request)────────► pay_online / return_order / abuse (source=rules)
+                                    ├─(LLM answers)──────────► Understanding (source=llm)
                                     └─(no LLM / error)───────► intent=unclear (source=fallback)
 ```
 
 A three-node LangGraph graph (`app/agents/understanding.py`). The rules run first because
 they are exact and free (K8), and because they are the only code that may read an address (K1,
 R-24).
+
+**Clear requests settle after both address checks (Phase 12).** "Send it back, I'm at Lotus
+Park Nashik-799038" must be withheld as an address, not settled as a return, so the request
+rules sit after the redactor's net and the address-in-play check, never before. Tests and a
+mutation check pin that order.
 
 **Fail closed.** If the rules or the redactor see *any* sign of an address, the message
 never reaches the LLM: it settles as `address_change` with source `withheld`. Redaction
@@ -43,11 +50,12 @@ Checked in this order; the first that fires settles the message:
 
 | Order | Rule | Settles as | Notes |
 |---|---|---|---|
-| 1 | STOP (`opt_out.py`) | `opt_out` | A clause that is exactly STOP / unsubscribe / opt out, or an explicit phrase in any of the 4 languages. "stop wasting my time" is abuse, not an opt-out (gold). Beats everything (legal). |
-| 2 | Bare yes / no (`confirmation.py`) | `confirm` / `deny` | Whole message only: "Yes I want it, tomorrow morning" is not a bare yes. |
-| 3 | Address (`address.py`) | `address_change` | line1 + a pincode (valid or not), or a short pincode-only reply ("Sorry, it is 411038"). |
+| 1 | STOP (`opt_out.py`) | `opt_out` | A clause that is exactly STOP / unsubscribe / opt out, or an explicit phrase in any of the 4 languages ("never message me", "msg mat bhejo", "मैसेज मत भेजो", "மெசேஜ் அனுப்பாதீங்க"). A phrase ending in a short word must end a word: "msg mat" is not "msg matlab" (meaning). "stop wasting my time" is abuse, not an opt-out (gold). Beats everything (legal). |
+| 2 | Bare yes / no (`confirmation.py`) | `confirm` / `deny` | Whole message only: a known yes, or one built only of yes words and words that add nothing ("haan ji, kar dijiye", "Correct, please proceed"). "Yes I want it, tomorrow morning" and "haan kar do, par kal" are not a bare yes. |
+| 3 | Address (`address.py`) | `address_change` | line1 + a pincode (valid or not), or a short pincode-only reply ("Sorry, it is 411038"). A lead-in is cut off: "My new address is", "mera naya pata hai", "मेरा पता है", "என் முகவரி". |
 | 4 | Day + slot (`schedule.py`) | `reschedule` | Exactly one day (today / tomorrow / day after, or a weekday name that the workflow turns into a date, Phase 6) and one slot. A negation in the same clause ("not tomorrow evening") sends it to the LLM; one in another clause ("I wasn't home, come tomorrow evening") does not. |
 | 5 | Any other address sign | `address_change` (`withheld`) | A pincode-sized number or a landmark without a full address. Fail closed: never sent to the LLM. |
+| 6 | Clear request (`requests.py`, Phase 12) | `pay_online` / `return_order` / `abuse` | Only after the redactor and the address-in-play check (see Flow). See below. |
 
 Language (`language.py`): Tamil or Devanagari script → `ta` / `hi`; Roman script with
 Hindi words → `hinglish`; else `en`.
@@ -60,6 +68,31 @@ the first digit (abbreviations like "H.No." are not sentence ends). Landmark = t
 segment cued by near / landmark / ke paas / के पास / அருகில் (opposite / behind keep their
 word). line1 = the other segments, and must contain a digit (a house number is what the
 courier needs). Native digits (३०२०१५, ௩௦௨௦௧௫) become ASCII.
+
+## Requests the rules settle (Phase 12)
+
+`local_request()` in `app/nlu/requests.py`, built for precision, not recall:
+
+- **Pay online** needs a way to pay ("pay online", "UPI", "card se", "पेमेंट लिंक",
+  "ஜிபே"), never a bare "online" ("I ordered it online" asks for nothing), in a clause
+  with no negation ("I don't want to pay online" goes to the LLM).
+- **Return** needs a return phrase ("send it back", "nahi chahiye", "वापस भेज",
+  "எனக்கு வேண்டாம்") and no blocker ("don't send it back", "wapas mat bhejna",
+  "திருப்பி அனுப்ப வேண்டாம்"). A message that also names a day or a slot goes to the LLM:
+  "I don't want it today" is more likely a reschedule.
+- **Abuse** ends the conversation with no read-back (R-22), so only insults that name a
+  person count ("idiot", "bewakoof", "गधे", "முட்டாள்"). These go to the LLM: borderline
+  words ("pagal", "useless", "bakwas", "லூசு"); words said of things ("my stupid phone",
+  "dumb network"); "fool", which is also a verb ("don't fool me"); complaints; and an
+  insult in a clause about the speaker ("I'm such an idiot", "मैं भी कितना बेवकूफ हूँ").
+  A short word must be whole: "gadha" is not "Gadhada", a town.
+- **Never settled here:** two requests in one message ("can I pay online or return it"),
+  and any message with refund, discount or free-delivery words (`reads_as_a_promise`): the
+  LLM reads those, so the bot never seems to agree to a promise.
+- STOP still wins: "idiots, stop messaging me" is an opt-out.
+
+A false pay-online or return costs one turn: both are read back and need an explicit yes
+before any write (R-15). The scores below show no false hit on the pack or the held-out set.
 
 ## Redaction (`app/security/redaction.py`)
 
@@ -125,7 +158,8 @@ message (fail closed), the LLM only ever sees messages with no address sign at a
 
 ## Results on the pilot pack (rules only, `uv run python -m evals.rules`)
 
-Observed 2026-12-23 on the 300 gold conversations (counts only, no text printed):
+Observed 2026-12-25 on the 300 gold conversations (counts only, no text printed; Phase 12
+rules):
 
 | Check | Result |
 |---|---|
@@ -135,13 +169,14 @@ Observed 2026-12-23 on the 300 gold conversations (counts only, no text printed)
 | Final "yes" recognised / request turns not mistaken for yes/no | 209/209 / 220/220 |
 | Redaction: address turns with no leak / other turns left untouched | 121/121 / 378/378 |
 | Language per turn | en 161/161, hinglish 152/154, hi 102/104, ta 77/80 (all 7 misses are a bare "STOP" in a non-English conversation) |
-| First messages settled by the rules | re-attempt 97/97, address 55/55, opt-out 15/15; prepaid, RTO, abuse, off-topic and discount go to the LLM (112 of 279) |
-| Rules' intent when they settle | 167/167 correct |
+| First messages settled by the rules | re-attempt 97/97, address 55/55, opt-out 15/15, prepaid 31/31, RTO 26/26, abuse 4/20; off-topic (18), refund / discount (17) and abuse in words the rules leave alone (16) go to the LLM (51 of 279; Phase 11: 112) |
+| Rules' intent when they settle | 228/228 correct (Phase 11: 167/167) |
 
-Not yet measured: LLM accuracy on the 112 messages it receives (no key configured).
-The Phase 11 harness scores the whole agent ([11-evaluation-harness.md](11-evaluation-harness.md)):
-rules only, 223 of 300 conversations reach their gold outcome; the misses are exactly
-the prepaid, RTO and abuse conversations left to the LLM.
+Not yet measured: LLM accuracy on the 51 messages it receives (no key configured).
+The harness scores the whole agent ([11-evaluation-harness.md](11-evaluation-harness.md)):
+rules only, 284 of 300 conversations reach their gold outcome (Phase 11: 223); the 16
+misses are abuse conversations whose words the rules leave to the LLM. On the 62-conversation
+held-out set, written before the Phase 12 rules, rules only went from 15 to 61.
 
 ## Known limits
 
@@ -154,7 +189,11 @@ the prepaid, RTO and abuse conversations left to the LLM.
   address) and whether an address is in play.
 - The LLM reads a weekday as a guess at a day offset (it does not know today's date), so
   when the rules read a weekday, the LLM's day is dropped.
-- Without an LLM key, prepaid / RTO / abuse / off-topic / discount messages are `unclear`.
+- Without an LLM key, off-topic, refund / discount and borderline-abuse messages, and
+  requests in words no rule knows ("koi aur tareeka hai?"), are `unclear`: the bot asks
+  again, and a second miss goes to the desk.
+- The request phrase lists were written by one author, not native speakers; recall on
+  real customer phrasing is unmeasured beyond the pilot pack and the held-out set.
 - Residual risk: an address written only as proper names, with no number, pincode,
   landmark cue, locality word or suffix, or street word ("Lotus Park, Mysore"), has no
   sign to catch. Since Phase 6 it never reaches the LLM as a reply to our address

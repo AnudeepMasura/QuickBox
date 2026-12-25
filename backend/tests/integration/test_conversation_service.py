@@ -367,7 +367,7 @@ async def test_the_reply_follows_the_customers_language(world: World) -> None:
 async def test_llm_use_is_counted_on_the_conversation(world: World) -> None:
     world.llm_answers({"intent": "pay_online"})
 
-    await world.say("can I pay by upi instead")
+    await world.say("any other way to pay than cash?")
 
     conversation = await world.conversation()
     assert (conversation.llm_calls, conversation.llm_prompt_tokens) == (
@@ -393,7 +393,7 @@ async def test_the_bot_neither_replies_nor_writes_once_the_desk_took_over(
         )
 
     await world.say("Yes, correct")
-    await world.say("can I pay online instead")
+    await world.say("is there another way than cash?")
 
     assert len(await world.bot()) == 1  # only the read-back from before
     assert world.tms.calls() == []  # the yes is the desk's to act on now
@@ -438,7 +438,7 @@ async def test_a_customer_who_opts_out_meanwhile_gets_no_reply(world: World) -> 
     world.llm.meanwhile = opt_out_through_another_shipment
     world.llm_answers({"intent": "pay_online"})
 
-    await world.say("can I pay online instead")
+    await world.say("is there another way than cash?")
 
     assert await world.bot() == []
 
@@ -455,7 +455,7 @@ async def test_a_desk_takeover_meanwhile_keeps_the_bot_silent(world: World) -> N
     world.llm.meanwhile = take_over
     world.llm_answers({"intent": "pay_online"})
 
-    await world.say("can I pay online instead")
+    await world.say("is there another way than cash?")
 
     assert await world.bot() == []
 

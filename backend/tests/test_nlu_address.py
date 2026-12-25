@@ -101,6 +101,34 @@ from app.nlu.address import AddressParse, parse_address
             None,
             "799010",
         ),
+        # Phase 12: lead-ins without a colon, in every language.
+        (
+            "new address Flat 21, Palm Court, near City Hospital, 799034",
+            "Flat 21, Palm Court",
+            "City Hospital",
+            "799034",
+        ),
+        (
+            "mera address hai Flat 8, Green Park, school ke paas, 799034",
+            "Flat 8, Green Park",
+            "school",
+            "799034",
+        ),
+        ("naya pata Plot 4, Shanti Nagar, 799034", "Plot 4, Shanti Nagar", None, "799034"),
+        (
+            "मेरा पता फ्लैट 5, नेहरू नगर, बस स्टैंड के पास, 799034",
+            "फ्लैट 5, नेहरू नगर",
+            "बस स्टैंड",
+            "799034",
+        ),
+        ("एड्रेस है मकान 9, राम गली, 799034", "मकान 9, राम गली", None, "799034"),
+        (
+            "என் முகவரி 12, காந்தி சாலை, கோயில் அருகில், 799034",
+            "12, காந்தி சாலை",
+            "கோயில்",
+            "799034",
+        ),
+        ("புதிய அட்ரஸ் 3, நேரு தெரு, 799034", "3, நேரு தெரு", None, "799034"),
     ],
 )
 def test_full_address(text: str, line1: str, landmark: str | None, pincode: str) -> None:
@@ -176,8 +204,13 @@ def test_the_repr_hides_the_address() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["a" + " " * 20000 + "b ke paas", "x. " * 5000 + "Flat 9, 799034"],
-    ids=["whitespace-run", "many-sentences"],
+    [
+        "a" + " " * 20000 + "b ke paas",
+        "x. " * 5000 + "Flat 9, 799034",
+        "my new address" + " " * 20000 + "x Flat 9, 799034",
+        "mera naya pata " * 2000 + "Flat 9, 799034",
+    ],
+    ids=["whitespace-run", "many-sentences", "lead-in-whitespace", "repeated-lead-in"],
 )
 def test_hostile_input_stays_fast(text: str) -> None:
     started = time.perf_counter()

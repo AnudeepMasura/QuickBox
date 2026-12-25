@@ -13,7 +13,8 @@ _EXACT = frozenset(
     {"stop", "stop please", "please stop", "stop all", "unsubscribe", "opt out", "optout"}
 )
 
-# Anywhere in the message, starting at a word boundary.
+# Anywhere in the message, starting at a word boundary. A phrase ending in a space
+# ends at a word boundary too: "msg mat " must not reach into "msg matlab" (meaning).
 _PHRASES = (
     # English
     "stop sending",
@@ -28,6 +29,12 @@ _PHRASES = (
     "dont contact",
     "do not contact",
     "no more messages",
+    "unsubscribe",
+    # "never message me", not "you never message before coming"
+    "never message me",
+    "never text me",
+    "never contact me",
+    "remove my number",
     # Hinglish
     "stop bhejna",
     "bhejna band",
@@ -36,20 +43,35 @@ _PHRASES = (
     "msg band",
     "message mat bhej",
     "messages mat bhej",
-    # Hindi
-    "मैसेज मत भेज",
+    "message mat kar",
+    "messages mat kar",
+    "msg mat ",
+    "contact mat kar",
+    # Hindi; मेसेज is as common a spelling as मैसेज
+    "मैसेज मत ",
+    "मैसेज न ",
     "मैसेज बंद",
+    "मेसेज मत ",
+    "मेसेज न ",
+    "मेसेज बंद",
     "संदेश मत भेज",
     "संदेश बंद",
-    # Tamil ("stop the messages", "don't send messages")
+    "संपर्क मत कर",
+    "संपर्क न कर",
+    # Tamil ("stop the messages", "don't send messages", "stop sending messages")
     "செய்திகளை நிறுத்த",
     "மெசேஜ் அனுப்ப வேண்டாம்",
     "செய்தி அனுப்ப வேண்டாம்",
+    "மெசேஜ் அனுப்பாத",
+    "செய்தி அனுப்பாத",
+    "மெசேஜ் அனுப்புவதை நிறுத்த",
+    "செய்தி அனுப்புவதை நிறுத்த",
 )
 
 
 def is_opt_out(text: str) -> bool:
     if any(normalize(clause) in _EXACT for clause in clauses(text)):
         return True
-    normalized = normalize(text)
-    return any(has_phrase(normalized, phrase) for phrase in _PHRASES)
+    # The extra space lets a phrase that must end a word also end the message.
+    padded = normalize(text) + " "
+    return any(has_phrase(padded, phrase) for phrase in _PHRASES)

@@ -65,6 +65,18 @@ def test_a_message_without_letters_has_no_language(text: str) -> None:
         "Deliver to Flat 9, Rose Villa, 799034. Actually, STOP.",
         "Theek hai. STOP",
         "Unsubscribe!\nThanks",
+        # Phase 12: wordings the pack never used.
+        "Pls unsubscribe my number",
+        "never message me again",
+        "remove my number from your list",
+        "Dobara msg mat karna",
+        "aage se contact mat karna",
+        "आगे से मेसेज मत भेजना",  # the other common spelling of "message"
+        "मुझसे संपर्क मत करो",
+        "कृपया मैसेज न करें",
+        "bas ab msg mat",  # a whole-word phrase at the very end
+        "தயவுசெய்து மெசேஜ் அனுப்பாதே",
+        "செய்தி அனுப்புவதை நிறுத்துங்கள்",
     ],
 )
 def test_opt_out_requests_are_recognised(text: str) -> None:
@@ -82,6 +94,16 @@ def test_opt_out_requests_are_recognised(text: str) -> None:
         # "stop" inside a longer clause is not a clause of its own.
         "Can you stop at the gate, not the door",
         "Yes, correct",
+        # The same words, saying something else.
+        "मेसेज मिला, कल भेज दो",  # got the message
+        "message aaya tha par phone band tha",
+        "மெசேஜ் கிடைத்தது, நாளை அனுப்புங்கள்",  # got the message, send it tomorrow
+        "Don't send the parcel today, send it tomorrow",
+        "You never message before coming, call me next time",
+        "Please remove the old address",
+        # Phrases match word prefixes: "mat" must not reach into "matlab" (meaning).
+        "इस मैसेज मतलब क्या है?",
+        "is msg matlab kya hai?",
         "",
     ],
 )
@@ -105,6 +127,22 @@ def test_other_messages_are_not_opt_outs(text: str) -> None:
         "ஆம், சரி",
         "ok",
         "Correct",
+        # Phase 12: a yes with words that only confirm it.
+        "Yes, do it",
+        "Correct, please proceed",
+        "yes that's right",
+        "Okay fine, go ahead",
+        "हाँ, कर दो",
+        "जी हाँ सही है",
+        "हाँ जी, बिल्कुल",
+        "haan ji kar do",
+        "bilkul sahi",
+        "sahi hai, kar dijiye",
+        "ஆமாம் சரி",
+        "சரி செய்யுங்க",
+        "ஆமா, சரிதான்",
+        # Long, but every word only confirms.
+        "haan ji bilkul sahi hai kar dijiye",
     ],
 )
 def test_a_plain_yes_is_a_confirmation(text: str) -> None:
@@ -128,6 +166,16 @@ def test_a_plain_no_is_a_denial(text: str) -> None:
         "No, I never ordered this. Cancel it.",
         "Yes but change the address",
         "",
+        # Confirming words around something else, or with no yes in them.
+        "Yes, do it tomorrow",
+        "ok but not today",
+        "haan kar do, par kal",
+        "haan nahi",
+        "do it",
+        "kar do",
+        "Yes, go ahead and send it back",
+        "சரி, நாளைக்கு செய்யுங்க",  # okay, do it tomorrow
+        "right turn after the temple",
     ],
 )
 def test_a_yes_or_no_with_more_to_say_is_not_a_bare_answer(text: str) -> None:

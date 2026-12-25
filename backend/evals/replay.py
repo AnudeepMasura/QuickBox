@@ -2,6 +2,7 @@
 
     uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
     uv run python -m evals.replay <jsonl> --llm oracle --limit 20 --json evals/results/run.json
+    uv run python -m evals.replay --heldout       # our own wording (evals/heldout.py)
 
 Every run gets a throwaway schema (rf_eval_*, dropped at the end) and the real
 services: the outreach opener, ConversationService (rules, redaction, LLM, policy,
@@ -52,6 +53,7 @@ from app.services.outreach import OutreachService
 from app.services.tms_writes import TmsWriteService
 from evals.db import eval_schema
 from evals.gold import GoldAction, GoldConversation, load_gold
+from evals.heldout import HELDOUT
 from evals.oracle import OracleLlm
 from evals.recording import RecordingLlm
 from evals.scoring import Line, Observed, Report, score, summarize
@@ -296,16 +298,30 @@ def _ratio(hits: int, total: int) -> str:
     return f"{hits}/{total}  {hits / total:.1%}"
 
 
-def main(argv: list[str] | None = None) -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("conversations", type=Path, help="sample_conversations.jsonl")
+    parser.add_argument("conversations", type=Path, nargs="?", help="sample_conversations.jsonl")
+    parser.add_argument(
+        "--heldout", action="store_true", help="our held-out set (evals/heldout.py) instead"
+    )
     parser.add_argument("--llm", choices=[m.value for m in LlmMode], default=LlmMode.NONE.value)
     parser.add_argument("--limit", type=int, help="only the first N conversations")
     parser.add_argument("--json", type=Path, help="also write the counts here (git-ignored dir)")
     args = parser.parse_args(argv)
+    if (args.conversations is not None) == args.heldout:
+        parser.error("give either a JSONL file or --heldout")
+    return args
 
+
+def select_conversations(args: argparse.Namespace) -> list[GoldConversation]:
+    found = list(HELDOUT) if args.heldout else load_gold(args.conversations)
+    return found[: args.limit]
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     mode = LlmMode(args.llm)
-    conversations = load_gold(args.conversations)[: args.limit]
+    conversations = select_conversations(args)
     results = asyncio.run(replay_all(conversations, settings=Settings(), mode=mode))
     report = summarize(
         [(r.conversation, r.checks) for r in results], writes_made=[r.writes for r in results]
