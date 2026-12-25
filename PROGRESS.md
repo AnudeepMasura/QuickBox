@@ -1804,10 +1804,12 @@ Started 2026-12-25 after approval ("go"), with Phase 10 still waiting for Q1.
 
 ### Open items
 
-- **Docker and CI never run.** Install Docker, run `docker compose up --build`, sign in
-  and send a chat message through the containers; push (with approval) and watch CI. A CI
-  job for the browser tests was not added, because it could not be checked here.
-- Base images are not pinned by digest or scanned for CVEs (needs Docker).
+- **Docker and CI never run.** Decision (user, 2026-12-25): Docker will not be installed
+  on the build machine, so the images and compose file stay checked by reading only here.
+  Run them once on the deploy platform before go-live (docs/12, section 9): build, start,
+  sign in, send a chat message through the containers. CI runs only after a push (with
+  approval). A CI job for the browser tests was not added, because it could not be checked here.
+- Base images are not pinned by digest or scanned for CVEs (needs Docker, so on the deploy platform).
 - **Decisions for Dellivery:** `PERSONAL_DATA_RETENTION_DAYS` (90 is our default), the LLM
   prices for the cost figure, a Gemini key (the LLM path has never run live), Q1 to Q5.
 - Phase 10 still needs Q1 (the evaluator's contract).

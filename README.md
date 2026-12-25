@@ -264,7 +264,8 @@ run the worker so it pulls shipments from the sandbox feed and open one of those
 - **No LLM measured live:** without a Gemini key the agent runs on its rules (284/300 on
   the pack). The LLM path is tested with fakes and an oracle only.
 - **Evaluator endpoints (Phase 10)** are not built: no source defines their contract.
-- **Docker and CI** are reviewed, not run here (see above).
+- **Docker and CI** are reviewed, not run: Docker is not installed on the build machine
+  (a deliberate choice). Run the images once on the deploy platform before go-live.
 - **Decisions for Dellivery:** the personal-data retention period (default 90 days), the
   LLM prices for the cost figure, and the open questions in
   [docs/04-open-questions-and-risks.md](docs/04-open-questions-and-risks.md).
