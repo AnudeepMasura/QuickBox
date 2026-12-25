@@ -44,6 +44,7 @@ erDiagram
         string stage "open|collecting_*|confirming|submitting|done"
         jsonb draft "the change being collected; PII while it lasts"
         int unclear_count "2 in a row = desk"
+        int pincode_checks "never reset; 3 used = desk"
         bigint last_handled_message_id "messages handled in order"
         int llm_calls "plus prompt/output/thinking tokens (Q4)"
     }
@@ -97,7 +98,7 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | One conversation per case | `uq_conversations_case_id` | R-30/31 |
 | Only known enum values | `ck_<table>_<column>` on every enum column | data integrity |
 | `attempt_no ≥ 1`, `cod_amount_inr ≥ 0`, `attempts ≥ 0`, non-empty message body | `ck_…` | data integrity |
-| Conversation counters never negative (`unclear_count`, `llm_calls`, the three token counts) | `ck_conversations_<column>_not_negative` (Phase 6) | Q4 cost figures stay trustworthy |
+| Conversation counters never negative (`unclear_count`, `llm_calls`, the three token counts, `pincode_checks`) | `ck_conversations_<column>_not_negative` (Phase 6; `pincode_checks` Phase 13) | Q4 cost figures stay trustworthy |
 | Only a desk conversation has a desk user | `ck_conversations_desk_user_only_for_desk` (Phase 9) | R-31: "who holds it" can't outlive a hand-back |
 | Every desk message names the person who sent it | `ck_messages_desk_message_has_author` (Phase 9) | audit trail of desk replies |
 | Personal data is removed only from a closed case | `ck_ndr_cases_personal_data_removed_only_when_closed` (Phase 13) | retention never touches a case someone may still work on |
@@ -160,8 +161,12 @@ schema-level fields (`sqlstate`, `table_name`, `constraint_name`). Covered by
 takes cases closed more than `PERSONAL_DATA_RETENTION_DAYS` (default 90) ago, 200 at a
 time, one case per transaction (`FOR UPDATE SKIP LOCKED`, re-checked under the lock). It
 replaces `customer_name` and `courier_remark` with `(removed)`, the body of every customer,
-bot and desk message too, empties `conversations.draft` and the `payload` of finished TMS
-actions, and sets `ndr_cases.personal_data_removed_at` (so a case is done once). Kept: desk
+bot and desk message too, empties `conversations.draft` and the `payload` of every TMS
+action, and sets `ndr_cases.personal_data_removed_at` (so a case is done once). A write left
+`pending` (stuck or abandoned, handed to a person) is marked `failed` with
+`RETENTION_NOT_SENT` first: nothing sends a write of a closed case again. A case whose
+conversation is still at `submitting` (STOP closes the case at once and retries its TMS
+write) is not due until that write settles. Kept: desk
 notes (`system`, our own text: the audit trail), the case facts (AWB, status, outcome, times,
 counters) the ops head's numbers need, and the opt-out list (phone HMACs: forgetting a STOP
 would be a legal breach). The same job deletes expired desk sessions. The 90 days are our

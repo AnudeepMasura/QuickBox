@@ -2,12 +2,17 @@
 
 A worker job. A case closed longer than `retain_for` loses the customer's name, the
 courier's remark, the text of every customer, bot and desk message, the conversation
-draft and the body of every finished write (an address write holds the address).
+draft and the body of every write (an address write holds the address).
+
+A write may still be sent while its conversation is at `submitting` (STOP closes the
+case at once and retries its TMS write): such a case waits until that settles. Any
+other write left pending was given up on (stuck or abandoned, handed to a person), and
+nothing sends a write of a closed case again: it is marked failed, and its body goes.
 
 Kept: the phone hash (the opt-out list must keep recognising the customer), outcomes,
-timestamps and counters (the ops head's numbers), system notes (the desk's audit
-trail: fixed texts and staff names, never customer text), and a write still pending
-(its retry must send the same body). Expired ops sessions are deleted too.
+timestamps and counters (the ops head's numbers), and system notes (the desk's audit
+trail: fixed texts and staff names, never customer text). Expired ops sessions are
+deleted too.
 
 One case per transaction, so one bad case never blocks the rest; counts are logged,
 nothing else.
@@ -20,17 +25,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Conversation, Message, NdrCase, TmsAction
-from app.models.enums import CaseStatus, MessageSender, TmsActionStatus
+from app.models.enums import CaseStatus, ConversationStage, MessageSender, TmsActionStatus
 from app.repositories.ops_users import OpsSessionRepository
 
 logger = logging.getLogger(__name__)
 
 # What a removed name, remark or message reads as on the desk.
 PERSONAL_DATA_REMOVED = "(removed)"
+# tms_actions.last_error_code of a write left pending when its body was removed.
+NOT_SENT_BEFORE_REMOVAL = "RETENTION_NOT_SENT"
 # Cases per run. The job runs again within the hour, so a backlog (the first run on
 # an old database) drains over a few runs instead of in one long one.
 BATCH_SIZE = 200
@@ -108,8 +115,15 @@ class RetentionService:
             )
             await session.execute(
                 update(TmsAction)
-                .where(TmsAction.case_id == case_id, TmsAction.status != TmsActionStatus.PENDING)
-                .values(payload={})
+                .where(TmsAction.case_id == case_id, TmsAction.status == TmsActionStatus.PENDING)
+                .values(
+                    status=TmsActionStatus.FAILED,
+                    last_error_code=NOT_SENT_BEFORE_REMOVAL,
+                    completed_at=now,
+                )
+            )
+            await session.execute(
+                update(TmsAction).where(TmsAction.case_id == case_id).values(payload={})
             )
             await session.execute(
                 update(NdrCase)
@@ -124,8 +138,12 @@ class RetentionService:
 
 
 def _due(cutoff: datetime) -> tuple[Any, ...]:
+    write_may_still_be_sent = exists().where(
+        Conversation.case_id == NdrCase.id, Conversation.stage == ConversationStage.SUBMITTING
+    )
     return (
         NdrCase.status == CaseStatus.CLOSED,
         NdrCase.closed_at < cutoff,
         NdrCase.personal_data_removed_at.is_(None),
+        ~write_may_still_be_sent,
     )

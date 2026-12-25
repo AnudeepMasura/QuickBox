@@ -175,6 +175,7 @@ async def test_database_rejects_an_unknown_conversation_stage(db_session: AsyncS
         "llm_prompt_tokens",
         "llm_output_tokens",
         "llm_thinking_tokens",
+        "pincode_checks",
     ],
 )
 async def test_conversation_counters_cannot_be_negative(

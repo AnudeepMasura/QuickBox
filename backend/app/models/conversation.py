@@ -18,6 +18,7 @@ _COUNTERS = (
     "llm_prompt_tokens",
     "llm_output_tokens",
     "llm_thinking_tokens",
+    "pincode_checks",
 )
 
 
@@ -68,6 +69,8 @@ class Conversation(UuidPrimaryKeyMixin, TimestampsMixin, Base):
         JSONB, default=dict, server_default=text("'{}'::jsonb")
     )
     unclear_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    # Pincode checks made for this conversation; never reset (policy.MAX_PINCODE_CHECKS).
+    pincode_checks: Mapped[int] = mapped_column(default=0, server_default="0")
     # Customer messages are handled in id order; everything up to this one is done.
     last_handled_message_id: Mapped[int | None] = mapped_column(BigInteger)
     # LLM use, for the cost per rescued shipment (R-33, Q4).

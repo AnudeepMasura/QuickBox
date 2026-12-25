@@ -45,7 +45,7 @@ from app.services.conversation import (
 )
 from app.services.outreach import OutreachService
 from app.services.tms_writes import ActionStateConflictError, TmsWriteService, WriteOutcome
-from app.workflows.policy import MAX_PINCODE_REFUSALS, NOTE_UNCLEAR, SUBMIT_GIVE_UP_AFTER
+from app.workflows.policy import MAX_PINCODE_CHECKS, NOTE_UNCLEAR, SUBMIT_GIVE_UP_AFTER
 from tests import tms_payloads as fake
 from tests.factories import make_new_case
 from tests.llm_fakes import FAKE_USAGE, FakeLlm
@@ -566,12 +566,28 @@ async def test_a_pincode_the_tms_does_not_accept_is_asked_for_again_and_never_wr
 
 async def test_pincode_checks_stop_at_the_cap_and_a_person_takes_over(world: World) -> None:
     # Each check spends the TMS budget every caller shares.
-    world.answers(*[err(503)] * (MAX_PINCODE_REFUSALS + 1))
+    world.answers(*[err(503)] * (MAX_PINCODE_CHECKS + 1))
 
-    for _ in range(MAX_PINCODE_REFUSALS + 1):
+    for _ in range(MAX_PINCODE_CHECKS + 1):
         await world.say(FULL_ADDRESS)
 
-    assert world.tms.calls() == [GET_PINCODE] * MAX_PINCODE_REFUSALS
+    assert world.tms.calls() == [GET_PINCODE] * MAX_PINCODE_CHECKS
+    case = await world.case()
+    assert case.status is CaseStatus.HANDED_OFF
+
+
+async def test_pincode_checks_that_passed_count_towards_the_cap(world: World) -> None:
+    # A "no" at every read-back asks for the address again: the count must outlive
+    # the draft, or one customer could spend the shared TMS budget forever.
+    serviceable = ok({"pincode": "799034", "valid": True, "serviceable": True})
+    world.answers(*[serviceable] * (MAX_PINCODE_CHECKS + 1))
+
+    for _ in range(MAX_PINCODE_CHECKS):
+        await world.say(FULL_ADDRESS)
+        await world.say("No")
+    await world.say(FULL_ADDRESS)
+
+    assert world.tms.calls() == [GET_PINCODE] * MAX_PINCODE_CHECKS
     case = await world.case()
     assert case.status is CaseStatus.HANDED_OFF
 
@@ -815,6 +831,22 @@ async def test_a_stop_that_breaks_the_bot_still_opts_the_customer_out(
 
     assert await world.service.recover() == RecoveryResult(resumed=1)
     assert world.tms.calls() == [POST_OPT_OUT]  # the TMS opt-out follows
+
+
+async def test_a_stop_that_breaks_the_bot_keeps_the_pincode_checks_spent(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.answers(ok({"pincode": "799034", "valid": True, "serviceable": True}))
+    await world.say(FULL_ADDRESS)
+
+    def broken_template(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("a bug in the reply path")
+
+    monkeypatch.setattr("app.services.conversation.render", broken_template)
+    await world.say("STOP")
+
+    # The state is rebuilt from scratch there; the count still only ever grows.
+    assert (await world.conversation()).pincode_checks == 1
 
 
 # ---------- the conversation's share of LLM calls (K8) ----------

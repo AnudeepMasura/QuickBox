@@ -170,8 +170,9 @@ bash scripts/check-sensitive-files.sh
   are LogRecord attributes and raise.
 - **Retention** (`app/services/retention.py`, hourly): cases closed more than
   `PERSONAL_DATA_RETENTION_DAYS` ago lose their name, remark, message text (desk notes
-  kept), draft and finished TMS payloads; the opt-out list stays. **A new column or field
-  that can hold personal data must be added to the retention job and its test.**
+  kept), draft and every TMS payload (a write left pending is marked failed; a case still
+  `submitting` waits); the opt-out list stays. **A new column or field that can hold
+  personal data must be added to the retention job and its test.**
 - **LLM:** calls go only through an `LlmClient` (`app/integrations/llm/`), built by
   `build_llm_client()`; features call `UnderstandingAgent`, never the SDK. Rules
   (`app/nlu/`) run first; text reaches the LLM only through `redact()`. **Fail closed:**
@@ -199,7 +200,8 @@ bash scripts/check-sensitive-files.sh
   is waiting behind the message it answers (a write result is then kept, unannounced);
   the chat stores a customer message under `FOR KEY SHARE` on the conversation row, so it
   sorts after any answer being stored. A "yes" confirms only a read-back it came after
-  (`read_back_id`). At most `MAX_PINCODE_REFUSALS` pincode checks per address flow.
+  (`read_back_id`). At most `MAX_PINCODE_CHECKS` pincode checks per conversation
+  (`pincode_checks`, kept outside the draft so nothing resets it; capped before the TMS call).
   **Anything that takes a conversation from the bot must hold the conversation lock**
   (writes are sent under it). Reply text lives in `app/workflows/replies.py` (all 4 languages, no promise
   words, tested). **Every bot message is stored only by `send_bot_message()`**

@@ -61,9 +61,9 @@ _CONFIRM_QUESTIONS = {
     TmsActionType.RTO: Reply.CONFIRM_RTO,
 }
 
-# Each pincode check spends the TMS budget every caller shares (30 requests a window):
-# after this many refused or failed checks in one address flow, a person takes over.
-MAX_PINCODE_REFUSALS = 3
+# Each pincode check spends the TMS budget every caller shares (30 requests a window),
+# whatever it answers: after this many checks in one conversation, a person takes over.
+MAX_PINCODE_CHECKS = 3
 
 # Internal notes for the desk (sender "system"); never shown to the customer.
 NOTE_UNCLEAR = "The bot did not understand two messages in a row: handed to the ops desk."
@@ -77,9 +77,10 @@ NOTE_OPT_OUT_NOT_WRITTEN = (
     "The TMS opt-out did not go through ({code}). Our own opt-out list still blocks "
     "every message; the TMS may still notify the customer itself."
 )
-NOTE_PINCODE_REFUSED = (
-    "The TMS refused or could not check the customer's pincode three times: handed to "
-    "the ops desk. Please get a pincode that works from the customer."
+NOTE_PINCODE_CHECKS_USED = (
+    f"The bot used all {MAX_PINCODE_CHECKS} pincode checks it has for this case without a "
+    "confirmed address: handed to the ops desk. Please confirm the address and pincode "
+    "with the customer."
 )
 NOTE_WRITE_NOT_SENT = (
     "The customer confirmed a {action}, but the bot lost this conversation before the "
@@ -214,9 +215,9 @@ def opt_out(state: ConversationState, *, now: datetime, message_id: int) -> Deci
 def after_pincode_check(state: ConversationState, result: PincodeResult) -> Decision:
     if result is PincodeResult.OK:
         return Decision(_with(state, stage=Stage.CONFIRMING), replies=(Reply.CONFIRM_ADDRESS,))
-    refusals = (state.draft.pincode_refusals or 0) + 1
-    if refusals >= MAX_PINCODE_REFUSALS:
-        return _hand_off(state, NOTE_PINCODE_REFUSED)
+    if state.pincode_checks >= MAX_PINCODE_CHECKS:
+        # Asking for another pincode would promise a check the bot may not make.
+        return _hand_off(state, NOTE_PINCODE_CHECKS_USED)
     replies = {
         PincodeResult.INVALID: Reply.PINCODE_INVALID,
         PincodeResult.NOT_SERVICEABLE: Reply.PINCODE_NOT_SERVICEABLE,
@@ -225,7 +226,7 @@ def after_pincode_check(state: ConversationState, result: PincodeResult) -> Deci
     collecting = _with(
         state,
         stage=Stage.COLLECTING_ADDRESS,
-        draft=_changed(state.draft, pincode=None, pincode_refusals=refusals),
+        draft=_changed(state.draft, pincode=None),
     )
     return Decision(collecting, replies=(replies[result],))
 
@@ -393,7 +394,11 @@ def _address(state: ConversationState, parse: AddressParse | None, *, previous: 
         return Decision(collecting, replies=(Reply.ASK_ADDRESS,))
     if draft.pincode is None:
         return Decision(collecting, replies=(Reply.ASK_PINCODE,))
-    return Decision(collecting, check_pincode=draft.pincode)
+    if state.pincode_checks >= MAX_PINCODE_CHECKS:
+        return _hand_off(state, NOTE_PINCODE_CHECKS_USED)
+    # Counted before the TMS is asked: every check spends the budget, whatever it answers.
+    counted = _with(collecting, pincode_checks=state.pincode_checks + 1)
+    return Decision(counted, check_pincode=draft.pincode)
 
 
 def _unclear(state: ConversationState, *, previous: int) -> Decision:

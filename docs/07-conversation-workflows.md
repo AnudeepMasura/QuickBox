@@ -57,9 +57,11 @@ and a second unclear message end the bot's part from any stage.
 9. **Address** → merge the parts into the draft. Then: invalid pincode (5 or 7 digits)
    → ask again, without asking the TMS. Missing house/street → ask for the full address.
    Missing pincode → ask for it. Complete → check the pincode with the TMS, then read back (R-12).
-   Each refused or failed check is counted in the draft (`pincode_refusals`); the third goes
-   to the desk with a note (`MAX_PINCODE_REFUSALS`, Phase 13): every check spends the TMS
-   budget all callers share, so one customer cannot loop on it.
+   Every check is counted per conversation (`conversations.pincode_checks`), before the TMS
+   is asked and whatever it answers. The count is never reset: a "no" at the read-back or a
+   new topic starts a new draft, not a new count. With `MAX_PINCODE_CHECKS` (3) used, the
+   next complete address, or a refused pincode, goes to the desk with a note (Phase 13):
+   every check spends the TMS budget all callers share, so one customer cannot loop on it.
 10. **Day / slot** (also a bare "evening" while we collect a re-attempt) → resolve the day,
     check the window (today to +3 days IST, never Sunday), ask for what is missing, then read back.
 11. Anything else is **unclear**: say so and repeat the pending question. The second

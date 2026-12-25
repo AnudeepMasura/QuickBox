@@ -436,7 +436,10 @@ class ConversationService:
                 )
                 await CaseRepository(session).close(case.id, CaseOutcome.OPTED_OUT)
                 # Built afresh: the stored state may be what broke the bot.
-                fresh = ConversationState(language=conversation.language or FALLBACK_LANGUAGE)
+                fresh = ConversationState(
+                    language=conversation.language or FALLBACK_LANGUAGE,
+                    pincode_checks=conversation.pincode_checks,
+                )
                 _store_state(conversation, opt_out(fresh, now=now, message_id=message_id).state)
                 await messages.add_message(
                     conversation.id, sender=MessageSender.SYSTEM, body=NOTE_BOT_FAILED_ON_STOP
@@ -510,6 +513,7 @@ def _state_of(conversation: Conversation) -> ConversationState:
         draft=Draft.model_validate(conversation.draft),
         language=conversation.language or FALLBACK_LANGUAGE,
         unclear_count=conversation.unclear_count,
+        pincode_checks=conversation.pincode_checks,
     )
 
 
@@ -519,6 +523,7 @@ def _store_state(conversation: Conversation, state: ConversationState) -> None:
     conversation.draft = state.draft.model_dump(mode="json", exclude_none=True)
     conversation.language = state.language
     conversation.unclear_count = state.unclear_count
+    conversation.pincode_checks = state.pincode_checks
 
 
 def _count_llm_use(conversation: Conversation, usage: LlmUsage) -> None:

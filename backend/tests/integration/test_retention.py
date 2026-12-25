@@ -4,7 +4,9 @@ What goes: the customer's name, the courier's remark, the text of every customer
 bot and desk message, the draft, and the body of finished writes (an address
 write holds the address). What stays: the phone hash (the opt-out list must keep
 working), outcomes, timestamps and counters (the ops head's numbers), system
-notes (the desk's audit trail), and a write still pending (a retry needs it).
+notes (the desk's audit trail). A write left pending (stuck or abandoned, handed
+to a person) loses its body too and is marked failed; a case whose write may still
+be sent (conversation at `submitting`) waits until it settles.
 """
 
 import uuid
@@ -15,13 +17,24 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Conversation, Message, NdrCase, TmsAction
-from app.models.enums import CaseOutcome, MessageSender, TmsActionStatus, TmsActionType
+from app.models.enums import (
+    CaseOutcome,
+    ConversationStage,
+    MessageSender,
+    TmsActionStatus,
+    TmsActionType,
+)
 from app.models.ops_user import OpsSession
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.services.outreach import OutreachService
-from app.services.retention import PERSONAL_DATA_REMOVED, RetentionResult, RetentionService
+from app.services.retention import (
+    NOT_SENT_BEFORE_REMOVAL,
+    PERSONAL_DATA_REMOVED,
+    RetentionResult,
+    RetentionService,
+)
 from tests.factories import make_new_case, make_ops_user, synthetic_phone_hash
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -41,7 +54,8 @@ def service(sessions: Sessions) -> RetentionService:
 async def make_closed_case(
     sessions: Sessions, *, closed_ago: timedelta | None, n: int = 1
 ) -> uuid.UUID:
-    """A case with a conversation, messages of every sender, a draft and two writes.
+    """A case with a conversation, messages of every sender, a draft and two writes:
+    one done, one address write that never finished (stuck, handed to a person).
 
     `closed_ago` None leaves the case open.
     """
@@ -88,9 +102,9 @@ async def make_closed_case(
                 ),
                 TmsAction(
                     case_id=case_id,
-                    action_type=TmsActionType.OPT_OUT,
+                    action_type=TmsActionType.ADDRESS_UPDATE,
                     idempotency_key=f"key-pending-{n}",
-                    payload={"reason": "customer request"},
+                    payload={"line1": "Flat 9, Rose Villa", "pincode": "799034"},
                     status=TmsActionStatus.PENDING,
                 ),
             ]
@@ -126,14 +140,31 @@ async def load_case(sessions: Sessions, case_id: uuid.UUID) -> NdrCase:
         return case
 
 
-async def payloads(sessions: Sessions, case_id: uuid.UUID) -> dict[TmsActionStatus, dict[str, str]]:
+async def writes(
+    sessions: Sessions, case_id: uuid.UUID
+) -> dict[str, tuple[TmsActionStatus, dict[str, str], str | None]]:
+    """Each write of the case by key: (status, payload, last error code)."""
     async with sessions() as session:
         rows = (
             await session.execute(
-                select(TmsAction.status, TmsAction.payload).where(TmsAction.case_id == case_id)
+                select(
+                    TmsAction.idempotency_key,
+                    TmsAction.status,
+                    TmsAction.payload,
+                    TmsAction.last_error_code,
+                ).where(TmsAction.case_id == case_id)
             )
         ).all()
-    return {status: payload for status, payload in rows}
+    return {key: (status, payload, code) for key, status, payload, code in rows}
+
+
+async def stored_draft(sessions: Sessions, case_id: uuid.UUID) -> dict[str, str]:
+    async with sessions() as session:
+        draft = await session.scalar(
+            select(Conversation.draft).where(Conversation.case_id == case_id)
+        )
+    assert draft is not None
+    return draft
 
 
 async def test_a_case_closed_longer_than_the_retention_period_loses_its_personal_data(
@@ -156,15 +187,39 @@ async def test_a_case_closed_longer_than_the_retention_period_loses_its_personal
     for sender in (MessageSender.CUSTOMER, MessageSender.BOT, MessageSender.DESK):
         assert set(texts[sender]) == {PERSONAL_DATA_REMOVED}
     assert texts[MessageSender.SYSTEM] == [NOTE]
-    async with db_sessions() as session:
-        draft = await session.scalar(
-            select(Conversation.draft).where(Conversation.case_id == case_id)
+    assert await stored_draft(db_sessions, case_id) == {}
+    # Nothing sends a write of a long-closed case again: every body goes, and the
+    # one left pending says it was never finished.
+    assert await writes(db_sessions, case_id) == {
+        "key-done-1": (TmsActionStatus.SUCCEEDED, {}, None),
+        "key-pending-1": (TmsActionStatus.FAILED, {}, NOT_SENT_BEFORE_REMOVAL),
+    }
+
+
+async def test_a_case_whose_write_may_still_be_sent_waits_until_it_settles(
+    db_sessions: Sessions,
+) -> None:
+    # STOP closes the case at once while its TMS write may still be retried.
+    case_id = await make_closed_case(db_sessions, closed_ago=RETAIN_FOR + timedelta(days=1))
+    async with db_sessions.begin() as session:
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.case_id == case_id)
+            .values(stage=ConversationStage.SUBMITTING)
         )
-    assert draft == {}
-    written = await payloads(db_sessions, case_id)
-    assert written[TmsActionStatus.SUCCEEDED] == {}
-    # A write still pending keeps what a retry must send again.
-    assert written[TmsActionStatus.PENDING] == {"reason": "customer request"}
+
+    result = await service(db_sessions).purge()
+
+    assert result.cases == 0
+    case = await load_case(db_sessions, case_id)
+    assert case.personal_data_removed_at is None
+    assert await stored_draft(db_sessions, case_id) != {}
+    pending = (await writes(db_sessions, case_id))["key-pending-1"]
+    assert pending == (
+        TmsActionStatus.PENDING,
+        {"line1": "Flat 9, Rose Villa", "pincode": "799034"},
+        None,
+    )
 
 
 async def test_the_opt_out_list_still_knows_the_customer_afterwards(db_sessions: Sessions) -> None:

@@ -21,8 +21,8 @@ from app.integrations.tms.schemas import (
 from app.models.enums import CaseOutcome, ConversationStage, Language, TmsActionType
 from app.nlu.address import AddressParse
 from app.workflows.policy import (
-    MAX_PINCODE_REFUSALS,
-    NOTE_PINCODE_REFUSED,
+    MAX_PINCODE_CHECKS,
+    NOTE_PINCODE_CHECKS_USED,
     RTO_REASON,
     SUBMIT_GIVE_UP_AFTER,
     Decision,
@@ -79,10 +79,15 @@ def at(
     *,
     language: Language = Language.EN,
     unclear_count: int = 0,
+    pincode_checks: int = 0,
     **draft: Any,
 ) -> ConversationState:
     return ConversationState(
-        stage=stage, draft=Draft(**draft), language=language, unclear_count=unclear_count
+        stage=stage,
+        draft=Draft(**draft),
+        language=language,
+        unclear_count=unclear_count,
+        pincode_checks=pincode_checks,
     )
 
 
@@ -221,18 +226,18 @@ def test_a_pincode_that_cannot_be_used_is_asked_for_again(
 
     assert decision.state.stage is Stage.COLLECTING_ADDRESS
     assert decision.state.draft == Draft(
-        action=TmsActionType.ADDRESS_UPDATE, line1=LINE1, landmark=LANDMARK, pincode_refusals=1
+        action=TmsActionType.ADDRESS_UPDATE, line1=LINE1, landmark=LANDMARK
     )
     assert decision.replies == (reply,)
 
 
-def test_each_refused_pincode_is_counted() -> None:
-    refused_once = at(Stage.COLLECTING_ADDRESS, **ADDRESS_DRAFT, pincode_refusals=1)
+def test_each_pincode_check_is_counted_before_the_tms_is_asked() -> None:
+    address = AddressParse(line1=LINE1, landmark=LANDMARK, pincode=PINCODE)
 
-    decision = after_pincode_check(refused_once, PincodeResult.NOT_SERVICEABLE)
+    decision = step(at(pincode_checks=1), understood(Intent.ADDRESS_CHANGE, address=address))
 
-    assert decision.state.draft.pincode_refusals == 2
-    assert not decision.hand_off
+    assert decision.check_pincode == PINCODE
+    assert decision.state.pincode_checks == 2
 
 
 @pytest.mark.parametrize(
@@ -240,16 +245,51 @@ def test_each_refused_pincode_is_counted() -> None:
 )
 def test_the_last_pincode_check_allowed_hands_the_case_to_the_desk(result: PincodeResult) -> None:
     # Every check spends the TMS budget all callers share: one customer cannot loop on it.
-    refused = at(
-        Stage.COLLECTING_ADDRESS, **ADDRESS_DRAFT, pincode_refusals=MAX_PINCODE_REFUSALS - 1
-    )
+    last_check = at(Stage.COLLECTING_ADDRESS, **ADDRESS_DRAFT, pincode_checks=MAX_PINCODE_CHECKS)
 
-    decision = after_pincode_check(refused, result)
+    decision = after_pincode_check(last_check, result)
 
     assert decision.hand_off
-    assert decision.note == NOTE_PINCODE_REFUSED
+    assert decision.note == NOTE_PINCODE_CHECKS_USED
     assert decision.replies == (Reply.HAND_OFF,)
     assert decision.state.draft == Draft()
+    assert decision.state.pincode_checks == MAX_PINCODE_CHECKS
+
+
+def test_pincode_checks_that_passed_count_and_a_no_does_not_reset_them() -> None:
+    # A "no" at the read-back asks for the address again: each round spends a check
+    # of the TMS budget every caller shares, so the count must outlive the draft.
+    full_address = AddressParse(line1=LINE1, landmark=LANDMARK, pincode=PINCODE)
+    state = at()
+    for _ in range(MAX_PINCODE_CHECKS):
+        asked = step(state, understood(Intent.ADDRESS_CHANGE, address=full_address))
+        assert asked.check_pincode == PINCODE
+        checked = after_pincode_check(asked.state, PincodeResult.OK)
+        read_back = read_back_sent(checked.state, message_id=READ_BACK_ID)
+        state = step(read_back, understood(Intent.DENY)).state
+
+    decision = step(state, understood(Intent.ADDRESS_CHANGE, address=full_address))
+
+    assert decision.check_pincode is None  # decided before the TMS is asked
+    assert decision.hand_off
+    assert decision.note == NOTE_PINCODE_CHECKS_USED
+
+
+def test_a_change_of_topic_does_not_give_back_the_pincode_checks_spent() -> None:
+    full_address = AddressParse(line1=LINE1, landmark=LANDMARK, pincode=PINCODE)
+    state = at()
+    for _ in range(MAX_PINCODE_CHECKS - 1):
+        asked = step(state, understood(Intent.ADDRESS_CHANGE, address=full_address))
+        state = after_pincode_check(asked.state, PincodeResult.NOT_SERVICEABLE).state
+    # A refund question starts over: the draft goes, the checks spent stay spent.
+    state = step(state, understood(Intent.ASKS_DISCOUNT_OR_REFUND)).state
+
+    asked = step(state, understood(Intent.ADDRESS_CHANGE, address=full_address))
+    decision = after_pincode_check(asked.state, PincodeResult.NOT_SERVICEABLE)
+
+    assert asked.check_pincode == PINCODE  # the last check allowed
+    assert decision.hand_off
+    assert decision.note == NOTE_PINCODE_CHECKS_USED
 
 
 def test_yes_to_a_read_back_address_writes_exactly_that() -> None:

@@ -18,7 +18,7 @@ verified. Never record a result that was not observed.
 | 10 | Evaluator endpoints | Not started: needs the evaluator's contract (Q1) |
 | 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
 | 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. A post-commit security review closed a yes-gate bypass (questions, cut messages). Same author for set and rules; Gemini still never run |
-| 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them. 26/26 mutants caught. CSP, Playwright, DB pool sizing open. **Retention period needs a human decision** |
+| 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them; a review of the commit then found the pincode cap resettable and pending write bodies kept by retention, both fixed. 26/26 and 10/10 mutants caught. CSP, Playwright, DB pool sizing open. **Retention period needs a human decision** |
 | 14 | Deployment and submission | Not started |
 
 ---
@@ -1608,7 +1608,7 @@ Two review findings were real legal risks. Each finding was reproduced before an
 | **High: everyday STOP wordings were missed** ("pls stop", "STOP STOP", "dont send me messages", "no more msgs"); without an LLM, at the desk or on a closed case the customer was never suppressed | The 18 new test wordings all failed first | "stop" with only softeners in its clause; "dont send … messages" with only small words between; more phrases. Pack: no false alarm 484/484, recall 15/15 |
 | Medium: the bot could answer after a STOP that was stored but not yet handled | 3 tests failed first (one on separate connections) | A bot decision is dropped when a STOP waits behind it (a finished write is kept, unannounced); the chat stores a message under `FOR KEY SHARE`, so a STOP never sorts before an answer decided without it |
 | Medium: phones typed "98.76.54.32.10" or with commas reached the LLM | `redact()` left them intact | A last redaction step: 10 digits left in groups of 1 or 2 → `[PHONE]` (last, so "B 12, 101, 799034" keeps its pincode sign) |
-| Medium: no cap on pincode checks, which spend the shared TMS budget | A refused pincode asked again with no counter | `MAX_PINCODE_REFUSALS` (3) per address flow, then the desk |
+| Medium: no cap on pincode checks, which spend the shared TMS budget | A refused pincode asked again with no counter | First 3 refusals per address flow; after the review below, `MAX_PINCODE_CHECKS` (3) checks per conversation, then the desk |
 | Medium-low: the body was read before the chat link check, with no size cap; docs/08 and CLAUDE.md said "checked before the body" | A 17 KiB body with a made-up link got 404 (read, then checked); any size was accepted | `BodySizeLimitMiddleware`, 16 KiB, a 413 in the usual envelope. FastAPI's own `max_body_size` was tried first and dropped: Starlette replaces the answer with a plain-text 413. Docs corrected |
 | Low: API docs on in staging; a `%0A` could forge a console log line; health names the environment | Tests failed first | Docs off where deployed; control characters escaped in log fields; the health field accepted (the frontend reads it, and the page needs a session now) |
 | Medium (frontend): a production server without `APP_ENV` set the desk cookie without `secure`; no HSTS | Test failed first | The server refuses to start without `APP_ENV`; HSTS on every page |
@@ -1654,6 +1654,28 @@ Deferred items from earlier phases, done here:
 - The unit-test guard caught the new setting missing from the list of variables the tests
   clear (`tests/conftest.py`).
 - `Settings.is_production` had no caller left after the staging docs change: removed.
+
+### Review follow-up (automated security review of the commit)
+
+A security review of commit `4d2fffe` flagged two medium findings. Both were reproduced
+before the fix.
+
+| Finding | Verified how | Fix (test-first) |
+|---|---|---|
+| The pincode cap could be reset: the count sat in the draft, which a "no" at the read-back, "pay online" or a refund question rebuilds, and checks that passed were not counted | A policy test (a "no" after each passed check) and a service test both made a 4th TMS pincode call; a refund question between refusals gave the checks back | `conversations.pincode_checks` (migration 0006): counted before the TMS is asked, whatever it answers, never reset; `MAX_PINCODE_CHECKS` (3) per conversation, checked before the call. The old draft key is removed by the migration |
+| Retention kept the body of a write left pending (a stuck or abandoned address write, handed to a person, holds the address) and still set `personal_data_removed_at` | The retention test with a pending address write kept its body | A pending write of a due case is marked `failed` (`RETENTION_NOT_SENT`) and every body goes. A case still at `submitting` (STOP's write may be retried) waits until it settles |
+
+The review's other option, finishing the outbox row when a write is given up, was not
+taken: while the case is open, that pending row is what blocks a second re-attempt booking
+when nobody knows whether the first one landed.
+
+| Check (observed 2026-12-25) | Result |
+|---|---|
+| Backend tests | ✅ **1685 passed**, 4 skipped (opt-in live tests) |
+| ruff check / format, `alembic check` | ✅ clean; 0006 upgrades, downgrades and upgrades again on the dev database |
+| Replays | ✅ all four unchanged: pack 284/300 and 300/300 (51 LLM calls), held-out 61/62 (HELD029) and 62/62 (9 calls) |
+| Mutation checks | ✅ **10/10** (one survivor on the first run: a crash while handling a STOP rebuilt the state with the count at 0; a test added) |
+| Migration's draft cleanup | ✅ checked on literal JSON values: only the old key goes |
 
 ### Open items
 
