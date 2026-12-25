@@ -12,6 +12,7 @@ from app.services.ndr_feed import NdrFeedPoller
 from app.services.ndr_ingestion import NdrIngestionService
 from app.services.no_reply import NoReplyService
 from app.services.outreach import OutreachService
+from app.services.retention import RetentionService
 from app.workers.runner import PeriodicJob
 
 SECONDS_PER_MINUTE = 60
@@ -23,6 +24,8 @@ NO_REPLY_INTERVAL_SECONDS = 60.0
 # Picks up what a crash left behind: a write at `submitting`, or a message
 # nobody handled. Such a message waits at most STALE_MESSAGE_AFTER plus this.
 CONVERSATION_RECOVERY_INTERVAL_SECONDS = 60.0
+# Retention counts in days; an hourly run keeps each batch small.
+RETENTION_INTERVAL_SECONDS = 3600.0
 
 
 def build_jobs(
@@ -47,6 +50,9 @@ def build_jobs(
     conversations = build_conversation_service(
         settings, sessions=sessions, engine=engine, tms=tms, llm=llm
     )
+    retention = RetentionService(
+        sessions, retain_for=timedelta(days=settings.personal_data_retention_days)
+    )
     return [
         PeriodicJob("ndr-feed", settings.ndr_poll_interval_seconds, feed.tick),
         PeriodicJob(
@@ -56,4 +62,5 @@ def build_jobs(
         PeriodicJob(
             "conversation-recovery", CONVERSATION_RECOVERY_INTERVAL_SECONDS, conversations.recover
         ),
+        PeriodicJob("retention", RETENTION_INTERVAL_SECONDS, retention.purge),
     ]

@@ -162,7 +162,8 @@ export interface ActionBarProps {
   holder: string | null;
   closedAs: string | null;
   lastMessageSince: string;
-  chatUrl: string;
+  /** Null unless the copy button shows (`chatLinkFor`). */
+  chatUrl: string | null;
   linkExpires: string;
 }
 
@@ -249,7 +250,7 @@ export function DeskActionBar(props: ActionBarProps) {
             <Composer conversationId={conversationId} draft={draft} setDraft={setDraft} report={report} />
           )}
           <div className="flex flex-wrap items-start justify-between gap-3">
-            {optedOut ? <span /> : <CopyLinkButton url={props.chatUrl} expires={props.linkExpires} />}
+            {props.chatUrl === null ? <span /> : <CopyLinkButton url={props.chatUrl} expires={props.linkExpires} />}
             <CloseCase conversationId={conversationId} report={report} />
           </div>
         </div>

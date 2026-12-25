@@ -18,6 +18,9 @@ const nextConfig: NextConfig = {
           { key: "X-Frame-Options", value: "DENY" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+          // Browsers ignore it over plain http, so local development is unaffected;
+          // over https it keeps the session cookie off any http request.
+          { key: "Strict-Transport-Security", value: "max-age=31536000" },
         ],
       },
       // The customer chat: its link is a password for one conversation. The token

@@ -64,7 +64,7 @@ the ops routes, and checks that both answer 404 without a valid link).
 |---|---|
 | `GET /api/v1/chat/conversation` | `200 {language, brand, status, messages[]}`. `status` is `bot`, `desk` (a person took over) or `closed` (case closed, or the customer is on the opt-out list). `messages` holds the latest 200 customer, bot and desk messages, oldest first. Desk notes (SYSTEM) are never included. Desk replies (Phase 9) are labelled "Dellivery support" in the customer's language, never with the person's name. |
 | `POST /api/v1/chat/messages` `{"text": ...}` | `202` with no body. `422` for a blank text, more than 1,000 characters, a NUL character, a lone surrogate or an unknown field; the error never echoes the text. `429` + `Retry-After` past `CHAT_MAX_MESSAGES_PER_MINUTE` (default 8 per conversation, in Redis). |
-| Either, without a valid link | `404` (`not_found`); `410` (`gone`) once expired. The link is checked **before** the body: a stranger learns nothing about the request format. |
+| Either, without a valid link | `404` (`not_found`); `410` (`gone`) once expired. The link is checked before the body is **validated**: a stranger learns nothing about the request format. FastAPI does **read** a JSON body before the link check, so the API reads at most 16 KiB of any body (`413`, Phase 13). |
 
 The rate limit protects what every customer shares: the TMS budget (30 requests a minute;
 an address message can cost a pincode check) and the LLM. The LLM also has its own cap per
@@ -75,7 +75,7 @@ conversation (`LLM_MAX_CALLS_PER_CONVERSATION`).
 | Path | What |
 |---|---|
 | `/chat` | Static page (`app/chat/`); `ChatRoom` reads the token from the fragment in the browser. Headers: `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow`, plus `X-Frame-Options: DENY` and `nosniff` on every page. |
-| `/api/chat/conversation`, `/api/chat/messages` | Route Handlers (backend-for-frontend). They check the token's shape and the body (at most 8 KiB, read with a byte cap) before calling the backend, and answer with a short code only (`not_found`, `expired`, `rate_limited`, `invalid`, `unavailable`) and `Cache-Control: no-store`. |
+| `/api/chat/conversation`, `/api/chat/messages` | Route Handlers (backend-for-frontend). They check the token's shape and the body (at most 8 KiB, read with a byte cap) before calling the backend, and answer with a short code only (`not_found`, `expired`, `rate_limited`, `invalid`, `unavailable`) and `Cache-Control: no-store`. The conversation is rebuilt from the fields the chat shows (language, brand, status; sender, body and time per message), so a field the backend adds later stays on the server (Phase 13). |
 
 The page's own words (header, status line, placeholder, errors) are in
 `src/lib/chat/copy.ts`, in all four languages. Times and dates are shown in IST, like the

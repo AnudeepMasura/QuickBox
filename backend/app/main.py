@@ -23,6 +23,7 @@ from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import (
     REQUEST_ID_HEADER,
+    BodySizeLimitMiddleware,
     RequestContextMiddleware,
     SecurityHeadersMiddleware,
     security_headers,
@@ -40,6 +41,10 @@ CORS_ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 CORS_ALLOWED_HEADERS = ["Content-Type", "Authorization", REQUEST_ID_HEADER]
 # Each argon2id hash takes 64 MiB: at most this many at once, whatever the traffic.
 PASSWORD_HASH_CONCURRENCY = 4
+# FastAPI reads a JSON body before any dependency checks a session or a chat link,
+# so the cap comes first. Our largest body is a 1000-character message: about 12 KB
+# even if every character arrives JSON-escaped as a surrogate pair.
+MAX_REQUEST_BODY_BYTES = 16 * 1024
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -77,8 +82,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             llm=build_llm_client(settings, http=llm_http),
         )
 
-    # Interactive docs reveal the full API surface; keep them off in production.
-    docs_enabled = not settings.is_production
+    # Interactive docs reveal the full API surface: off wherever it is deployed.
+    docs_enabled = settings.app_env not in DEPLOYED_ENVIRONMENTS
     app = FastAPI(
         title="RescueFlow AI API",
         version=__version__,
@@ -94,6 +99,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # add_middleware wraps outward: the last one added runs first. Request
     # context is outermost so CORS preflights also get an id and a log line,
     # and the security headers wrap CORS so preflight answers carry them too.
+    # Innermost: its 413 is raised inside the app, so the API's error handler answers
+    # it in the usual envelope, with CORS, security headers and a request id around it.
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,

@@ -23,6 +23,9 @@ class Draft(BaseModel):
     line1: str | None = Field(default=None, repr=False)
     landmark: str | None = Field(default=None, repr=False)
     pincode: str | None = Field(default=None, repr=False)
+    # Pincodes the TMS refused or could not check in this flow (policy.MAX_PINCODE_REFUSALS).
+    # None, not 0, so a draft with nothing in it is still stored as {}.
+    pincode_refusals: int | None = Field(default=None, ge=1)
     # Set when the write is decided: the id of the message that decided it. Every
     # retry of the write reuses it, so the TMS only ever sees one Idempotency-Key.
     intent_id: str | None = None

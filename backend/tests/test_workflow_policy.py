@@ -21,6 +21,8 @@ from app.integrations.tms.schemas import (
 from app.models.enums import CaseOutcome, ConversationStage, Language, TmsActionType
 from app.nlu.address import AddressParse
 from app.workflows.policy import (
+    MAX_PINCODE_REFUSALS,
+    NOTE_PINCODE_REFUSED,
     RTO_REASON,
     SUBMIT_GIVE_UP_AFTER,
     Decision,
@@ -219,9 +221,35 @@ def test_a_pincode_that_cannot_be_used_is_asked_for_again(
 
     assert decision.state.stage is Stage.COLLECTING_ADDRESS
     assert decision.state.draft == Draft(
-        action=TmsActionType.ADDRESS_UPDATE, line1=LINE1, landmark=LANDMARK
+        action=TmsActionType.ADDRESS_UPDATE, line1=LINE1, landmark=LANDMARK, pincode_refusals=1
     )
     assert decision.replies == (reply,)
+
+
+def test_each_refused_pincode_is_counted() -> None:
+    refused_once = at(Stage.COLLECTING_ADDRESS, **ADDRESS_DRAFT, pincode_refusals=1)
+
+    decision = after_pincode_check(refused_once, PincodeResult.NOT_SERVICEABLE)
+
+    assert decision.state.draft.pincode_refusals == 2
+    assert not decision.hand_off
+
+
+@pytest.mark.parametrize(
+    "result", [PincodeResult.INVALID, PincodeResult.NOT_SERVICEABLE, PincodeResult.UNAVAILABLE]
+)
+def test_the_last_pincode_check_allowed_hands_the_case_to_the_desk(result: PincodeResult) -> None:
+    # Every check spends the TMS budget all callers share: one customer cannot loop on it.
+    refused = at(
+        Stage.COLLECTING_ADDRESS, **ADDRESS_DRAFT, pincode_refusals=MAX_PINCODE_REFUSALS - 1
+    )
+
+    decision = after_pincode_check(refused, result)
+
+    assert decision.hand_off
+    assert decision.note == NOTE_PINCODE_REFUSED
+    assert decision.replies == (Reply.HAND_OFF,)
+    assert decision.state.draft == Draft()
 
 
 def test_yes_to_a_read_back_address_writes_exactly_that() -> None:

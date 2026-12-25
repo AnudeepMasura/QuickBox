@@ -147,6 +147,16 @@ def test_console_formatter_appends_extra_fields_as_key_values() -> None:
     assert line == "INFO x check=redis"
 
 
+def test_a_line_break_in_an_extra_field_cannot_forge_a_log_line() -> None:
+    # The access log records the decoded path: "%0A" in a URL arrives as a newline.
+    record = _record("request completed", path="/x\nINFO forged line\r\x1b[2J")
+
+    line = ConsoleFormatter("%(levelname)s %(message)s").format(record)
+
+    assert "\n" not in line and "\r" not in line and "\x1b" not in line
+    assert "path=/x\\nINFO forged line\\r\\x1b[2J" in line
+
+
 def test_drops_uvicorns_ansi_coloured_duplicate_message() -> None:
     # uvicorn passes a terminal-coloured copy of each message as extra["color_message"].
     record = _record("Started server", color_message="Started \x1b[36mserver\x1b[0m")

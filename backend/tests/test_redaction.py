@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from app.security.redaction import PINCODE, looks_like_address, redact
+from app.security.redaction import PINCODE, looks_like_address, redact, talks_about_an_address
 
 # (message, the private values that must not survive)
 ADDRESS_MESSAGES = [
@@ -362,3 +362,103 @@ def test_only_the_customers_full_name_is_no_address_sign(text: str, name: str) -
 )
 def test_a_handle_holding_an_identifier_is_redacted_whole(text: str, expected: str) -> None:
     assert redact(text, identifiers=["DLV12345"]) == expected
+
+
+# ---------- Phase 13 audit: an address with no sign the redactor knows ----------
+
+# Every one of these reached the LLM word for word before Phase 13.
+ADDRESS_TALK = [
+    "Wrong address. Deliver to 14 Lotus Park, Mysore",
+    "my new address is 14 Lotus Park",
+    "address galat hai, 14 Lotus Park Mysore bhejo",
+    "please deliver to 3, Rose Garden",
+    "deliver at 22 Hill View please",
+    "deliver to 14 lotus park",  # typed in lower case
+    "I have shifted to Lotus Park, Mysore",
+    "we moved to 5 Palm Grove",
+    "mera naya pata 14 Lotus Park hai",
+    "Change the address to Lotus Park, Mysore",
+    "send it to my office, 14 Lotus Park",
+    "मेरा पता 14 लोटस पार्क है",
+    "नया पता लोटस पार्क है",
+    "என் முகவரி 14 லோட்டஸ் பார்க்",
+]
+
+
+@pytest.mark.parametrize("text", ADDRESS_TALK)
+def test_a_message_about_an_address_is_recognised(text: str) -> None:
+    assert talks_about_an_address(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # "pata" and "पता" also mean "know".
+        "mujhe pata nahi kab ghar pe hoon",
+        "पता नहीं, कल बताऊंगा",
+        # A number before a date, a time or a count is no house number.
+        "Deliver on 24 December",
+        "Come on 3 Jan in the Evening",
+        "Come at 5 Evening",
+        "Deliver on 24 December Morning",
+        "Come on 26 Saturday Evening",
+        "deliver at 5:30 pm",
+        "deliver at 6 pm tomorrow",
+        "send it to me after 2 days",
+        "I ordered 2 Shirts",
+        "Please come tomorrow evening",
+        "Can it be moved to Friday?",
+        "Yes, correct",
+        "",
+    ],
+)
+def test_other_messages_are_not_about_an_address(text: str) -> None:
+    assert not talks_about_an_address(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["address " * 20_000, "14 Lotus " * 20_000, "deliver to " * 20_000 + "5 pm"],
+)
+def test_the_address_talk_check_stays_linear_on_a_flood(text: str) -> None:
+    started = time.perf_counter()
+    talks_about_an_address(text)
+    assert time.perf_counter() - started < 0.5
+
+
+# ---------- Phase 13 audit: phone numbers typed in short groups ----------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "call me on 98.76.54.32.10",
+        "call 98,76,54,32,10 please",
+        "98_76_54_32_10",
+        "+91.98.76.54.32.10",
+        "9.8.7.6.5.4.3.2.1.0",
+        "९८.७६.५४.३२.१०",
+    ],
+)
+def test_a_phone_number_typed_in_short_groups_is_redacted(text: str) -> None:
+    redacted = redact(text)
+
+    assert "[PHONE]" in redacted
+    assert not any(ch.isdigit() for ch in redacted)
+
+
+def test_a_phone_number_typed_with_slashes_is_withheld_as_a_house_number() -> None:
+    # "12/4" is a house number: its clause goes, and the agent withholds the message.
+    assert redact("call 98/76/54/32/10") == "[ADDRESS]"
+
+
+def test_numbers_split_by_commas_stay_an_address_sign() -> None:
+    # The address net reads these as digits first: a pincode must stay a pincode.
+    assert PINCODE in redact("B 12, 101, 799034")
+
+
+@pytest.mark.parametrize("text", ["1." * 10000 + "a", "1_" * 10000, "1, " * 10000 + "x"])
+def test_short_digit_groups_stay_fast(text: str) -> None:
+    started = time.perf_counter()
+    redact(text)
+    assert time.perf_counter() - started < 1.0

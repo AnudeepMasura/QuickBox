@@ -40,7 +40,7 @@ from app.nlu.requests import Request, local_request
 from app.nlu.schedule import day_offset, slot, weekday
 from app.nlu.text import clauses, words
 from app.security.promises import reads_as_a_promise
-from app.security.redaction import ADDRESS, LANDMARK, PINCODE, redact
+from app.security.redaction import ADDRESS, LANDMARK, PINCODE, redact, talks_about_an_address
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +171,7 @@ def read_locally(message: str) -> Understanding | None:
     decided = _decide(signals)
     if decided is not None:
         return decided
-    if _has_address_placeholder(redact(bounded_message(message))):
+    if _withhold_for_address(message, redact(bounded_message(message))):
         return _withheld(signals)
     return _settled_request(signals)
 
@@ -220,10 +220,7 @@ class UnderstandingAgent:
 
     async def _classify(self, state: _State) -> _State:
         signals, redacted = state["signals"], state["redacted"]
-        if _has_address_placeholder(redacted):
-            # The redactor's wider net found an address sign the parser did not;
-            # the words around it may be the rest of that address. Checked on the
-            # whole text: the cut below must not hide a late address.
+        if _withhold_for_address(state["message"], redacted):
             return {"understanding": _withheld(signals)}
         if state["context"].expecting_address:
             return {"understanding": _not_sent(signals)}
@@ -385,8 +382,14 @@ def _settled_request(signals: _Signals) -> Understanding | None:
     )
 
 
-def _has_address_placeholder(redacted: str) -> bool:
-    return any(placeholder in redacted for placeholder in (ADDRESS, LANDMARK, PINCODE))
+def _withhold_for_address(message: str, redacted: str) -> bool:
+    """An address may be in the message: the redactor's wider net found a sign the
+    parser did not (the words around it may be the rest of that address), or the
+    customer talks about an address (it may hold one no pattern knows). Checked on
+    the whole text: the LLM's cut must not hide a late address."""
+    if any(placeholder in redacted for placeholder in (ADDRESS, LANDMARK, PINCODE)):
+        return True
+    return talks_about_an_address(message)
 
 
 _REQUEST_INTENT = {

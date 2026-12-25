@@ -26,6 +26,20 @@ describe("conversationResponse", () => {
     expect(await response.json()).toEqual(CONVERSATION);
   });
 
+  it("sends only the fields the chat shows, whatever else the backend adds", async () => {
+    // A type guard checks fields, it does not remove extra ones: a field added to the
+    // backend later (a desk username, an internal id) must not reach the customer.
+    const fromBackend = {
+      ...CONVERSATION,
+      conversation_id: "internal",
+      messages: [{ ...CONVERSATION.messages[0], author: "desk-user", id: 7 }],
+    };
+
+    const response = conversationResponse({ kind: "ok", conversation: fromBackend });
+
+    expect(await response.json()).toEqual(CONVERSATION);
+  });
+
   it.each([
     ["not_found", 404],
     ["expired", 410],

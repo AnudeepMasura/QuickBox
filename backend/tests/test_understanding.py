@@ -157,6 +157,28 @@ def test_an_address_sign_still_wins_over_a_request() -> None:
     assert understanding.source is Source.WITHHELD
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Wrong address. Deliver to 14 Lotus Park, Mysore",
+        "please deliver to 3, Rose Garden",
+        "I have shifted to Lotus Park, Mysore",
+        "मेरा पता 14 लोटस पार्क है",
+        "என் முகவரி 14 லோட்டஸ் பார்க்",
+        # A clear request does not let an address through either.
+        "my new address is 14 Lotus Park, can I pay online",
+    ],
+)
+async def test_a_message_about_an_address_never_reaches_the_llm(message: str) -> None:
+    llm = FakeLlm({"intent": "unclear"})
+
+    understanding = await UnderstandingAgent(llm).understand(message)
+
+    assert llm.calls == []
+    assert (understanding.intent, understanding.source) == (Intent.ADDRESS_CHANGE, Source.WITHHELD)
+    assert read_locally(message) == understanding
+
+
 def test_read_locally_keeps_the_redactor_net_before_a_request() -> None:
     # Only the redactor sees this address (a pincode glued to a city), so the
     # eval helper must check it as the agent does, before settling the request.

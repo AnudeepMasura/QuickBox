@@ -11,6 +11,7 @@ from app.workers.jobs import (
     CONVERSATION_RECOVERY_INTERVAL_SECONDS,
     NO_REPLY_INTERVAL_SECONDS,
     OUTREACH_INTERVAL_SECONDS,
+    RETENTION_INTERVAL_SECONDS,
     build_jobs,
 )
 from tests.llm_fakes import FakeLlm
@@ -28,7 +29,7 @@ def intervals(settings: Settings) -> dict[str, float]:
     return {job.name: job.interval_seconds for job in jobs}
 
 
-def test_the_worker_polls_contacts_sweeps_and_recovers(
+def test_the_worker_polls_contacts_sweeps_recovers_and_forgets(
     make_settings: Callable[..., Settings],
 ) -> None:
     assert intervals(make_settings()) == {
@@ -36,6 +37,7 @@ def test_the_worker_polls_contacts_sweeps_and_recovers(
         "outreach": OUTREACH_INTERVAL_SECONDS,
         "no-reply": NO_REPLY_INTERVAL_SECONDS,
         "conversation-recovery": CONVERSATION_RECOVERY_INTERVAL_SECONDS,
+        "retention": RETENTION_INTERVAL_SECONDS,
     }
 
 

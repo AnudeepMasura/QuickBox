@@ -12,11 +12,12 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from pydantic import SecretStr
 from redis.asyncio import Redis
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agents.understanding import UnderstandingAgent
@@ -59,6 +60,8 @@ LINK_HEADER = "X-Chat-Token"
 OPS_CONTACT = "the Test ops desk"
 SHIPMENT = f"/v1/shipments/{fake.SYNTHETIC_AWB}"
 OPENER_START = "Hi "
+# Long enough for a send to reach Postgres and take its message id, if nothing stops it.
+SEND_REACHES_THE_DATABASE_SECONDS = 0.3
 
 
 class World:
@@ -320,6 +323,59 @@ async def test_stop_through_the_chat_opts_the_customer_out(world: World) -> None
     case = await world.case()
     assert (case.status, case.outcome) == (CaseStatus.CLOSED, CaseOutcome.OPTED_OUT)
     assert (await world.view()).json()["status"] == "closed"
+
+
+async def test_a_message_sent_while_the_bot_stores_an_answer_comes_after_that_answer(
+    db_engine: AsyncEngine, redis: Redis, live_settings: Settings
+) -> None:
+    # The bot stores each answer under the conversation's row lock. A message sent
+    # meanwhile must sort after it: a STOP must never sit before an answer that was
+    # decided without it (R-20). Messages are ordered by id.
+    # Real connections and committed rows: db_sessions shares one connection, and a
+    # row lock never blocks the connection that holds it.
+    sessions = async_sessionmaker(db_engine, expire_on_commit=False)
+    links = ChatLinkSigner(live_settings.secret_key)
+    service = CustomerChatService(
+        sessions,
+        links=links,
+        link_ttl=LINK_TTL,
+        rate_limit=ChatRateLimit(redis, max_messages=MAX_MESSAGES_PER_MINUTE),
+        message_limit=MESSAGE_LIMIT,
+    )
+    async with sessions.begin() as session:
+        case, _ = await CaseRepository(session).add_if_new(make_new_case())
+        conversation = await ConversationRepository(session).open(case.id, language=Language.EN)
+        case_id, conversation_id = case.id, conversation.id
+    try:
+        chat = await service.open(links.token_for(conversation_id))
+        async with anyio.create_task_group() as tasks:
+            async with sessions.begin() as session:
+                await session.execute(
+                    select(Conversation.id)
+                    .where(Conversation.id == conversation_id)
+                    .with_for_update()
+                )
+                tasks.start_soon(service.send, chat, "STOP")
+                await anyio.sleep(SEND_REACHES_THE_DATABASE_SECONDS)
+                answer = await ConversationRepository(session).add_message(
+                    conversation_id, sender=MessageSender.BOT, body="An answer."
+                )
+                answer_id = answer.id
+
+        async with sessions() as session:
+            stop_id = await session.scalar(
+                select(Message.id).where(
+                    Message.conversation_id == conversation_id,
+                    Message.sender == MessageSender.CUSTOMER,
+                )
+            )
+        assert stop_id is not None and stop_id > answer_id
+    finally:
+        async with sessions.begin() as session:
+            await session.execute(delete(Message).where(Message.conversation_id == conversation_id))
+            await session.execute(delete(Conversation).where(Conversation.id == conversation_id))
+            await session.execute(delete(NdrCase).where(NdrCase.id == case_id))
+        await redis.delete(ChatRateLimit.key_for(conversation_id))
 
 
 async def test_the_text_is_stored_without_surrounding_space(world: World) -> None:

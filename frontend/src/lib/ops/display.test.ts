@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   actionResult,
+  chatLinkFor,
   conflictMessage,
   costRulerPosition,
   deskState,
@@ -30,6 +31,23 @@ describe("deskState", () => {
     ["someone looked at the abuse case", { handler: "desk", desk_user: "bharat", case_status: "closed", outcome: "ended_politely" }, "closed"],
   ] as const)("says %s", (_why, fields, state) => {
     expect(deskState({ ...DETAIL, ...fields }, me)).toBe(state);
+  });
+});
+
+describe("chatLinkFor", () => {
+  const url = "https://chat.example.test/chat/1#t=occupied";
+
+  // The link opens the chat for anyone: it reaches the browser only where the button shows.
+  it.each(["bot", "queue", "review", "colleague", "closed"] as const)("keeps the link on the server when it is %s", (state) => {
+    expect(chatLinkFor(state, false, url)).toBeNull();
+  });
+
+  it("keeps the link on the server when the customer said STOP", () => {
+    expect(chatLinkFor("mine", true, url)).toBeNull();
+  });
+
+  it("hands the link to the holder", () => {
+    expect(chatLinkFor("mine", false, url)).toBe(url);
   });
 });
 

@@ -77,6 +77,26 @@ def test_a_message_without_letters_has_no_language(text: str) -> None:
         "bas ab msg mat",  # a whole-word phrase at the very end
         "தயவுசெய்து மெசேஜ் அனுப்பாதே",
         "செய்தி அனுப்புவதை நிறுத்துங்கள்",
+        # Phase 13 audit: a clause of "stop" and nothing but softeners, and the
+        # everyday "don't send me messages" family. Missing one is a legal breach.
+        "STOP STOP",
+        "stop stop stop",
+        "pls stop",
+        "plz stop",
+        "stop pls",
+        "Stop now",
+        "please stop now",
+        "just stop it",
+        "stop karo",
+        "bas stop kar do",
+        "dont send me messages",
+        "Don't send me any more messages",
+        "do not send msgs",
+        "no more msgs",
+        "no more texts please",
+        "dont msg me",
+        "Do not msg me again",
+        "never msg me",
     ],
 )
 def test_opt_out_requests_are_recognised(text: str) -> None:
@@ -104,11 +124,31 @@ def test_opt_out_requests_are_recognised(text: str) -> None:
         # Phrases match word prefixes: "mat" must not reach into "matlab" (meaning).
         "इस मैसेज मतलब क्या है?",
         "is msg matlab kya hai?",
+        # Softeners around "stop" count only when nothing else is in the clause.
+        "Stop at the gate now",
+        "Stop now and deliver it tomorrow",
+        "Delivery stop karo, I will collect it",  # asks to hold the parcel, not the messages
+        # "don't send ... messages" only with nothing but small words in between.
+        "Don't send the parcel today",
+        "Don't send the parcel message me first",
+        "No more delays please",
+        "Please send messages on WhatsApp",
         "",
     ],
 )
 def test_other_messages_are_not_opt_outs(text: str) -> None:
     assert not is_opt_out(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    # 25 to 50 times the longest text the rules read (MESSAGE_MAX_CHARS): quadratic work would show.
+    ["dont send " * 5_000, "dont send " + "me " * 20_000 + "parcel", "stop " * 20_000 + "x"],
+)
+def test_the_opt_out_rules_stay_linear_on_a_flood(text: str) -> None:
+    started = time.perf_counter()
+    is_opt_out(text)
+    assert time.perf_counter() - started < 0.5
 
 
 # ---------- yes / no (R-15: an explicit yes before any write) ----------

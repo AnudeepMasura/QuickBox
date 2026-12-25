@@ -10,6 +10,7 @@ Tracebacks are rendered with database and HTTP-client error text redacted (see b
 
 import json
 import logging
+import re
 import sys
 import textwrap
 import traceback
@@ -68,6 +69,17 @@ _STANDARD_RECORD_ATTRS = frozenset(vars(logging.makeLogRecord({}))) | {
     # uvicorn duplicates each message with ANSI colour codes; pure noise here.
     "color_message",
 }
+
+
+# A newline in a value (a decoded "%0A" in a path) would start a fake log line in
+# console output; JSON logs escape these already.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _escaped(value: object) -> str:
+    return _CONTROL_CHARACTERS.sub(
+        lambda match: match.group().encode("unicode_escape").decode("ascii"), str(value)
+    )
 
 
 def _extra_fields(record: logging.LogRecord) -> dict[str, Any]:
@@ -175,7 +187,7 @@ class ConsoleFormatter(_RedactingFormatter):
         extras = _extra_fields(record)
         if not extras:
             return message
-        return message + " " + " ".join(f"{key}={value}" for key, value in extras.items())
+        return message + " " + " ".join(f"{key}={_escaped(value)}" for key, value in extras.items())
 
 
 def configure_logging(level: str, *, json_logs: bool) -> None:

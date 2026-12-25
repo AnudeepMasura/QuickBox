@@ -18,6 +18,13 @@ describe("next.config headers", () => {
     expect(every["referrer-policy"]).toBe("strict-origin-when-cross-origin");
   });
 
+  it("tells browsers to come back over HTTPS only", async () => {
+    // Harmless over plain http in development: browsers ignore it there.
+    const every = await headersFor("/:path*");
+
+    expect(every["strict-transport-security"]).toBe("max-age=31536000");
+  });
+
   it("keeps the chat page out of search engines and Referer headers", async () => {
     const chat = await headersFor("/chat");
 

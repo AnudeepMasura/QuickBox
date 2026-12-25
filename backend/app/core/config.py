@@ -117,6 +117,10 @@ class Settings(BaseSettings):
     # Customer chat (Phase 8). A case is settled within days; a link that outlives
     # that only widens what a forwarded link can read (docs/09-customer-chat.md).
     chat_link_ttl_days: int = Field(default=7, ge=1, le=MAX_CHAT_LINK_DAYS)
+    # Days after a case closes before the customer's name, the courier's remark and the
+    # message text are removed (app/services/retention.py). The phone hash stays, for the
+    # opt-out list. A policy choice to confirm: 90 days leaves room for a dispute.
+    personal_data_retention_days: int = Field(default=90, ge=1)
     # Per conversation. A person types a few lines a minute; 8 leaves room for an
     # address sent line by line, while a script cannot spend the shared TMS budget
     # (pincode checks) or the LLM.
@@ -200,10 +204,6 @@ class Settings(BaseSettings):
     def cors_origins(self) -> list[str]:
         # Browsers send Origin without a trailing slash; AnyHttpUrl adds one.
         return [str(self.frontend_url).rstrip("/")]
-
-    @property
-    def is_production(self) -> bool:
-        return self.app_env == "production"
 
 
 @lru_cache

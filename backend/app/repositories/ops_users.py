@@ -76,3 +76,10 @@ class OpsSessionRepository:
         await self._session.execute(
             delete(OpsSession).where(OpsSession.user_id == user_id, OpsSession.expires_at <= now)
         )
+
+    async def remove_every_expired(self, *, now: datetime) -> int:
+        """Retention: every user's dead sessions, also of users who never sign in again."""
+        deleted = await self._session.execute(
+            delete(OpsSession).where(OpsSession.expires_at <= now).returning(OpsSession.id)
+        )
+        return len(deleted.all())

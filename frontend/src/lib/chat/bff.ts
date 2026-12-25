@@ -7,6 +7,7 @@
  */
 
 import type { ConversationOutcome, SendOutcome } from "@/lib/chat/backend";
+import type { ChatConversation } from "@/lib/chat/types";
 
 // A message is at most 1000 characters: 4 bytes each in UTF-8, 6 if a client
 // escapes them as \uXXXX, plus the JSON around it. Anything bigger is not a message.
@@ -28,9 +29,20 @@ function errorResponse(code: ErrorCode, headers: Record<string, string> = {}): R
   return Response.json({ error: code }, { status: STATUS[code], headers: { ...NO_STORE, ...headers } });
 }
 
+// Rebuilt field by field: the type guard that checked the backend's answer does not
+// remove extra fields, and anything the backend adds later stays on this server.
+function shownToCustomer(conversation: ChatConversation): ChatConversation {
+  return {
+    language: conversation.language,
+    brand: conversation.brand,
+    status: conversation.status,
+    messages: conversation.messages.map(({ sender, body, sent_at }) => ({ sender, body, sent_at })),
+  };
+}
+
 export function conversationResponse(outcome: ConversationOutcome): Response {
   if (outcome.kind === "ok") {
-    return Response.json(outcome.conversation, { headers: NO_STORE });
+    return Response.json(shownToCustomer(outcome.conversation), { headers: NO_STORE });
   }
   return errorResponse(outcome.kind);
 }

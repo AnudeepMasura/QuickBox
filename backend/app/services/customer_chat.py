@@ -117,6 +117,14 @@ class CustomerChatService:
         if retry_after is not None:
             raise ChatRateLimitedError(retry_after)
         async with self._sessions.begin() as session:
+            # Wait out a bot or desk answer being stored (they hold the row FOR UPDATE)
+            # before taking a message id: a STOP then always sorts after an answer
+            # decided without it. KEY SHARE: customer messages never wait on each other.
+            await session.execute(
+                select(Conversation.id)
+                .where(Conversation.id == chat.conversation_id)
+                .with_for_update(key_share=True)
+            )
             await ConversationRepository(session).add_message(
                 chat.conversation_id, sender=MessageSender.CUSTOMER, body=text
             )

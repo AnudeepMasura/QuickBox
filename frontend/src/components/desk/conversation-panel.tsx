@@ -7,6 +7,7 @@ import { DeskActionBar } from "@/components/desk/desk-actions";
 import { DISPLAY_TIME_ZONE, formatTime, groupByDay } from "@/lib/chat/display";
 import { getConversationDetail } from "@/lib/ops/backend";
 import {
+  chatLinkFor,
   deskState,
   formatClock,
   formatSince,
@@ -166,6 +167,7 @@ export async function ConversationPanel({ conversationId, query }: { conversatio
   }
   const { detail } = outcome;
   const now = new Date();
+  const state = deskState(detail, user.username);
   return (
     <>
       <BackLink query={query} />
@@ -174,12 +176,12 @@ export async function ConversationPanel({ conversationId, query }: { conversatio
       <DeskActionBar
         key={detail.conversation_id}
         conversationId={detail.conversation_id}
-        state={deskState(detail, user.username)}
+        state={state}
         optedOut={detail.customer_opted_out}
         holder={detail.desk_user}
         closedAs={detail.outcome ? OUTCOME_LABELS[detail.outcome] : null}
         lastMessageSince={formatSince(detail.last_message_at, now)}
-        chatUrl={detail.chat_url}
+        chatUrl={chatLinkFor(state, detail.customer_opted_out, detail.chat_url)}
         linkExpires={formatClock(detail.chat_link_expires_at)}
       />
     </>

@@ -26,7 +26,7 @@ type Env = Record<string, string | undefined>;
 export function readServerConfig(env: Env = process.env): ServerConfig {
   return {
     backendUrl: parseBackendUrl(env.BACKEND_URL),
-    appEnv: parseAppEnv(env.APP_ENV),
+    appEnv: parseAppEnv(env.APP_ENV, env.NODE_ENV),
   };
 }
 
@@ -47,8 +47,13 @@ function parseBackendUrl(raw: string | undefined): string {
   return raw.replace(/\/+$/, "");
 }
 
-function parseAppEnv(raw: string | undefined): AppEnv {
+function parseAppEnv(raw: string | undefined, nodeEnv: string | undefined): AppEnv {
   if (!raw) {
+    // A production server (next start, the Docker image) must say where it runs:
+    // defaulting to development there would send the session cookie without Secure.
+    if (nodeEnv === "production") {
+      throw new ConfigError("APP_ENV must be set on a production server");
+    }
     return "development";
   }
   const match = APP_ENVS.find((appEnv) => appEnv === raw);

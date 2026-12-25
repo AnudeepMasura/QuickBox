@@ -103,7 +103,7 @@ uv run python -m app.cli.manage_ops_user reset-password --username asha    # end
 
 The desk signs in at http://localhost:3000/login. The session lives in an `httpOnly`
 cookie; set `APP_ENV=staging` or `production` for the frontend too, so the cookie is
-sent over HTTPS only. Details: [docs/10-ops-dashboard.md](docs/10-ops-dashboard.md).
+sent over HTTPS only (a production Next.js server refuses to start without `APP_ENV`). Details: [docs/10-ops-dashboard.md](docs/10-ops-dashboard.md).
 
 The customer chat opens from a per-conversation link (there is no SMS or WhatsApp
 channel in the pilot). Print the link for a shipment's conversations, then open it in
@@ -150,7 +150,7 @@ Documented in [`.env.example`](.env.example) (root) and
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `APP_ENV` | no (`development`) | `development` / `test` / `staging` / `production` |
+| `APP_ENV` | no (`development`); **yes** for a production Next.js server | `development` / `test` / `staging` / `production`. Staging and production: API docs off, HSTS, JSON logs, `secure` desk cookie |
 | `LOG_LEVEL` | no (`INFO`) | Backend log level |
 | `SECRET_KEY` | **yes** | Signs customer chat links (rotating it ends every open link); ≥ 32 random chars enforced in staging/production |
 | `PII_HASH_KEY` | **yes** | HMAC key for customer phone numbers (opt-out list); same strength rule. **Never rotate** without re-hashing, or opted-out customers stop being recognised |
@@ -176,6 +176,7 @@ Documented in [`.env.example`](.env.example) (root) and
 | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | no (`5` / `15`) | Failed sign-ins per username before a lockout, and its length |
 | `CHAT_LINK_TTL_DAYS` | no (`7`) | How long a customer chat link works after the conversation opens (max 30) |
 | `CHAT_MAX_MESSAGES_PER_MINUTE` | no (`8`) | Customer messages per conversation per minute; more get a 429 |
+| `PERSONAL_DATA_RETENTION_DAYS` | no (`90`) | Worker: how long after a case closes its name, remark and message text are kept. 90 is our default, not a stated requirement: set the brand's policy |
 | `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes evaluator endpoints (Phase 10) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
 | `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |

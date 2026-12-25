@@ -11,6 +11,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.logging import request_id_var
@@ -67,6 +68,49 @@ class SecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+class BodySizeLimitMiddleware:
+    """A request body over `max_bytes` is refused (413) when a route reads it.
+
+    FastAPI reads a JSON body before its dependencies check a session or a chat link,
+    so without this anyone could make the API read any amount. Raised from receive(),
+    the 413 reaches the API's error handler and leaves in the usual envelope. A route
+    that never reads its body answers as usual: nothing was read.
+    """
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        declared = Headers(scope=scope).get("content-length", "")
+        # Compared by length first: int() refuses strings of thousands of digits.
+        declared_too_large = declared.isdigit() and (
+            len(declared) > len(str(self.max_bytes)) or int(declared) > self.max_bytes
+        )
+        received = 0
+
+        async def receive_at_most() -> Message:
+            nonlocal received
+            if declared_too_large:
+                raise _body_too_large()
+            message = await receive()
+            if message["type"] == "http.request":
+                # Counted as it arrives: a chunked body declares no length.
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise _body_too_large()
+            return message
+
+        await self.app(scope, receive_at_most, send)
+
+
+def _body_too_large() -> StarletteHTTPException:
+    return StarletteHTTPException(413, "The request body is too large.")
 
 
 def _resolve_request_id(candidate: str | None) -> str:

@@ -15,10 +15,17 @@ describe("readServerConfig", () => {
     expect(config.backendUrl).toBe("http://backend:8000");
   });
 
-  it("defaults APP_ENV to development", () => {
-    const config = readServerConfig({ BACKEND_URL: "http://localhost:8000" });
+  it("defaults APP_ENV to development outside a production server", () => {
+    const config = readServerConfig({ BACKEND_URL: "http://localhost:8000", NODE_ENV: "development" });
 
     expect(config.appEnv).toBe("development");
+  });
+
+  it("refuses a production server without APP_ENV", () => {
+    // Defaulting to development there would send the session cookie without Secure.
+    expect(() =>
+      readServerConfig({ BACKEND_URL: "http://localhost:8000", NODE_ENV: "production" }),
+    ).toThrow(ConfigError);
   });
 
   it("rejects a missing BACKEND_URL", () => {

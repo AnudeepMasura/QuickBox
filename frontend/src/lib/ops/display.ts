@@ -140,6 +140,14 @@ export function deskState(
   return conversation.desk_user === me ? "mine" : "colleague";
 }
 
+/**
+ * The chat link opens the customer's chat for anyone who has it, so it goes to the
+ * browser only where the copy button shows: the holder, before any STOP.
+ */
+export function chatLinkFor(state: DeskState, optedOut: boolean, url: string): string | null {
+  return state === "mine" && !optedOut ? url : null;
+}
+
 /** Put in a switch's default: a new DeskState then fails the typecheck instead of rendering nothing. */
 export function unhandledState(state: never): never {
   throw new Error(`Unhandled desk state: ${String(state)}`);

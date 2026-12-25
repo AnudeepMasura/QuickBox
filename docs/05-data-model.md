@@ -27,7 +27,7 @@ erDiagram
         timestamptz attempted_at
         string city
         string preferred_language "en|hi|ta|null"
-        string customer_name "PII, never to the LLM"
+        string customer_name "PII, never to the LLM; removed by retention"
         string customer_phone_hash "HMAC only"
         string status "pending|in_progress|handed_off|closed"
         string outcome "set iff closed"
@@ -100,6 +100,7 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | Conversation counters never negative (`unclear_count`, `llm_calls`, the three token counts) | `ck_conversations_<column>_not_negative` (Phase 6) | Q4 cost figures stay trustworthy |
 | Only a desk conversation has a desk user | `ck_conversations_desk_user_only_for_desk` (Phase 9) | R-31: "who holds it" can't outlive a hand-back |
 | Every desk message names the person who sent it | `ck_messages_desk_message_has_author` (Phase 9) | audit trail of desk replies |
+| Personal data is removed only from a closed case | `ck_ndr_cases_personal_data_removed_only_when_closed` (Phase 13) | retention never touches a case someone may still work on |
 | Only staff messages carry an author (`desk`, `system`) | `ck_messages_author_only_for_staff` (Phase 9) | a customer or bot message is never attributed to a person |
 | An outbox row only moves `pending → succeeded` or `pending → failed`, never back | `UPDATE … WHERE status = 'pending'` in `TmsActionRepository.finish()` (Phase 3) | a late or conflicting result cannot rewrite history |
 | `attempts` is counted **before** each send | `TmsActionRepository.start_attempt()`, committed before the HTTP call (Phase 3) | after a crash, `attempts > 0` tells the retry the TMS may already have it |
@@ -136,7 +137,7 @@ Conventions from Phase 9 (`docs/10-ops-dashboard.md`):
 | Data | Stored? | How / why |
 |---|---|---|
 | Customer phone | **No**, only `HMAC-SHA256(PII_HASH_KEY, normalised number)` | Needed only to recognise the same customer across shipments (opt-out list). Keyed, because ten-digit numbers can be brute-forced from a plain hash. |
-| Customer address | **No** (not on cases) | The TMS shipment is re-read right before an address write (also the pre-write guard). It can still appear in `messages.body` (the customer types it), in an address action's `payload`, and in `conversations.draft` while it is collected and read back. The bot clears the draft when its flow ends (written, hand-off, abuse, STOP); a no-reply hand-off mid-address leaves it, next to the same text in `messages.body` (Phase 13 retention covers both). |
+| Customer address | **No** (not on cases) | The TMS shipment is re-read right before an address write (also the pre-write guard). It can still appear in `messages.body` (the customer types it), in an address action's `payload`, and in `conversations.draft` while it is collected and read back. The bot clears the draft when its flow ends (written, hand-off, abuse, STOP); a no-reply hand-off mid-address leaves it, next to the same text in `messages.body`. Retention removes all three (below). |
 | Customer name | Yes | Chat greeting and desk view. Never sent to the LLM (assumption A3). |
 | Message text | Yes | The desk must see every conversation (R-30). Never logged; redacted before any LLM call (Phase 5). |
 | Ops staff password | **No**, only an argon2id hash | `app/security/passwords.py`; a stolen table costs a guesser 64 MiB and several passes per try. |
@@ -154,6 +155,17 @@ bound parameters. Two layers stop them reaching logs: the engine runs with
 message of every SQLAlchemy/asyncpg exception in a traceback chain with its class and
 schema-level fields (`sqlstate`, `table_name`, `constraint_name`). Covered by
 `tests/test_logging.py` and `tests/integration/test_log_redaction.py` (real Postgres).
+
+**Retention (Phase 13).** The worker's hourly `retention` job (`app/services/retention.py`)
+takes cases closed more than `PERSONAL_DATA_RETENTION_DAYS` (default 90) ago, 200 at a
+time, one case per transaction (`FOR UPDATE SKIP LOCKED`, re-checked under the lock). It
+replaces `customer_name` and `courier_remark` with `(removed)`, the body of every customer,
+bot and desk message too, empties `conversations.draft` and the `payload` of finished TMS
+actions, and sets `ndr_cases.personal_data_removed_at` (so a case is done once). Kept: desk
+notes (`system`, our own text: the audit trail), the case facts (AWB, status, outcome, times,
+counters) the ops head's numbers need, and the opt-out list (phone HMACs: forgetting a STOP
+would be a legal breach). The same job deletes expired desk sessions. The 90 days are our
+default, not a stated requirement: the brand's policy decides.
 
 **`PII_HASH_KEY` must never be rotated without re-hashing.** A new key makes every stored
 hash unrecognisable, and opted-out customers would be messaged again.
@@ -179,4 +191,3 @@ hash unrecognisable, and opted-out customers would be messaged again.
   and token counts), which is enough for cost per rescue (R-33/Q4).
 - A separate case-event table: Phase 9 records desk actions as authored `system` notes
   (see conventions above).
-- Data retention/purging of names and messages (Phase 13).

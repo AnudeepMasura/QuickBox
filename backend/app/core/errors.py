@@ -44,7 +44,14 @@ class CodedHTTPException(StarletteHTTPException):
         self.code = code
 
 
+# Python 3.13 renamed some phrases ("Request Entity Too Large" is now "Content Too
+# Large"): a code clients branch on must not change with the interpreter.
+_STABLE_CODES = {413: "content_too_large"}
+
+
 def _code_for_status(status_code: int) -> str:
+    if status_code in _STABLE_CODES:
+        return _STABLE_CODES[status_code]
     try:
         phrase = HTTPStatus(status_code).phrase
     except ValueError:

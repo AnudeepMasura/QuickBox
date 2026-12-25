@@ -13,6 +13,7 @@ import {
 import { createApiClient } from "@/lib/api/client";
 import { getBackendStatus, type ReadinessReport } from "@/lib/api/health";
 import { ConfigError, readServerConfig, type ServerConfig } from "@/lib/config";
+import { currentUser } from "@/lib/ops/server";
 import { summarizeBackendStatus } from "@/lib/status-display";
 
 const CHECK_ICONS: Record<string, LucideIcon> = { database: Database, redis: Zap };
@@ -30,6 +31,12 @@ export async function SystemStatus() {
       return <ConfigErrorCard message={error.message} />;
     }
     throw error;
+  }
+
+  // Environment names, versions and dependency health are for staff only: this
+  // origin also serves the customer chat. No session sends the visitor to sign in.
+  if ((await currentUser()) === null) {
+    return <SignInUncheckedCard />;
   }
 
   const status = await getBackendStatus(createApiClient({ baseUrl: config.backendUrl }));
@@ -109,6 +116,20 @@ function EnvRow({ label, value }: { label: string; value: string | null | undefi
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="font-mono text-xs leading-5">{value ?? "unknown"}</dd>
     </>
+  );
+}
+
+function SignInUncheckedCard() {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Backend not answering</CardTitle>
+        <CardDescription>
+          Your sign-in could not be checked, so the system details stay hidden. Try again in a
+          minute.
+        </CardDescription>
+      </CardHeader>
+    </Card>
   );
 }
 

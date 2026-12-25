@@ -44,6 +44,11 @@ class NdrCase(UuidPrimaryKeyMixin, TimestampsMixin, Base):
         # A closed case always records how and when it ended; an open one has no outcome.
         CheckConstraint(f"{_CLOSED} = (outcome IS NOT NULL)", name="outcome_iff_closed"),
         CheckConstraint(f"{_CLOSED} = (closed_at IS NOT NULL)", name="closed_at_iff_closed"),
+        # Retention only ever touches a closed case (app/services/retention.py).
+        CheckConstraint(
+            "personal_data_removed_at IS NULL OR closed_at IS NOT NULL",
+            name="personal_data_removed_only_when_closed",
+        ),
     )
 
     # Polling and the webhook can deliver the same NDR twice; uniqueness here
@@ -74,3 +79,5 @@ class NdrCase(UuidPrimaryKeyMixin, TimestampsMixin, Base):
     )
     outcome: Mapped[CaseOutcome | None] = mapped_column(str_enum(CaseOutcome, "outcome"))
     closed_at: Mapped[datetime | None]
+    # When retention removed the name, the remark and the message text (docs/05).
+    personal_data_removed_at: Mapped[datetime | None]

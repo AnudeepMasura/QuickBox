@@ -70,6 +70,10 @@ _HOUSE_NUMBER = re.compile(
 _PINCODE_LIKE = re.compile(r"(?<!\d)(?:\d{3} \d{3}|\d{5,7})(?!\d)")
 # House numbers, amounts, ids: none of them help the LLM understand the request.
 _LONG_NUMBER = re.compile(r"\d{3,}")
+# Ten digits left in groups of one or two ("98.76.54.32.10", "98,76,54,32,10"): a phone
+# number. Matched last, when every run of 3+ digits is a placeholder already: at the
+# start it would read "B 12, 101, 799034" as one and hide the pincode, an address sign.
+_SPLIT_PHONE_NUMBER = re.compile(r"(?<!\w)\+?\d(?:[ .,/_-]{0,2}\d){9,}(?!\w)")
 # Sentence and clause breaks; the delimiters are kept when splitting. An
 # abbreviation's full stop ("Opp. City Mall") is not one.
 _CLAUSE_BREAK = re.compile(rf"([,\n!?\u0964]|{NOT_AFTER_ABBREVIATION}\.(?=\s|$))", re.IGNORECASE)
@@ -187,7 +191,8 @@ def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] =
     # Handles before names: a handle may hold the name ("rk.sharma@okaxis").
     text = _HANDLE.sub(_handle_placeholder, text)
     text = _replace_whole(text, name_variants, NAME)
-    return _LONG_NUMBER.sub(NUMBER, text)
+    text = _LONG_NUMBER.sub(NUMBER, text)
+    return _SPLIT_PHONE_NUMBER.sub(PHONE, text)
 
 
 def _round_bracket(match: re.Match[str]) -> str:
@@ -226,6 +231,89 @@ def _redact_address_clauses(text: str, *, ignore: Sequence[str] = ()) -> str:
             lead = pieces[index][: len(pieces[index]) - len(pieces[index].lstrip())]
             pieces[index] = f"{lead}{ADDRESS}"
     return "".join(pieces)
+
+
+# Talk about where to deliver: the message may hold an address with no sign the
+# redactor knows ("my new address is 14 Lotus Park"). Word prefixes, so "addres"
+# also covers "address" and "addresses". "pata" and "पता" also mean "know"
+# ("pata nahi"), so they count only in these pairs.
+_ADDRESS_TALK = (
+    "addres",
+    "adres",
+    "addr ",
+    "i shifted",
+    "we shifted",
+    "i have shifted",
+    "we have shifted",
+    "house shifted",
+    "shifted house",
+    "i moved",
+    "we moved",
+    "i have moved",
+    "we have moved",
+    "moved house",
+    # Hinglish
+    "naya pata",
+    "mera pata",
+    "pura pata",
+    "sahi pata",
+    "galat pata",
+    "pata galat",
+    "pata badal",
+    "pata change",
+    "pata update",
+    "shift ho gay",
+    "shift kar liya",
+    "ghar badal",
+    # Hindi
+    "एड्रेस",
+    "नया पता",
+    "मेरा पता",
+    "पूरा पता",
+    "सही पता",
+    "गलत पता",
+    "पता गलत",
+    "पता बदल",
+    "शिफ्ट हो गए",
+    "शिफ्ट हो गया",
+    "शिफ्ट कर लिया",
+    # Tamil ("address", and the English word in Tamil script)
+    "முகவரி",
+    "அட்ரஸ்",
+)
+# A house number before a name of two capitalised words: "14 Lotus Park", "3, Rose
+# Garden". Not a date, a time or a count ("24 December", "5 Evening", "2 Days").
+_NUMBER_BEFORE_A_NAME = re.compile(r"(?<![\w:./-])\d{1,4}(?: ?,)? ([A-Z][a-z]{2,}) [A-Z][a-z]+")
+_NOT_A_PLACE = frozenset(
+    {"january", "february", "march", "april", "may", "june", "july", "august"}
+    | {"september", "october", "november", "december"}
+    | {"jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"}
+    | {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+    | {"mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"}
+    | {"morning", "afternoon", "evening", "night", "noon", "baje", "bje"}
+    | {"hour", "hours", "hrs", "min", "mins", "minutes", "day", "days", "week", "weeks"}
+    | {"month", "months", "times", "rupees", "items", "pieces", "pcs", "orders", "parcels"}
+)
+# Lower case too: "deliver to 14 lotus park". Not a clock time ("deliver at 5:30 pm").
+_SENT_TO_A_NUMBER = re.compile(
+    r"(?<!\w)(?:deliver|send|bring|drop)(?: it)? (?:to|at) (?:# ?)?\d{1,4}"
+    r"(?![\d:.]| ?(?:am|pm|baje|bje|o ?clock|days?|hours?|hrs|mins?|minutes)\b)"
+)
+
+
+def talks_about_an_address(text: str) -> bool:
+    """Whether the customer talks about where to deliver. The whole message then
+    stays away from the LLM: it may hold an address none of our patterns know."""
+    padded = normalize(text) + " "  # lets a phrase that ends a word also end the text
+    if any(has_phrase(padded, phrase) for phrase in _ADDRESS_TALK):
+        return True
+    tidied = tidy(text)
+    if any(
+        match.group(1).casefold() not in _NOT_A_PLACE
+        for match in _NUMBER_BEFORE_A_NAME.finditer(tidied)
+    ):
+        return True
+    return _SENT_TO_A_NUMBER.search(tidied.casefold()) is not None
 
 
 def looks_like_address(clause: str) -> bool:

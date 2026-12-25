@@ -1,15 +1,15 @@
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from app import SERVICE_NAME, __version__
 from app.api.deps import get_health_service
 from app.core.config import Settings
 from app.core.errors import CodedHTTPException
-from app.main import create_app
+from app.main import MAX_REQUEST_BODY_BYTES, create_app
 from app.services.conversation import ConversationService
 from app.services.health import HealthCheck, HealthService
 
@@ -232,12 +232,69 @@ def test_cors_exposes_request_id_to_the_browser(healthy_client: TestClient) -> N
 # --- API docs --------------------------------------------------------------
 
 
+# --- Request size (Phase 13) --------------------------------------------------
+
+
+def test_a_body_too_large_is_refused_before_the_chat_link_is_checked(settings: Settings) -> None:
+    # FastAPI reads a JSON body before it runs dependencies such as open_chat:
+    # without a cap, anyone could make the API read any amount with a made-up link.
+    body = '{"text": "' + "a" * MAX_REQUEST_BODY_BYTES + '"}'
+
+    with TestClient(create_app(settings)) as client:
+        response = client.post(
+            "/api/v1/chat/messages",
+            content=body,
+            headers={"Content-Type": "application/json", "X-Chat-Token": "made-up"},
+        )
+
+    assert response.status_code == 413
+    error = response.json()["error"]
+    assert error["code"] == "content_too_large"
+    assert error["request_id"] == response.headers["x-request-id"]
+
+
+def test_a_body_with_no_declared_length_is_cut_off_at_the_cap(settings: Settings) -> None:
+    app = create_app(settings)
+    chunk = b"a" * 1024
+
+    @app.post("/upload")
+    async def upload(request: Request) -> dict[str, int]:
+        return {"size": len(await request.body())}
+
+    def chunks() -> Iterator[bytes]:
+        for _ in range(MAX_REQUEST_BODY_BYTES // len(chunk) + 1):
+            yield chunk
+
+    with TestClient(app) as client:
+        response = client.post("/upload", content=chunks())
+
+    assert "content-length" not in response.request.headers  # sent chunked
+    assert response.status_code == 413
+
+
+def test_a_body_at_the_cap_is_accepted(settings: Settings) -> None:
+    app = create_app(settings)
+
+    @app.post("/upload")
+    async def upload(request: Request) -> dict[str, int]:
+        return {"size": len(await request.body())}
+
+    with TestClient(app) as client:
+        response = client.post("/upload", content=b"a" * MAX_REQUEST_BODY_BYTES)
+
+    assert (response.status_code, response.json()) == (200, {"size": MAX_REQUEST_BODY_BYTES})
+
+
 def test_api_docs_available_outside_production(healthy_client: TestClient) -> None:
     assert healthy_client.get("/openapi.json").status_code == 200
 
 
-def test_api_docs_disabled_in_production(make_settings: Callable[..., Settings]) -> None:
-    app = create_app(make_settings(app_env="production", secret_key="p" * 48))
+@pytest.mark.parametrize("app_env", ["staging", "production"])
+def test_api_docs_disabled_where_deployed(
+    make_settings: Callable[..., Settings], app_env: str
+) -> None:
+    # A deployed environment is reachable from outside: no map of the API there.
+    app = create_app(make_settings(app_env=app_env, secret_key="p" * 48))
 
     with TestClient(app) as client:
         assert client.get("/docs").status_code == 404

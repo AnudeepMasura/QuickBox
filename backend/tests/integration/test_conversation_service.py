@@ -34,12 +34,18 @@ from app.models.enums import (
     TmsActionType,
 )
 from app.repositories.cases import CaseRepository
+from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.services.bot_messages import NOTE_PROMISE_BLOCKED
-from app.services.conversation import NOTE_BOT_FAILED, ConversationService, RecoveryResult
+from app.services.conversation import (
+    NOTE_BOT_FAILED,
+    PROTOCOL_ERROR,
+    ConversationService,
+    RecoveryResult,
+)
 from app.services.outreach import OutreachService
-from app.services.tms_writes import TmsWriteService, WriteOutcome
-from app.workflows.policy import NOTE_UNCLEAR, SUBMIT_GIVE_UP_AFTER
+from app.services.tms_writes import ActionStateConflictError, TmsWriteService, WriteOutcome
+from app.workflows.policy import MAX_PINCODE_REFUSALS, NOTE_UNCLEAR, SUBMIT_GIVE_UP_AFTER
 from tests import tms_payloads as fake
 from tests.factories import make_new_case
 from tests.llm_fakes import FAKE_USAGE, FakeLlm
@@ -195,6 +201,13 @@ class World:
         case = await self.case()
         async with self.sessions.begin() as session:
             await SuppressionRepository(session).add(case.customer_phone_hash)
+
+    async def customer_says_stop_meanwhile(self) -> None:
+        """The chat stores a STOP while this process is still busy with an earlier message."""
+        async with self.sessions.begin() as session:
+            await ConversationRepository(session).add_message(
+                self.conversation_id, sender=MessageSender.CUSTOMER, body="STOP"
+            )
 
     async def suppressed(self) -> bool:
         case = await self.case()
@@ -517,6 +530,162 @@ async def test_a_refused_write_goes_to_the_desk(world: World) -> None:
     assert (await world.case()).status is CaseStatus.HANDED_OFF
     (note,) = await world.messages(MessageSender.SYSTEM)
     assert "GUARD_ALREADY_SCHEDULED" in note
+
+
+# ---------- what the service makes of each TMS answer ----------
+
+FULL_ADDRESS = "Flat 9, Rose Villa, Kadamba Road, near City Mall, 799034"
+
+
+@pytest.mark.parametrize(
+    ("answer", "reply"),
+    [
+        (ok({"pincode": "799034", "valid": False, "serviceable": False}), "does not look right"),
+        (ok({"pincode": "799034", "valid": True, "serviceable": False}), "do not deliver"),
+        (err(400, "BAD_PINCODE"), "does not look right"),
+        (err(503), "could not check the pincode"),
+        (ok({"unexpected": "shape"}), "could not check the pincode"),
+    ],
+    ids=["invalid", "not-serviceable", "rejected", "tms-down", "unreadable-answer"],
+)
+async def test_a_pincode_the_tms_does_not_accept_is_asked_for_again_and_never_written(
+    world: World, answer: Any, reply: str
+) -> None:
+    world.answers(answer)
+    await world.say(FULL_ADDRESS)
+
+    assert reply in (await world.bot())[-1]
+    conversation = await world.conversation()
+    assert conversation.stage is ConversationStage.COLLECTING_ADDRESS
+    assert conversation.draft.get("pincode") is None
+    # Nothing was read back, so a yes now confirms nothing.
+    await world.say("Yes, correct")
+    assert world.tms.calls() == [GET_PINCODE]
+    assert await world.actions() == []
+
+
+async def test_pincode_checks_stop_at_the_cap_and_a_person_takes_over(world: World) -> None:
+    # Each check spends the TMS budget every caller shares.
+    world.answers(*[err(503)] * (MAX_PINCODE_REFUSALS + 1))
+
+    for _ in range(MAX_PINCODE_REFUSALS + 1):
+        await world.say(FULL_ADDRESS)
+
+    assert world.tms.calls() == [GET_PINCODE] * MAX_PINCODE_REFUSALS
+    case = await world.case()
+    assert case.status is CaseStatus.HANDED_OFF
+
+
+async def test_a_write_answered_in_an_unknown_shape_goes_to_the_desk(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment()), ok({"unexpected": "shape"}))
+
+    await world.say("Yes, correct")
+
+    assert (await world.case()).status is CaseStatus.HANDED_OFF
+    (note,) = await world.messages(MessageSender.SYSTEM)
+    assert PROTOCOL_ERROR in note
+
+
+async def test_a_write_the_executor_cannot_place_goes_to_the_desk(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+
+    async def conflict() -> None:
+        raise ActionStateConflictError("finished by someone else")
+
+    world.writes.meanwhile = conflict
+    await world.say("Yes, correct")
+
+    assert world.tms.calls() == []
+    assert (await world.case()).status is CaseStatus.HANDED_OFF
+    (note,) = await world.messages(MessageSender.SYSTEM)
+    assert "ActionStateConflictError" in note
+
+
+async def test_a_day_gone_by_the_time_of_the_yes_is_asked_for_again(world: World) -> None:
+    await world.say("Please come tomorrow evening")  # Thursday 24 December
+    world.now = NOW + timedelta(days=2)  # Friday: Thursday is gone
+
+    await world.say("Yes, correct")
+
+    assert world.tms.calls() == []  # the date check spends no TMS request
+    assert "cannot deliver on that day" in (await world.bot())[-1]
+    conversation = await world.conversation()
+    assert conversation.stage is ConversationStage.COLLECTING_SCHEDULE
+    assert conversation.draft.get("date") is None
+    assert (await world.case()).status is not CaseStatus.CLOSED
+
+
+async def test_a_write_result_for_an_intent_since_replaced_changes_nothing(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "evening")))
+
+    async def replaced() -> None:
+        # A writer that skipped the lock moved the conversation on mid-write.
+        async with world.sessions.begin() as session:
+            await session.execute(
+                update(Conversation)
+                .where(Conversation.id == world.conversation_id)
+                .values(stage=ConversationStage.OPEN, draft={})
+            )
+
+    world.writes.meanwhile = replaced
+    await world.say("Yes, correct")
+
+    conversation = await world.conversation()
+    assert (conversation.stage, conversation.draft) == (ConversationStage.OPEN, {})
+    assert (await world.case()).status is not CaseStatus.CLOSED
+
+
+async def test_no_answer_goes_out_after_a_stop_that_arrived_meanwhile(world: World) -> None:
+    # The customer said STOP while the bot was still thinking about their last message:
+    # the STOP confirmation is the only message they may get from now on (R-20).
+    world.llm.meanwhile = world.customer_says_stop_meanwhile
+    world.llm_answers({"intent": "pay_online"})
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+
+    await world.say("is there another way than cash?")
+
+    assert await world.bot() == ["Okay. You will not get any more messages from us."]
+    assert await world.suppressed()
+    assert world.tms.calls() == [POST_OPT_OUT]
+
+
+async def test_a_yes_still_waiting_behind_a_stop_writes_nothing(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+    async with advisory_lock(world.engine, LockNamespace.CONVERSATION, str(world.conversation_id)):
+        # Another process is busy with this conversation: both messages wait.
+        await world.say("Yes, correct")
+        await world.say("STOP")
+
+    await world.service.drain(world.conversation_id)
+
+    # STOP wins over anything not yet written: no re-attempt is booked after it.
+    assert world.tms.calls() == [POST_OPT_OUT]
+    (read_back, confirmation) = await world.bot()
+    assert "Thursday 24 December" in read_back
+    assert confirmation == "Okay. You will not get any more messages from us."
+
+
+async def test_a_write_done_after_a_stop_arrived_is_kept_but_not_announced(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(
+        ok(fake.shipment()),
+        ok(fake.scheduled("2026-12-24", "evening")),
+        ok(fake.shipment_state(opted_out=True)),
+    )
+    world.writes.meanwhile = world.customer_says_stop_meanwhile
+
+    await world.say("Yes, correct")
+
+    # The booking happened before the STOP was read: it stands, unannounced.
+    (read_back, confirmation) = await world.bot()
+    assert "Thursday 24 December" in read_back
+    assert confirmation == "Okay. You will not get any more messages from us."
+    reattempt, _opt_out = await world.actions()
+    assert reattempt.status is TmsActionStatus.SUCCEEDED
+    assert await world.suppressed()
 
 
 # ---------- order and recovery ----------

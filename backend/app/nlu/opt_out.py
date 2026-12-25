@@ -5,12 +5,26 @@ close politely), and "phone band tha" means the phone was off. Anything less
 clear goes to the LLM, which can still classify it as an opt-out.
 """
 
+import re
+
 from app.nlu.text import clauses, has_phrase, normalize
 
 # A whole clause: "STOP", but also "Theek hai. STOP" or "Flat 9, ... Actually, STOP."
 # A clause break never splits "stop wasting my time", so abuse stays abuse.
-_EXACT = frozenset(
-    {"stop", "stop please", "please stop", "stop all", "unsubscribe", "opt out", "optout"}
+_EXACT = frozenset({"unsubscribe", "opt out", "optout"})
+
+# A clause of "stop" and nothing but these ("pls stop", "STOP STOP", "stop karo") is an
+# opt-out. One other word ("stop at the gate", "delivery stop karo") and it is not.
+_STOP = "stop"
+_STOP_SOFTENERS = frozenset(
+    {_STOP, "please", "pls", "plz", "now", "all", "it", "just", "bas", "karo", "kar", "do", "kardo"}
+)
+
+# "dont send me any more messages", within one clause, with only small words between
+# "send" and the messages: "dont send the parcel message me first" is not an opt-out.
+_DONT_SEND_MESSAGES = re.compile(
+    r"(?<!\S)(?:dont|do not) send(?: (?:me|us|any|more|the|these|your|such)){0,3}"
+    r" (?:messages?|msgs?|texts?|sms)(?!\S)"
 )
 
 # Anywhere in the message, starting at a word boundary. A phrase ending in a space
@@ -29,6 +43,12 @@ _PHRASES = (
     "dont contact",
     "do not contact",
     "no more messages",
+    "no more msg",
+    "no more text",
+    "no more sms",
+    "dont msg",
+    "do not msg",
+    "never msg me",
     "unsubscribe",
     # "never message me", not "you never message before coming"
     "never message me",
@@ -70,8 +90,15 @@ _PHRASES = (
 
 
 def is_opt_out(text: str) -> bool:
-    if any(normalize(clause) in _EXACT for clause in clauses(text)):
+    if any(_is_opt_out_clause(normalize(clause)) for clause in clauses(text)):
         return True
     # The extra space lets a phrase that must end a word also end the message.
     padded = normalize(text) + " "
     return any(has_phrase(padded, phrase) for phrase in _PHRASES)
+
+
+def _is_opt_out_clause(clause: str) -> bool:
+    if clause in _EXACT or _DONT_SEND_MESSAGES.search(clause):
+        return True
+    clause_words = set(clause.split(" "))
+    return _STOP in clause_words and clause_words <= _STOP_SOFTENERS

@@ -1,4 +1,4 @@
-# 08. Security (Phases 7 to 9)
+# 08. Security (Phases 7 to 9, audited in Phase 13)
 
 What we protect, from whom, and where each control is enforced and tested. Requirements
 come from the brief (legal: no customer numbers or addresses in third-party AI logs; STOP
@@ -47,8 +47,8 @@ flowchart LR
 
 | Threat | Control | Tested in |
 |---|---|---|
-| A phone number or address reaches the LLM | Rules first; `redact()` before any call; **fail closed**: any address sign, or an address in play, keeps the whole message away (`Source.WITHHELD`) | `test_redaction.py`, `test_understanding.py`, `test_conversation_service.py` (LLM fakes record every prompt) |
-| An opted-out customer is messaged | One send path, `send_bot_message()`, checks the list on **every** bot message; STOP is deterministic, honoured even at the desk or after close | `test_promises.py` (architecture), `test_bot_messages.py`, `test_outreach.py`, `test_no_reply.py`, `test_conversation_service.py` |
+| A phone number or address reaches the LLM | Rules first; `redact()` before any call; **fail closed**: any address sign, or an address in play, keeps the whole message away (`Source.WITHHELD`). Since Phase 13 also talk about an address ("my new address is…", "mera pata", "मेरा पता", "முகவரி", "we moved"), a house number before a name ("14 Lotus Park") and "deliver to" a number; a phone typed in short groups ("98.76.54.32.10") becomes `[PHONE]` | `test_redaction.py`, `test_understanding.py`, `test_conversation_service.py` (LLM fakes record every prompt) |
+| An opted-out customer is messaged | One send path, `send_bot_message()`, checks the list on **every** bot message; STOP is deterministic, honoured even at the desk or after close, in everyday wordings too ("pls stop", "STOP STOP", "dont send me messages", Phase 13). A bot answer decided while a STOP was waiting is dropped (a write result is kept, unannounced), and a customer message waits for an answer being stored, so a STOP always sorts after it (Phase 13) | `test_promises.py` (architecture), `test_bot_messages.py`, `test_outreach.py`, `test_no_reply.py`, `test_conversation_service.py`, `test_nlu_basics.py`, `test_customer_chat.py` (separate connections) |
 | The bot promises a refund, discount or free delivery | The send path blocks a message with a promise word (4 languages) and hands the conversation to the desk; templates tested with the same check | `test_promises.py`, `test_workflow_replies.py`, `test_outreach_templates.py` |
 | A double booking, a reversed RTO, a second payment link | Guards before every write except opt-out (opted out, RTO confirmed, already scheduled, **not COD** for prepaid); one write flow per case (advisory lock); outbox row first; same `Idempotency-Key` on every retry | `test_tms_write_guards.py`, `test_tms_writes.py` |
 | A write without the customer's consent | Read-back, then an explicit yes **after** the read-back (`read_back_id`); the LLM never decides a write. A question ("Is that right?") or a message read only in part is never a yes, from the rules or the LLM (Phase 12) | `test_workflow_policy.py`, `test_conversation_service.py`, `test_nlu_basics.py`, `test_understanding.py` |
@@ -63,12 +63,12 @@ flowchart LR
 | Secrets or PII in logs or error responses | Fixed error envelope; validation errors never echo input; DB error text redacted by the log formatter; no URL, body or prompt logged; failed sign-ins logged without the username | `test_api.py`, `test_logging.py`, `test_log_redaction.py`, `test_ops_auth.py` |
 | Clickjacking, MIME sniffing, cached answers | `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `nosniff`, `no-store`, `Referrer-Policy: no-referrer`; HSTS in staging and production; CORS allows only `FRONTEND_URL` | `test_security_headers.py`, `test_api.py` |
 | SQL injection | SQLAlchemy bound parameters only; no SQL built from input | (code review; ruff `S` rules) |
-| Someone guesses or alters a chat link | 128-bit HMAC, compared in constant time, with a key derived for links only; one spelling per token; anything else is a 404, checked before the database and before the body | `test_chat_links.py`, `test_customer_chat.py`, `test_route_guards.py` |
+| Someone guesses or alters a chat link | 128-bit HMAC, compared in constant time, with a key derived for links only; one spelling per token; anything else is a 404, checked before the database. FastAPI reads a JSON body **before** dependencies such as `open_chat` run (until Phase 13 this row said "before the body", which was wrong), so every request body is capped at 16 KiB first (`BodySizeLimitMiddleware`: 413 in the usual envelope) | `test_chat_links.py`, `test_customer_chat.py`, `test_route_guards.py`, `test_api.py`, `test_body_limit.py` |
 | A chat link leaks through a log or a `Referer` | The token sits in the URL fragment (never sent to a server) and travels in the `X-Chat-Token` header, never a path; `Referrer-Policy: no-referrer` | `test_chat_links.py`, `test_customer_chat.py` (logs), `next-config.test.ts` |
 | An old or forwarded link | Links expire `CHAT_LINK_TTL_DAYS` (7) after the conversation opened: 410 | `test_customer_chat.py` |
-| A message flood spends the shared TMS budget or the LLM | `CHAT_MAX_MESSAGES_PER_MINUTE` (8) per conversation, counted atomically in Redis; refused messages never stretch the window; the per-conversation LLM cap on top | `test_chat_rate_limit.py`, `test_customer_chat.py` |
-| Desk notes reach the customer | The chat reads customer, bot and desk messages only; the page refuses any other sender | `test_customer_chat.py`, `types.test.ts` |
-| A malformed or huge message breaks or bloats storage | 1,000 characters at most; NUL and lone surrogates refused (Postgres cannot store them); unknown fields refused; the Next.js server reads at most 8 KiB of body | `test_customer_chat.py`, `bff.test.ts`, `types.test.ts` |
+| A message flood spends the shared TMS budget or the LLM | `CHAT_MAX_MESSAGES_PER_MINUTE` (8) per conversation, counted atomically in Redis; refused messages never stretch the window; the per-conversation LLM cap on top; at most 3 pincode checks per address flow, then the desk (Phase 13) | `test_chat_rate_limit.py`, `test_customer_chat.py`, `test_workflow_policy.py`, `test_conversation_service.py` |
+| Desk notes reach the customer | The chat reads customer, bot and desk messages only; the page refuses any other sender; the Next.js server rebuilds the conversation from the fields the chat shows, so a field the backend adds later never reaches the customer (Phase 13) | `test_customer_chat.py`, `types.test.ts`, `bff.test.ts` |
+| A malformed or huge message breaks or bloats storage | 1,000 characters at most; NUL and lone surrogates refused (Postgres cannot store them); unknown fields refused; the Next.js server reads at most 8 KiB of body, the API at most 16 KiB | `test_customer_chat.py`, `test_api.py`, `bff.test.ts`, `types.test.ts` |
 | Customer text rendered as HTML (XSS) | React escapes all text; the chat and the desk never render raw HTML | (code review) |
 | Page scripts read the desk session (XSS, extensions) | The token lives in an `httpOnly` cookie set by the Next.js server, `secure` in staging and production, `SameSite=Lax`, with the session's own expiry; no token in any client bundle | `session.test.ts`; Phase 9 end-to-end check (cookie flags, `document.cookie`) |
 | Cross-site requests use the desk cookie (CSRF) | Every desk change is a Next.js Server Action: POST only, and Next.js refuses one whose `Origin` is not the app's host; `SameSite=Lax` keeps the cookie off cross-site POSTs as well. The API itself takes bearer tokens only | (framework; `session.test.ts` for the cookie) |
@@ -81,6 +81,11 @@ flowchart LR
 | A malformed backend answer breaks a desk page | The Next.js server validates every answer's shape before rendering it | `types.test.ts`, `backend.test.ts` |
 | The chat page indexed by search engines or framed | `X-Robots-Tag: noindex, nofollow` on `/chat`; `X-Frame-Options: DENY` on every page | `next-config.test.ts` |
 | Default or leaked credentials | No default accounts: users only via `python -m app.cli.create_ops_user` (password prompted or read from stdin, never an argument); deployed environments refuse placeholder or short keys | `test_cli_create_ops_user.py`, `test_config.py` |
+| Personal data kept forever | The worker's `retention` job (hourly) removes the name, courier remark, message text (desk notes kept), draft and finished TMS payloads of cases closed more than `PERSONAL_DATA_RETENTION_DAYS` (90) ago, one case per transaction; the opt-out list keeps only phone HMACs and stays. Expired desk sessions are deleted (Phase 13) | `test_retention.py`, `test_worker_jobs.py` |
+| The internal status page tells anyone the environments, version and dependency health | Shown only with a desk session; no session goes to sign-in (the chat shares the origin) (Phase 13) | Phase 13 check against the built server |
+| A production Next.js server starts without `APP_ENV`, and the desk cookie loses `secure` | The server refuses to start; HSTS on every page (Phase 13) | `config.test.ts`, `next-config.test.ts` |
+| A `%0A` in a URL forges a line in the console log | Control characters in log fields are escaped (deployed environments log JSON, which escapes them too) (Phase 13) | `test_logging.py` |
+| The API map is public in staging | `/docs` and `/openapi.json` are off in staging and production (Phase 13) | `test_api.py` |
 
 ## Ops sign-in
 
@@ -106,14 +111,20 @@ Switching off and a new password end every session of that user at once.
 | No MFA, no breached-password check | Open; worth adding before a real pilot. |
 | Switching a user off or resetting a password | Done (Phase 9): `app.cli.manage_ops_user`. No admin screen. |
 | Audit trail of desk actions | Done (Phase 9): authored `system` notes in the thread. Not a tamper-proof log: someone with database access can still change rows. |
-| Retention and deletion of names and messages | Phase 13. |
-| Request size limits | Uvicorn defaults; the reverse proxy sets a cap in Phase 14. |
+| Retention and deletion of names and messages | Done (Phase 13): the `retention` job (see the threat table). **Needs a decision:** 90 days is our default, not a stated requirement; set `PERSONAL_DATA_RETENTION_DAYS` to the brand's policy. |
+| Request size limits | Done (Phase 13): 16 KiB in the API, 8 KiB in the chat's Next.js routes. The reverse proxy adds its own in Phase 14. |
 | Promise check false alarms (a street or brand named "Free…") | Accepted: it fails closed to a person. 0 of the pilot's 1,404 address lines, 10 brands and 199 names trip it. |
 | The promise word list and the templates need native Hindi and Tamil review | Open (before a pilot). |
 | A forwarded chat link opens that chat for anyone until it expires | Accepted for the pilot: a link shows the customer's name and what was typed or read back. No single link can be revoked; rotating `SECRET_KEY` ends all of them. |
-| No Content-Security-Policy on the pages | Phase 13 (nonces need dynamic rendering). |
+| No Content-Security-Policy on the pages | Open. A nonce-based CSP needs `src/proxy.ts`, dynamic rendering of every page and a browser check of each one; there is no browser test in the repo yet (Playwright, Phase 14). In place: `frame-ancestors 'none'`, `X-Frame-Options`, `nosniff`, HSTS, no raw HTML rendering. |
 | Polling: every open chat asks every 1.5 to 15 s; no per-IP limit on reads | Phase 14 (reverse proxy). A made-up link costs one HMAC, no database query. |
 | A desk takeover that skips the conversation lock would not stop a write already decided | Done (Phase 9): every desk action holds the lock. The rule stays for any new path (`docs/07-conversation-workflows.md`). |
-| Any desk user can open every conversation, and with "Copy chat link" the customer's own chat | Accepted: the desk must see every conversation (R-30). The link is in the desk page's data, never shown as text. Needs the trust of a 40-person desk; per-team scoping is not asked for. |
+| Any desk user can open every conversation, and with "Copy chat link" the customer's own chat | Accepted: the desk must see every conversation (R-30). Since Phase 13 the link reaches the browser only for the holder, before any STOP (`chatLinkFor`), never as text; any desk user can still take over first. Needs the trust of a 40-person desk; per-team scoping is not asked for. |
+| An address with no sign at all, as a first message ("Lotus Park, Mysore") | Accepted residual risk: nothing marks it as an address, so it can reach the LLM. Every wording that names an address, a house number before a name, or a reply to our address question is withheld. |
+| Sign-out when the API does not answer | Accepted: the cookie is deleted, the session lives until it expires (12 hours) or the user is switched off. Blocking sign-out on a down API would be worse. |
+| The health answer names the environment and version | Accepted: no hostnames, keys or error text; the status page that shows them needs a session. |
+| STOP sends the TMS opt-out for this shipment only | Open: our own opt-out list blocks every message to that customer for every shipment; the TMS may still notify them about another one. |
+| Database pool under load (5 + 10 connections; a message being answered holds a lock connection during LLM and TMS calls) | Open: size with a load test in Phase 14 (pool, a separate lock engine, or a cap on concurrent answers). |
+| Server modules have no `server-only` guard | Open (low): the token is read only in `src/lib/ops/server.ts`; a guard needs a new dependency and moving shared constants. |
 | Desk messages skip the promise check | Accepted: a person writes them and answers for them. The bot's messages are still checked. |
 | No per-user rate limit on desk replies | Accepted for signed-in staff. |

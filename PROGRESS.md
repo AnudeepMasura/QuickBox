@@ -18,7 +18,7 @@ verified. Never record a result that was not observed.
 | 10 | Evaluator endpoints | Not started: needs the evaluator's contract (Q1) |
 | 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
 | 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. A post-commit security review closed a yes-gate bypass (questions, cut messages). Same author for set and rules; Gemini still never run |
-| 13 | Testing and security audit | Not started |
+| 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them. 26/26 mutants caught. CSP, Playwright, DB pool sizing open. **Retention period needs a human decision** |
 | 14 | Deployment and submission | Not started |
 
 ---
@@ -1581,3 +1581,91 @@ Cost: a customer who answers the read-back with "ok?" or "sahi hai?" is asked ag
   requests in words no rule knows, still get "unclear" (a second miss goes to the desk).
 - Still open from earlier phases: Q1 to Q5 unconfirmed, Docker unverified, native Hindi and
   Tamil review, MFA, CSP, per-IP limits, Playwright in the repo.
+
+## Phase 13: Testing and security audit
+
+Started 2026-12-25 after approval ("go"), with Phase 10 still waiting for Q1.
+
+### Audit
+
+| Check (observed 2026-12-25) | Result |
+|---|---|
+| `pip-audit` on the locked backend dependencies | ✅ no known vulnerabilities |
+| `npm audit` | ✅ 0 vulnerabilities in 661 packages |
+| Secret scan of all 28 commits | ✅ no sensitive file ever committed, 0 key-shaped strings; the only assignments are CI placeholders and made-up test tokens |
+| Static checks | ruff with the bandit `S` rules was already on: clean |
+| Coverage, line + branch (greenlet-aware, before the fixes) | 95 % of 4,606 statements. Not covered: the worker entry point (run live in Phase 4), DI providers (overridden in tests), the CLIs, a few reply and policy branches |
+| Independent backend review | 9 findings: 2 high, 5 medium (one only plausible), 2 low |
+| Independent frontend review | 7 findings: 2 medium, 5 low |
+
+Two review findings were real legal risks. Each finding was reproduced before any fix.
+
+### What was found and what changed
+
+| Finding | Verified how | Fix (test-first) |
+|---|---|---|
+| **High: addresses reached the LLM** when they had no sign the redactor knows ("Wrong address. Deliver to 14 Lotus Park, Mysore", in 4 languages) | 12 of 12 synthetic messages reached the fake LLM word for word | `talks_about_an_address()`: talk of an address, a house number before a capitalised name, "deliver to" a number; the whole message is withheld (`_classify` and `read_locally`) |
+| **High: everyday STOP wordings were missed** ("pls stop", "STOP STOP", "dont send me messages", "no more msgs"); without an LLM, at the desk or on a closed case the customer was never suppressed | The 18 new test wordings all failed first | "stop" with only softeners in its clause; "dont send … messages" with only small words between; more phrases. Pack: no false alarm 484/484, recall 15/15 |
+| Medium: the bot could answer after a STOP that was stored but not yet handled | 3 tests failed first (one on separate connections) | A bot decision is dropped when a STOP waits behind it (a finished write is kept, unannounced); the chat stores a message under `FOR KEY SHARE`, so a STOP never sorts before an answer decided without it |
+| Medium: phones typed "98.76.54.32.10" or with commas reached the LLM | `redact()` left them intact | A last redaction step: 10 digits left in groups of 1 or 2 → `[PHONE]` (last, so "B 12, 101, 799034" keeps its pincode sign) |
+| Medium: no cap on pincode checks, which spend the shared TMS budget | A refused pincode asked again with no counter | `MAX_PINCODE_REFUSALS` (3) per address flow, then the desk |
+| Medium-low: the body was read before the chat link check, with no size cap; docs/08 and CLAUDE.md said "checked before the body" | A 17 KiB body with a made-up link got 404 (read, then checked); any size was accepted | `BodySizeLimitMiddleware`, 16 KiB, a 413 in the usual envelope. FastAPI's own `max_body_size` was tried first and dropped: Starlette replaces the answer with a plain-text 413. Docs corrected |
+| Low: API docs on in staging; a `%0A` could forge a console log line; health names the environment | Tests failed first | Docs off where deployed; control characters escaped in log fields; the health field accepted (the frontend reads it, and the page needs a session now) |
+| Medium (frontend): a production server without `APP_ENV` set the desk cookie without `secure`; no HSTS | Test failed first | The server refuses to start without `APP_ENV`; HSTS on every page |
+| Medium-low (frontend): the status page showed environments, versions and dependency health to anyone | Against the built server: anonymous visitors are sent to sign-in and get only the static skeleton; a made-up session sees "Backend not answering" | Details need a desk session |
+| Low (frontend): every desk page carried the chat link, in every state | Read the code | `chatLinkFor`: holder only, before any STOP |
+| Low (frontend): the chat's Next.js routes passed the backend's answer through | Test failed first | Rebuilt from the fields the chat shows |
+
+Deferred items from earlier phases, done here:
+
+- **Retention** (`app/services/retention.py`, migration 0005): hourly, cases closed more
+  than `PERSONAL_DATA_RETENTION_DAYS` (90) ago lose name, remark, message text (desk notes
+  kept), draft and finished TMS payloads, one case per transaction; expired desk sessions
+  are deleted. The opt-out list stays.
+- **Conversation service branches** the coverage run showed untested (each TMS answer to a
+  pincode check, an unknown write answer, a write the executor cannot place, a day gone by the
+  yes, a result for a replaced intent): 9 tests.
+
+**Needs a human decision:** 90 days is our default, not a requirement from any source. Set
+`PERSONAL_DATA_RETENTION_DAYS` to the brand's policy.
+
+### Verification
+
+| Check (observed 2026-12-25) | Result |
+|---|---|
+| Backend tests | ✅ **1679 passed**, 4 skipped (opt-in live tests); was 1571 at the Phase 12 commit. One test string changed afterwards (a pincode, see below) and that test was rerun: passed |
+| Frontend | ✅ **311 tests** (17 files), lint, typecheck, production build |
+| ruff check / format, `alembic check` | ✅ clean; dev database at 0005 |
+| Rules on the 300 gold conversations | ✅ unchanged: STOP no false alarm 484/484, recall 15/15; redaction no leak 121/121, untouched 378/378; final yes 209/209 |
+| Replays after the last behaviour change | ✅ all four unchanged: pack rules only 284/300, pack oracle 300/300 with **51** LLM calls (so the address gate withheld no message the LLM read before), held-out 61/62 (HELD029) and 62/62 |
+| Mutation checks | ✅ **26/26** audit fixes caught (2 survivors on the first run: a yes waiting behind a STOP, and dates before a capitalised word; a test each added), retention 8/8, conversation-service branches 8/8; the HSTS test fails with the header removed |
+| Sensitive-files guard, leak scan of the staged diff, two-way digit check | ✅ clean after one fix (below) |
+
+### Found on the way
+
+- **A made-up example matched the pack.** The pincode in my "B 12, 101, …" example (a
+  test, a comment and docs/06) is one of the pack's NDR pincodes. The leak scan caught it
+  before the commit; replaced with the synthetic 799034.
+- **The first chat-order test proved nothing.** `db_sessions` puts every session on one
+  connection, so no row lock can block another. Rewritten on separate connections with
+  committed rows and its own cleanup; it failed without the fix and passes with it.
+- **My edits wrote Windows line endings** into 11 files mid-phase (`write_text` on Windows).
+  Converted back; all 40 changed files checked.
+- The unit-test guard caught the new setting missing from the list of variables the tests
+  clear (`tests/conftest.py`).
+- `Settings.is_production` had no caller left after the staging docs change: removed.
+
+### Open items
+
+- **Content-Security-Policy**: a nonce-based CSP needs `src/proxy.ts`, dynamic rendering and
+  a browser check of every page. With Playwright, Phase 14.
+- **Playwright smoke suite in the repo**: not done (no browser runner here). Phase 14.
+- **Database pool under load** (5 + 10; an answer holds a lock connection during LLM and TMS
+  calls): load test in Phase 14.
+- STOP sends the TMS opt-out for that shipment only (our own list blocks every message).
+- No `server-only` guard on server modules (low).
+- Sign-out when the API is down deletes the cookie only; the session expires on its own.
+- An address with no sign and no talk of one ("Lotus Park, Mysore" as a first message) can
+  still reach the LLM: accepted residual risk (docs/06).
+- Phase 10 still needs Q1. Earlier open items stand: Q1 to Q5, Docker unverified, native
+  Hindi and Tamil review, MFA, per-IP limits, base-image CVE scan (needs Docker, Phase 14).

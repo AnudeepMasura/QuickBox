@@ -348,6 +348,9 @@ class ConversationService:
         `bot_decided`: the bot answered a customer message. If it lost the
         conversation meanwhile (desk, closed case, opt-out list), only the message
         counts as handled: no state, reply or write (R-31). STOP is never dropped.
+
+        A STOP that arrived while this was decided counts as lost too (R-20): a bot
+        decision is dropped, and a write result is stored without its reply.
         """
         async with self._sessions.begin() as session:
             conversation, case = (
@@ -366,10 +369,11 @@ class ConversationService:
                 conversation.last_handled_message_id = handled
             if usage is not None:
                 _count_llm_use(conversation, usage)
+            stop_waiting = not decision.suppress and await _stop_waiting(session, conversation)
             if (
                 bot_decided
                 and not decision.suppress
-                and not await _bot_owns(session, conversation, case)
+                and (stop_waiting or not await _bot_owns(session, conversation, case))
             ):
                 return False
             state = decision.state
@@ -380,7 +384,9 @@ class ConversationService:
                 )
             # The desk's conversations hear nothing from the bot (R-31), except the one
             # STOP confirmation (R-20); send_bot_message() checks the opt-out list.
-            bot_may_speak = decision.suppress or conversation.handler is ConversationHandler.BOT
+            bot_may_speak = decision.suppress or (
+                conversation.handler is ConversationHandler.BOT and not stop_waiting
+            )
             if decision.replies and bot_may_speak:
                 body = render(
                     decision.replies,
@@ -484,6 +490,14 @@ async def _bot_owns(session: AsyncSession, conversation: Conversation, case: Ndr
     if case.status is not CaseStatus.IN_PROGRESS:
         return False
     return not await SuppressionRepository(session).is_suppressed(case.customer_phone_hash)
+
+
+async def _stop_waiting(session: AsyncSession, conversation: Conversation) -> bool:
+    """A customer STOP stored after the message being handled, not handled yet.
+
+    Reads after `last_handled_message_id` as set in this transaction (autoflush)."""
+    texts = await ConversationRepository(session).unhandled_customer_texts(conversation.id)
+    return any(is_opt_out(text) for text in texts)
 
 
 def _with_case() -> Select[tuple[Conversation, NdrCase]]:

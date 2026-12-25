@@ -40,7 +40,8 @@ rescueflow-ai/
 │   │   │                    conversation (customer message → reply + write),
 │   │   │                    bot_messages (the one send path), ops_auth + login_throttle,
 │   │   │                    customer_chat + chat_rate_limit (the customer chat),
-│   │   │                    desk (ops desk actions), ops_metrics (the ops head's numbers)
+│   │   │                    desk (ops desk actions), ops_metrics (the ops head's numbers),
+│   │   │                    retention (removes personal data of long-closed cases)
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
@@ -167,11 +168,16 @@ bash scripts/check-sensitive-files.sh
   Jobs do their work in short per-item transactions (one bad item never blocks the
   rest) and log counts only. Log `extra` keys need a prefix: names like `created`
   are LogRecord attributes and raise.
+- **Retention** (`app/services/retention.py`, hourly): cases closed more than
+  `PERSONAL_DATA_RETENTION_DAYS` ago lose their name, remark, message text (desk notes
+  kept), draft and finished TMS payloads; the opt-out list stays. **A new column or field
+  that can hold personal data must be added to the retention job and its test.**
 - **LLM:** calls go only through an `LlmClient` (`app/integrations/llm/`), built by
   `build_llm_client()`; features call `UnderstandingAgent`, never the SDK. Rules
   (`app/nlu/`) run first; text reaches the LLM only through `redact()`. **Fail closed:**
-  any address sign (from the rules or an `[ADDRESS]`/`[LANDMARK]` placeholder) keeps the
-  whole message away from the LLM (`Source.WITHHELD`); widen the net, never weaken it.
+  any address sign (from the rules, an `[ADDRESS]`/`[LANDMARK]`/`[PINCODE]` placeholder, or
+  talk about an address: `talks_about_an_address()`) keeps the whole message away from the
+  LLM (`Source.WITHHELD`); widen the net, never weaken it.
   While an address is in play (`MessageContext.expecting_address`), nothing unsettled
   goes to the LLM either. Clear requests (`app/nlu/requests.py`) settle only **after** both
   address checks, in `_classify` and `read_locally`; a new fast path goes after them too.
@@ -189,10 +195,13 @@ bash scripts/check-sensitive-files.sh
   `msg-<id>`) and committed **before** it is sent; `recover()` resends the same intent.
   Every reply checks the opt-out list and the handler first; the desk's conversations
   and closed cases only honour STOP. A bot decision is re-checked under the row lock
-  and dropped if the bot lost the conversation meanwhile (STOP excepted); a "yes"
-  confirms only a read-back it came after (`read_back_id`). **Anything that takes a
-  conversation from the bot must hold the conversation lock** (writes are sent under
-  it). Reply text lives in `app/workflows/replies.py` (all 4 languages, no promise
+  and dropped if the bot lost the conversation meanwhile (STOP excepted), or if a STOP
+  is waiting behind the message it answers (a write result is then kept, unannounced);
+  the chat stores a customer message under `FOR KEY SHARE` on the conversation row, so it
+  sorts after any answer being stored. A "yes" confirms only a read-back it came after
+  (`read_back_id`). At most `MAX_PINCODE_REFUSALS` pincode checks per address flow.
+  **Anything that takes a conversation from the bot must hold the conversation lock**
+  (writes are sent under it). Reply text lives in `app/workflows/replies.py` (all 4 languages, no promise
   words, tested). **Every bot message is stored only by `send_bot_message()`**
   (`app/services/bot_messages.py`: opt-out list + promise check; `tests/test_promises.py`
   fails on any other path). A `Decision` that writes carries no reply, except STOP.
@@ -206,9 +215,11 @@ bash scripts/check-sensitive-files.sh
   anything that changes a password or `is_active` must update that row before it ends
   sessions, in one transaction. Threat model: `docs/08-security.md`.
 - **Customer chat** (`docs/09-customer-chat.md`): routes under `/api/v1/chat` depend on
-  `open_chat` (the signed link in `X-Chat-Token`, checked before the body; anything wrong is
-  a 404) and are listed in `CHAT_LINK` in `tests/test_route_guards.py`. The token never goes
-  in a path, a query or a log. The customer sees CUSTOMER, BOT and DESK messages only,
+  `open_chat` (the signed link in `X-Chat-Token`, checked before the body is validated;
+  anything wrong is a 404). FastAPI **reads** a JSON body before any dependency runs, so
+  `BodySizeLimitMiddleware` caps every body at `MAX_REQUEST_BODY_BYTES` (16 KiB, 413).
+  Chat routes are listed in `CHAT_LINK` in `tests/test_route_guards.py`. The token never
+  goes in a path, a query or a log. The customer sees CUSTOMER, BOT and DESK messages only,
   never SYSTEM notes. Messages are rate-limited per conversation (`ChatRateLimit`); the API
   answers them in a background task, and `recover()` is the safety net.
 - **Ops desk** (`docs/10-ops-dashboard.md`): desk actions live in `DeskService` and each one
@@ -243,11 +254,15 @@ bash scripts/check-sensitive-files.sh
   the `httpOnly` cookie (`src/lib/ops/server.ts`) and call the API with a bearer token
   (`src/lib/ops/backend.ts`, answers validated in `types.ts`); every change is a Server
   Action in `(desk)/actions.ts`. The token never reaches client code. Decision logic stays
-  in tested functions in `src/lib/ops/` (`deskState`, `actionResult`, metrics rows), and a
-  `switch` on `DeskState` ends with `unhandledState()` so a new state fails the typecheck.
+  in tested functions in `src/lib/ops/` (`deskState`, `actionResult`, `chatLinkFor`, metrics
+  rows), and a `switch` on `DeskState` ends with `unhandledState()` so a new state fails the
+  typecheck. Data reaches a client component only where it is shown (the chat link: holder
+  only, `chatLinkFor`). The status page (`/`) needs a desk session.
   The customer chat (`src/app/chat`) shows Dellivery only, never internal branding.
   The customer's browser reaches the backend only through Route Handlers
   (`src/app/api/chat`); its link token stays in the URL fragment and the `X-Chat-Token` header.
+  They rebuild every backend answer from the fields the chat shows, never pass it through.
+  A production server (`NODE_ENV=production`) refuses to start without `APP_ENV`.
 - Next.js 16 differs from older versions: check `frontend/node_modules/next/dist/docs/`
   before using an API you're unsure about.
 
@@ -292,7 +307,7 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
   so log them **only** via `logger.exception(...)` / `exc_info=True`. Never put
   `str(error)` of a database exception into a log message or an API response.
 - Health and error responses carry no hostnames, connection strings or exception text.
-- CORS allows only `FRONTEND_URL`. API docs are disabled in production.
+- CORS allows only `FRONTEND_URL`. API docs are disabled in staging and production.
 - `ENABLE_EVAL_ENDPOINTS` stays `false` unless the evaluation harness is running.
 - Docker publishes ports on `127.0.0.1` only; containers run as non-root users.
 - `scripts/check-sensitive-files.sh` must pass before every commit (CI enforces it).

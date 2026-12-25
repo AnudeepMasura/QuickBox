@@ -1,4 +1,4 @@
-# 06: AI agent: understanding a customer message (Phase 5, rules widened in Phase 12)
+# 06: AI agent: understanding a customer message (Phase 5, rules widened in Phases 12 and 13)
 
 One customer message in, one `Understanding` out: what the customer wants (`intent`), in
 which language, and the details we can act on (day, slot, address). The agent never
@@ -11,7 +11,8 @@ and every TMS write is read back to the customer and confirmed first.
 message ─► rules ──(settled)───────────────────────────────► Understanding (source=rules)
              ├──(address signal)─────────────────────────────► address_change (source=withheld)
              └──(not settled)──► redact ──► classify, in this order:
-                                    ├─(address placeholder)──► address_change (source=withheld)
+                                    ├─(address placeholder,──► address_change (source=withheld)
+                                    │  or address talk)
                                     ├─(address in play)──────► intent=unclear (source=withheld)
                                     ├─(clear request)────────► pay_online / return_order / abuse (source=rules)
                                     ├─(LLM answers)──────────► Understanding (source=llm)
@@ -33,6 +34,19 @@ cannot know every building or street name ("Lotus Park"), so the words next to a
 sign may be the rest of the address. The workflow (Phase 6) asks the customer to confirm the
 address, as for any address change.
 
+**Address talk (Phase 13).** The security audit found addresses with no sign the redactor
+knows ("Wrong address. Deliver to 14 Lotus Park, Mysore") reaching the LLM word for word,
+in all four languages. `talks_about_an_address()` now withholds a message, checked on the
+whole text next to the placeholders, when it
+- talks about an address: "address" in any spelling, "we moved", "I have shifted", and in
+  pairs only "mera pata", "naya pata", "मेरा पता", "पता गलत" (alone, "pata" and "पता" also
+  mean "know": "pata nahi"), "एड्रेस", "முகவரி", "அட்ரஸ்";
+- writes a house number before a name of two capitalised words ("14 Lotus Park", "3, Rose
+  Garden"), but not a date, time or count ("24 December Morning", "5 Evening");
+- sends to a number in any case ("deliver to 14 lotus park"), but not a clock time
+  ("deliver at 5:30 pm", "6 pm").
+The pack and held-out replays did not change (the oracle still makes 51 calls on the pack).
+
 **Address in play (Phase 6).** While the workflow collects an address, reads one back or
 sends it, it sets `MessageContext.expecting_address`. A message the rules cannot settle then
 never reaches the LLM, even with no address sign ("Lotus Park, Mysore" answering our
@@ -51,7 +65,7 @@ Checked in this order; the first that fires settles the message:
 
 | Order | Rule | Settles as | Notes |
 |---|---|---|---|
-| 1 | STOP (`opt_out.py`) | `opt_out` | A clause that is exactly STOP / unsubscribe / opt out, or an explicit phrase in any of the 4 languages ("never message me", "msg mat bhejo", "मैसेज मत भेजो", "மெசேஜ் அனுப்பாதீங்க"). A phrase ending in a short word must end a word: "msg mat" is not "msg matlab" (meaning). "stop wasting my time" is abuse, not an opt-out (gold). Beats everything (legal). |
+| 1 | STOP (`opt_out.py`) | `opt_out` | A clause that is exactly unsubscribe / opt out, or "stop" with nothing but softeners around it ("pls stop", "STOP STOP", "stop now", "stop karo"; Phase 13), or "dont send me (any more) messages" with only small words between (Phase 13), or an explicit phrase in any of the 4 languages ("never message me", "no more msgs", "dont msg me", "msg mat bhejo", "मैसेज मत भेजो", "மெசேஜ் அனுப்பாதீங்க"). A phrase ending in a short word must end a word: "msg mat" is not "msg matlab" (meaning). "stop wasting my time" is abuse, "stop at the gate" an instruction, "delivery stop karo" a request to hold the parcel: none is an opt-out. Beats everything (legal). |
 | 2 | Bare yes / no (`confirmation.py`) | `confirm` / `deny` | Whole message only: a known yes, or one that starts with a yes (after at most one opener: "ji", "that's", "it is") followed only by words that add nothing ("haan ji, kar dijiye", "Correct, please proceed"). "Yes I want it, tomorrow morning" and "haan kar do, par kal" are not a bare yes. A question never is: any "?" ("Correct?", "सही है?"), or "is" first ("is it correct"). |
 | 3 | Address (`address.py`) | `address_change` | line1 + a pincode (valid or not), or a short pincode-only reply ("Sorry, it is 411038"). A lead-in is cut off: "My new address is", "mera naya pata hai", "मेरा पता है", "என் முகவரி". |
 | 4 | Day + slot (`schedule.py`) | `reschedule` | Exactly one day (today / tomorrow / day after, or a weekday name that the workflow turns into a date, Phase 6) and one slot. A negation in the same clause ("not tomorrow evening") sends it to the LLM; one in another clause ("I wasn't home, come tomorrow evening") does not. |
@@ -128,6 +142,9 @@ Everything the LLM sees has been through `redact()`, in this order:
 5. The customer's name (whole and each part of 3+ letters, in any Unicode form) → `[NAME]`.
    After handles, since a handle may hold the name ("rk.sharma@okaxis").
 6. Any other run of 3+ digits → `[NUMBER]`.
+7. Ten digits left in groups of one or two ("98.76.54.32.10", "98,76,54,32,10") → `[PHONE]`
+   (Phase 13). Last on purpose: at step 2 it would read "B 12, 101, 799034" as a phone number
+   and hide the pincode, an address sign. ("98/76/54/32/10" is already a house number at step 3.)
 
 It errs towards removing too much: a lost word costs some accuracy, a leaked address
 breaks R-24. And since any `[ADDRESS]`, `[LANDMARK]` or `[PINCODE]` withholds the whole
@@ -200,9 +217,15 @@ held-out set, written before the Phase 12 rules, rules only went from 15 to 61.
 - The request phrase lists were written by one author, not native speakers; recall on
   real customer phrasing is unmeasured beyond the pilot pack and the held-out set.
 - Residual risk: an address written only as proper names, with no number, pincode,
-  landmark cue, locality word or suffix, or street word ("Lotus Park, Mysore"), has no
-  sign to catch. Since Phase 6 it never reaches the LLM as a reply to our address
-  question or read-back; sent unprompted (e.g. as the first reply to the opener), it still can.
+  landmark cue, locality word or suffix, or street word, and no talk of an address
+  ("Lotus Park, Mysore" alone), has no sign to catch. Since Phase 6 it never reaches the LLM
+  as a reply to our address question or read-back, and since Phase 13 never with words that
+  name an address ("I have shifted to Lotus Park"); sent unprompted and bare (e.g. as the
+  first reply to the opener), it still can.
+- Address talk costs a little too (Phase 13): "the address is correct, why didn't he come?"
+  or "deliver at 7" (no am/pm) is withheld and read as an address change; the bot asks for
+  the address, and the customer can say what they meant. No pilot message that reached the
+  LLM before is withheld now (51 oracle calls on the pack before and after).
 - Address in play costs a little too: "pay online instead", typed while we collect an
   address, is not read by the LLM. The bot asks again; a second miss goes to the desk.
 - Fail closed costs a little accuracy: "near the gate, pay online" is withheld as an

@@ -74,7 +74,12 @@ note, only the desk sees this"). The
 customer's chat never includes them. Desk replies name their author too (DB CHECK).
 
 **Copy chat link.** Puts the customer's own chat link on the clipboard, so a person
-can send it by another channel. The link is never shown as text on the page.
+can send it by another channel. The link is never shown as text on the page, and since
+Phase 13 it reaches the browser only where the button shows: for the holder, before any
+STOP (`chatLinkFor` in `src/lib/ops/display.ts`). Anyone else's page never carries it.
+
+**The status page** (`/`, Phase 13) shows environments, versions and dependency health
+only with a desk session: the customer chat shares the origin. No session goes to sign-in.
 
 ## The numbers
 

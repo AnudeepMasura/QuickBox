@@ -1,4 +1,4 @@
-# 07: Conversation workflows (Phase 6)
+# 07: Conversation workflows (Phase 6, hardened in Phase 13)
 
 One customer message in; the bot's reply, and at most one TMS write, out. The agent
 (`docs/06-ai-agent.md`) only *understands* a message. This layer decides what to do with it.
@@ -57,6 +57,9 @@ and a second unclear message end the bot's part from any stage.
 9. **Address** → merge the parts into the draft. Then: invalid pincode (5 or 7 digits)
    → ask again, without asking the TMS. Missing house/street → ask for the full address.
    Missing pincode → ask for it. Complete → check the pincode with the TMS, then read back (R-12).
+   Each refused or failed check is counted in the draft (`pincode_refusals`); the third goes
+   to the desk with a note (`MAX_PINCODE_REFUSALS`, Phase 13): every check spends the TMS
+   budget all callers share, so one customer cannot loop on it.
 10. **Day / slot** (also a bare "evening" while we collect a re-attempt) → resolve the day,
     check the window (today to +3 days IST, never Sunday), ask for what is missing, then read back.
 11. Anything else is **unclear**: say so and repeat the pending question. The second
@@ -96,6 +99,17 @@ answers, they hear nothing more. A failed opt-out write leaves a note for the de
   lock that re-checks what may have changed meanwhile: an opt-out through another
   shipment, a desk takeover, a closed case. If any happened, the bot's decision is
   dropped (no state, reply or write); only STOP still counts.
+- **A STOP waiting counts as lost too (Phase 13).** A STOP can arrive while the bot thinks
+  about an earlier message (an LLM call takes seconds). Under the row lock the bot looks at
+  the customer messages after the one it answers: if one is a STOP, its decision is dropped
+  as above (a "yes" waiting behind a STOP books nothing), and a write that finished
+  meanwhile is stored without its reply. The STOP is handled next, so its confirmation is
+  the last message the customer gets.
+- **Message order follows decisions (Phase 13).** `send()` takes `FOR KEY SHARE` on the
+  conversation row before it stores a customer message, so it waits for a bot or desk
+  answer being stored (they hold the row `FOR UPDATE`) before taking a message id. Without
+  it a STOP typed in those milliseconds took an earlier id than the answer and sorted
+  before it. Customer messages never wait on each other.
 - Every TMS write is sent while the conversation lock is held (in `drain()` or
   `recover()`). **Anything that takes a conversation from the bot must take that lock
   too**, so it can never land between the last check and the send. The desk's takeover,
@@ -117,6 +131,7 @@ after two checks: the opt-out list (K5) and the promise check (K4, `app/security
 | Customer on the opt-out list (via any shipment) | Says nothing |
 | The message reads as a refund, discount or free-delivery promise (K4) | Sends nothing; a desk note, and the conversation goes to the desk (a closed case stays closed). Usually a false alarm from a brand, name or street in it ("Free School Street"); 0 of the pilot's 1,404 address lines, 10 brands and 199 names trip it |
 | Desk took over, or case closed | Says nothing; only STOP is honoured (with its one confirmation) |
+| A STOP is waiting behind the message being answered | Says nothing about that message; the STOP's confirmation comes next (Phase 13) |
 | Bot crashed on a message | Says nothing more; a note and the conversation go to the desk |
 | Bot crashed on a STOP | Still opted out: our list and the case close at once, `recover()` sends the TMS opt-out; no confirmation (the reply path may be what broke) |
 
