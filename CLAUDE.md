@@ -256,8 +256,11 @@ bash scripts/check-sensitive-files.sh
 - **Evaluator API** (`docs/13-evaluator-api.md`, our own proposal: Q1 is still open): routes
   under `/api/v1/eval` are mounted only when `ENABLE_EVAL_ENDPOINTS` is on (`main.py`) and
   depend on `require_eval_key` at the router level (`EVAL` in `tests/test_route_guards.py`).
-  Settings refuse the switch without `EVAL_API_KEY` (32+ chars, not another secret) and
-  `TMS_API_KEY`. `EvaluatorService` only composes the real services (ingestion, outreach,
+  Settings refuse the switch in production, or without `EVAL_API_KEY` (32+ chars, not
+  another secret) and `TMS_API_KEY`. **The key reaches only cases the evaluator created**
+  (`NdrCase.is_evaluation`): an NDR id or AWB of a feed case is refused (409) before
+  anything is stored, and any other case is a 404; a new evaluator path filters on it too.
+  `EvaluatorService` only composes the real services (ingestion, outreach,
   `CustomerChatService.send`, `ConversationService.drain`): never a copy of their logic,
   never a way past the rate limit, the opt-out list or a write rule. Answers leave out the
   phone hash, the draft, SYSTEM notes and TMS payloads; paths carry case ids, never AWBs.
@@ -334,8 +337,8 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
   `str(error)` of a database exception into a log message or an API response.
 - Health and error responses carry no hostnames, connection strings or exception text.
 - CORS allows only `FRONTEND_URL`. API docs are disabled in staging and production.
-- `ENABLE_EVAL_ENDPOINTS` stays `false` unless an evaluation is running, ideally on its
-  own database: the evaluator key reads any case by id.
+- `ENABLE_EVAL_ENDPOINTS` stays `false` unless an evaluation is running (refused in
+  production), ideally on its own database: evaluator cases show on the desk and in metrics.
 - Docker publishes ports on `127.0.0.1` only; containers run as non-root users.
 - `scripts/check-sensitive-files.sh` must pass before every commit (CI enforces it).
 

@@ -6,13 +6,17 @@ the same services as a real one, never a copy of their logic.
 - A message is stored by CustomerChatService (its rate limit included) and answered
   by ConversationService before the call returns.
 
+The key reaches only cases created here (`NdrCase.is_evaluation`). An NDR whose id or AWB
+belongs to a case from the TMS feed is refused before anything is stored: otherwise the
+evaluator could read a real customer's conversation or confirm writes on a real shipment.
+
 Nothing here logs: the services below log counts and ids only.
 """
 
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.integrations.tms.schemas import TmsNdr
@@ -38,6 +42,10 @@ class EvalCaseNotFoundError(Exception):
 
 class NdrNotAcceptedError(Exception):
     """The NDR cannot become a case (e.g. the phone is not a 10-digit Indian number)."""
+
+
+class NdrNotAvailableError(Exception):
+    """The NDR id or the AWB belongs to a case the evaluator did not create."""
 
 
 class NoConversationError(Exception):
@@ -69,12 +77,24 @@ class EvaluatorService:
         self._message_limit = message_limit
 
     async def submit(self, ndr: TmsNdr) -> SubmittedNdr:
-        ingested = await self._ingestion.ingest([ndr])
+        async with self._sessions() as session:
+            # Before ingesting: a known NDR id would come back as that case.
+            not_ours = exists().where(
+                or_(NdrCase.tms_ndr_id == ndr.ndr_id, NdrCase.awb == ndr.awb),
+                NdrCase.is_evaluation.is_(False),
+            )
+            if await session.scalar(select(not_ours)):
+                raise NdrNotAvailableError
+        ingested = await self._ingestion.ingest([ndr], is_evaluation=True)
         if ingested.skipped:
             raise NdrNotAcceptedError
         async with self._sessions() as session:
-            query = select(NdrCase.id).where(NdrCase.tms_ndr_id == ndr.ndr_id)
-            case_id = (await session.scalars(query)).one()  # stored or found just now
+            query = select(NdrCase.id, NdrCase.is_evaluation).where(
+                NdrCase.tms_ndr_id == ndr.ndr_id
+            )
+            case_id, is_evaluation = (await session.execute(query)).one()  # stored or found
+        if not is_evaluation:  # the feed brought the same NDR in a moment ago
+            raise NdrNotAvailableError
         # A no-op unless the case is still pending: a known NDR keeps its conversation.
         await self._outreach.open_for([case_id])
         return SubmittedNdr(case=await self.case(case_id), created=ingested.created == 1)
@@ -87,13 +107,18 @@ class EvaluatorService:
         worker's recover(): `pending_customer_messages` then says so.
         """
         async with self._sessions() as session:
-            conversation_id = await session.scalar(
-                select(Conversation.id).where(Conversation.case_id == case_id)
+            query = (
+                select(Conversation.id)
+                .select_from(NdrCase)
+                .outerjoin(Conversation, Conversation.case_id == NdrCase.id)
+                .where(NdrCase.id == case_id, NdrCase.is_evaluation.is_(True))
             )
-            if conversation_id is None:
-                if await session.get(NdrCase, case_id) is None:
-                    raise EvalCaseNotFoundError
-                raise NoConversationError
+            found = (await session.execute(query)).one_or_none()
+        if found is None:
+            raise EvalCaseNotFoundError
+        conversation_id = found.id
+        if conversation_id is None:
+            raise NoConversationError
         # The evaluator's key stands in for the chat link here.
         await self._chat.send(OpenChat(conversation_id), text)
         await answer_in_background(self._conversations, conversation_id)
@@ -102,7 +127,7 @@ class EvaluatorService:
     async def case(self, case_id: uuid.UUID) -> EvalCaseOut:
         async with self._sessions() as session:
             case = await session.get(NdrCase, case_id)
-            if case is None:
+            if case is None or not case.is_evaluation:  # another case looks the same
                 raise EvalCaseNotFoundError
             conversation = await session.scalar(
                 select(Conversation).where(Conversation.case_id == case_id)

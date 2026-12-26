@@ -15,7 +15,9 @@ from app.schemas.cases import NewCase
 from app.security.pii import hash_phone
 
 
-def new_case_from_ndr(ndr: TmsNdr, *, pii_hash_key: SecretStr) -> NewCase:
+def new_case_from_ndr(
+    ndr: TmsNdr, *, pii_hash_key: SecretStr, is_evaluation: bool = False
+) -> NewCase:
     """The case to store for an NDR: phone as an HMAC, no address (docs/05-data-model.md).
 
     Raises ValueError (pydantic's ValidationError is one) if the NDR cannot be
@@ -35,6 +37,7 @@ def new_case_from_ndr(ndr: TmsNdr, *, pii_hash_key: SecretStr) -> NewCase:
         preferred_language=ndr.customer.preferred_language,
         customer_name=ndr.customer.name,
         customer_phone_hash=hash_phone(ndr.customer.phone, pii_hash_key),
+        is_evaluation=is_evaluation,
     )
 
 
@@ -60,12 +63,19 @@ class NdrIngestionService:
         self._sessions = sessions
         self._pii_hash_key = pii_hash_key
 
-    async def ingest(self, ndrs: Sequence[TmsNdr]) -> IngestResult:
-        """Store the NDRs not seen before. One transaction for the whole batch."""
+    async def ingest(self, ndrs: Sequence[TmsNdr], *, is_evaluation: bool = False) -> IngestResult:
+        """Store the NDRs not seen before. One transaction for the whole batch.
+
+        `is_evaluation`: the evaluator API's NDRs (Phase 10). A known NDR keeps its mark.
+        """
         new_cases: list[NewCase] = []
         for ndr in ndrs:
             try:
-                new_cases.append(new_case_from_ndr(ndr, pii_hash_key=self._pii_hash_key))
+                new_cases.append(
+                    new_case_from_ndr(
+                        ndr, pii_hash_key=self._pii_hash_key, is_evaluation=is_evaluation
+                    )
+                )
             except ValueError:
                 continue
         created = 0

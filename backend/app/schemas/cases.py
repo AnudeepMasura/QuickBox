@@ -40,6 +40,8 @@ class NewCase(BaseModel):
     preferred_language: Language | None
     customer_name: str = Field(min_length=1, max_length=CUSTOMER_NAME_MAX_LENGTH, repr=False)
     customer_phone_hash: str = Field(pattern=PHONE_HASH_PATTERN, repr=False)
+    # Only the evaluator API sets it (Phase 10).
+    is_evaluation: bool = False
 
     @field_validator("*", mode="after")
     @classmethod

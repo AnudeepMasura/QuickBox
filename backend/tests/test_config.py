@@ -420,3 +420,15 @@ def test_the_eval_key_never_appears_in_repr_or_errors(
 
     assert EVAL_KEY not in repr(settings) + str(settings.model_dump())
     assert EVAL_KEY not in str(caught.value)
+
+
+def test_eval_endpoints_are_refused_in_production(make_settings: Callable[..., Settings]) -> None:
+    # A key holder writes as customers and causes TMS writes: never next to real shipments.
+    with pytest.raises(ValidationError, match="production"):
+        make_settings(app_env="production", **EVAL_ON)
+
+
+def test_eval_endpoints_may_run_in_staging(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings(app_env="staging", **EVAL_ON)
+
+    assert settings.enable_eval_endpoints is True

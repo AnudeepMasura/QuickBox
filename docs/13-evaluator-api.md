@@ -29,17 +29,29 @@ Nothing is simulated. The routes call the same services as production:
 | `EVAL_API_KEY` | A random value of at least 32 characters, used for nothing else: `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
 | `TMS_API_KEY` | Required: messages are answered while the evaluator waits |
 
-The API refuses to start with the switch on and a missing, short or placeholder key, a key
-equal to `SECRET_KEY` or `PII_HASH_KEY` (they sign chat links and hash phones), or no
-TMS key. With the switch off the routes do not exist: they answer 404 and are not in
-the OpenAPI schema.
+The API refuses to start with the switch on and:
 
-Run an evaluation on **its own deployment and database** if you can:
+- `APP_ENV=production` (run evaluations on a staging deployment: it keeps the production
+  settings, such as strong keys, HSTS, JSON logs and no API docs);
+- a missing, short or placeholder key, or a key equal to `SECRET_KEY` or `PII_HASH_KEY`
+  (they sign chat links and hash phones);
+- no TMS key.
 
-- the key reads any case by its id, and the metrics count every case in the database;
-- test cases appear on the ops desk like real ones.
+With the switch off the routes do not exist: they answer 404 and are not in the OpenAPI
+schema. Turn the switch off when the run ends, and replace the key before the next run.
 
-Turn the switch off when the run ends, and replace the key before the next run.
+## Only the evaluator's own cases
+
+A case created through `POST /ndr-events` is marked (`ndr_cases.is_evaluation`). The key
+reaches only marked cases:
+
+- an NDR whose NDR id **or AWB** already belongs to a case from the TMS feed is refused
+  (`409 ndr_not_available`) before anything is stored or sent;
+- reading or writing to any other case answers `404 case_not_found`, as if it did not exist.
+
+So the key can never read a real customer's conversation or confirm a write on a real
+shipment, even when an NDR id is guessed. The metrics still count every case in the
+database, and evaluator cases appear on the ops desk: give an evaluation its own database.
 
 ## Authentication
 
@@ -90,10 +102,15 @@ The body is one item of the TMS feed (`GET /v1/ndrs`), with the fields in
   contacted. `conversation_id` is `null`.
 - **The NDR cannot become a case** (the phone must be a 10-digit Indian number): `422
   ndr_not_accepted`. A malformed body: `422 validation_error`. Neither quotes the input.
+- **The NDR id or AWB belongs to a case from the TMS feed:** `409 ndr_not_available`.
 
-**Writes need a real shipment.** The AWB must exist in the TMS tenant behind
-`TMS_API_KEY`. Otherwise the TMS answers `NOT_FOUND`, the write is recorded as failed, and
-the case goes to the ops desk. The Phase 10 smoke test saw exactly that.
+**Writes need a shipment in the TMS tenant** behind `TMS_API_KEY`. Otherwise the TMS
+answers `NOT_FOUND`, the write is recorded as failed, and the case goes to the ops desk
+(the Phase 10 smoke test saw exactly that). And the shipment must not have a case from the
+feed yet. So on an evaluation deployment whose tenant holds the evaluator's shipments,
+**don't run the worker**: its poll would bring those NDRs in first, and the evaluator would
+get `409`. The API answers messages by itself; without the worker there are no no-reply
+reminders and no recovery (a message that could not be answered stays pending).
 
 ### Talk as the customer
 
@@ -108,8 +125,8 @@ It is stored as the customer's message and answered before the response returns.
 - Messages share the chat's limit: `CHAT_MAX_MESSAGES_PER_MINUTE` (8) per conversation.
   Past it: `429` with `Retry-After` (seconds).
 - After the desk takes a conversation over, the bot stays silent and honours only STOP.
-- `404 case_not_found`: no case has this id. `409 no_conversation`: the case was never
-  contacted (opt-out list), so there is nothing to write to.
+- `404 case_not_found`: no case of the evaluator's has this id. `409 no_conversation`: the
+  case was never contacted (opt-out list), so there is nothing to write to.
 
 The bot's clock is real: "tomorrow" means tomorrow in IST, and Sundays are refused.
 
@@ -155,9 +172,9 @@ curl -s "$API/metrics" -H "Authorization: Bearer $KEY"
 
 ## Security
 
-- **What the key can do:** create cases, write as the customer of any case whose id it
-  knows, cause real TMS writes (for AWBs in the tenant), and read any case by id. Treat
-  it like `TMS_API_KEY`.
+- **What the key can do:** create cases for shipments that have no case from the feed,
+  talk as their customer, cause TMS writes for them (if they are in the tenant), and read
+  them. Nothing else: no other case, never in production. Treat it like `TMS_API_KEY`.
 - **Logs:** the routes log nothing of their own. The services log counts and ids only,
   and the access log records method, path, status and duration. The smoke test's server
   log held no name, phone, address, typed text, AWB or key.
@@ -168,13 +185,15 @@ curl -s "$API/metrics" -H "Authorization: Bearer $KEY"
 
 | What | Where |
 |---|---|
-| The switch, the key rules, the key never in a repr or an error | `backend/tests/test_config.py` |
+| The switch, the key rules, refused in production, the key never in a repr or an error | `backend/tests/test_config.py` |
 | Routes exist only when switched on; 401 without the key, with a wrong, truncated or non-bearer key, or with `SECRET_KEY`; every other route still needs a sign-in | `backend/tests/test_route_guards.py` |
 | Submit, resubmit, opt-out list, refused NDRs, answers before the response, a booked re-attempt, STOP, 404/409/422/429, a failed answer left waiting, no desk notes, metrics, no customer text in the logs | `backend/tests/integration/test_evaluator_api.py` (real Postgres and Redis, fake TMS and LLM) |
+| Only the evaluator's own cases: marked; a feed NDR id or AWB refused before storing (also when the poll stores it meanwhile); a feed case neither read nor written to | same file |
 | The whole path against the real TMS sandbox | Phase 10 smoke test, results in [PROGRESS.md](../PROGRESS.md) |
 
 ## Limits
 
 - Not the challenge's contract (Q1). Our proposal until one is published.
 - No list and no reset. A conversation cannot be restarted: use a new NDR id.
-- No marker for test cases. Hence: run on its own database.
+- Evaluator cases are marked in the database but not on the ops desk or in the metrics.
+  Hence: give an evaluation its own database.

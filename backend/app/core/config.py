@@ -206,6 +206,12 @@ class Settings(BaseSettings):
     def _eval_endpoints_need_their_own_key(self) -> "Settings":
         if not self.enable_eval_endpoints:
             return self
+        if self.app_env == "production":
+            # A key holder writes as customers and causes TMS writes: never beside real ones.
+            raise ValueError(
+                "ENABLE_EVAL_ENDPOINTS is refused in production: run evaluations on a staging "
+                "deployment with its own database"
+            )
         key = self.eval_api_key.get_secret_value() if self.eval_api_key else ""
         # Handed to an outside evaluator: SECRET_KEY would let them sign chat links.
         reused = key in (self.secret_key.get_secret_value(), self.pii_hash_key.get_secret_value())

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, String
+from sqlalchemy import CheckConstraint, String, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import (
@@ -81,3 +81,6 @@ class NdrCase(UuidPrimaryKeyMixin, TimestampsMixin, Base):
     closed_at: Mapped[datetime | None]
     # When retention removed the name, the remark and the message text (docs/05).
     personal_data_removed_at: Mapped[datetime | None]
+    # Created through the evaluator API (Phase 10): the only cases its key may see or
+    # write to. The TMS feed's cases are never the evaluator's (docs/13-evaluator-api.md).
+    is_evaluation: Mapped[bool] = mapped_column(default=False, server_default=false())

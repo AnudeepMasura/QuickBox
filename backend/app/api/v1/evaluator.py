@@ -22,7 +22,12 @@ from app.integrations.tms.schemas import TmsNdr
 from app.schemas.evaluator import EvalCaseOut, EvalMessageIn
 from app.schemas.ops import OpsMetrics
 from app.services.customer_chat import ChatRateLimitedError
-from app.services.evaluator import EvalCaseNotFoundError, NdrNotAcceptedError, NoConversationError
+from app.services.evaluator import (
+    EvalCaseNotFoundError,
+    NdrNotAcceptedError,
+    NdrNotAvailableError,
+    NoConversationError,
+)
 
 # Its own scheme name: the ops sign-in already uses HTTPBearer's default one.
 _bearer = HTTPBearer(auto_error=False, scheme_name="EvaluatorKey", description="EVAL_API_KEY")
@@ -51,7 +56,7 @@ router = APIRouter(prefix="/eval", tags=["evaluator"], dependencies=[Depends(req
 @router.post(
     "/ndr-events",
     status_code=status.HTTP_201_CREATED,
-    responses={status.HTTP_200_OK: {"description": "This NDR id is a case already"}},
+    responses={status.HTTP_200_OK: {"description": "This NDR id is the evaluator's case already"}},
 )
 async def submit_ndr(
     ndr: TmsNdr, evaluator: EvaluatorServiceDep, response: Response
@@ -64,6 +69,12 @@ async def submit_ndr(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "ndr_not_accepted",
             "This NDR cannot become a case: the customer's phone must be a 10-digit Indian number",
+        ) from None
+    except NdrNotAvailableError:
+        raise CodedHTTPException(
+            status.HTTP_409_CONFLICT,
+            "ndr_not_available",
+            "This NDR id or AWB belongs to a case from the TMS feed: use test shipments only",
         ) from None
     if not submitted.created:
         response.status_code = status.HTTP_200_OK

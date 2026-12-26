@@ -10,8 +10,8 @@ services from app.state, set here as the lifespan would.
 import logging
 import secrets
 import uuid
-from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -24,17 +24,23 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.agents.understanding import UnderstandingAgent
 from app.api.deps import get_conversation_service
 from app.core.config import Settings
+from app.integrations.tms.schemas import TmsNdr
 from app.main import create_app
-from app.models import Conversation
+from app.models import Conversation, Message, NdrCase
 from app.models.enums import MessageSender
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.schemas.chat import MAX_CHAT_MESSAGE_CHARS
 from app.schemas.ops import OpsMetrics
+from app.security.chat_links import ChatLinkSigner
 from app.security.pii import hash_phone
 from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
+from app.services.customer_chat import CustomerChatService
+from app.services.evaluator import EvaluatorService, NdrNotAvailableError
+from app.services.ndr_ingestion import IngestResult, NdrIngestionService
 from app.services.ops_metrics import LlmPrices, OpsMetricsService
+from app.services.outreach import OutreachService
 from app.services.tms_writes import TmsWriteService
 from tests import tms_payloads as fake
 from tests.llm_fakes import FakeLlm
@@ -135,6 +141,32 @@ class Evaluator:
         async with self.sessions.begin() as session:
             await SuppressionRepository(session).add(hash_phone(phone, self.settings.pii_hash_key))
 
+    async def from_the_feed(self, **ndr: Any) -> uuid.UUID:
+        """A case the TMS feed brought in, contacted by outreach: not the evaluator's."""
+        values = fake.ndr(**ndr)
+        ingestion = NdrIngestionService(self.sessions, pii_hash_key=self.settings.pii_hash_key)
+        await ingestion.ingest([TmsNdr.model_validate(values)])
+        async with self.sessions() as session:
+            query = select(NdrCase.id).where(NdrCase.tms_ndr_id == values["ndr_id"])
+            case_id = (await session.scalars(query)).one()
+        await OutreachService(self.sessions).open_for([case_id])
+        return case_id
+
+    async def case_row(self, case_id: uuid.UUID | str) -> NdrCase:
+        async with self.sessions() as session:
+            found = await session.get(NdrCase, uuid.UUID(str(case_id)), populate_existing=True)
+            assert found is not None
+            return found
+
+    async def message_count(self, case_id: uuid.UUID) -> int:
+        async with self.sessions() as session:
+            query = (
+                select(Message.id)
+                .join(Conversation, Conversation.id == Message.conversation_id)
+                .where(Conversation.case_id == case_id)
+            )
+            return len((await session.scalars(query)).all())
+
     async def conversation_of(self, case_id: str) -> uuid.UUID:
         async with self.sessions() as session:
             query = select(Conversation.id).where(Conversation.case_id == uuid.UUID(case_id))
@@ -226,6 +258,97 @@ async def test_a_malformed_ndr_is_refused_without_quoting_it(evaluator: Evaluato
     assert error_code(response) == "validation_error"
     assert fake.SYNTHETIC_PHONE not in response.text
     assert fake.SYNTHETIC_LINE1 not in response.text
+
+
+# ---------- only the evaluator's own cases ----------
+
+
+async def test_the_evaluators_cases_are_marked_and_the_feeds_are_not(
+    evaluator: Evaluator,
+) -> None:
+    own = await evaluator.started()
+    feed = await evaluator.from_the_feed(ndr_id="TSN0A0000002", awb=fake.OTHER_AWB)
+
+    assert (await evaluator.case_row(own)).is_evaluation is True
+    assert (await evaluator.case_row(feed)).is_evaluation is False
+
+
+async def test_an_ndr_id_the_feed_brought_in_is_refused(evaluator: Evaluator) -> None:
+    feed = await evaluator.from_the_feed()
+
+    response = await evaluator.submit(awb=fake.OTHER_AWB)  # same NDR id, another AWB
+
+    assert response.status_code == 409
+    assert error_code(response) == "ndr_not_available"
+    assert fake.SYNTHETIC_NAME not in response.text
+    assert str(feed) not in response.text
+    assert await evaluator.message_count(feed) == 1  # the feed's opener only
+
+
+async def test_a_shipment_with_a_case_from_the_feed_is_refused(evaluator: Evaluator) -> None:
+    await evaluator.from_the_feed()
+
+    response = await evaluator.submit(ndr_id="TSN0A0000002")  # new NDR id, same AWB
+
+    assert response.status_code == 409
+    assert error_code(response) == "ndr_not_available"
+    async with evaluator.sessions() as session:
+        stored = await session.scalar(
+            select(NdrCase.id).where(NdrCase.tms_ndr_id == "TSN0A0000002")
+        )
+    assert stored is None  # refused before anything is stored
+
+
+async def test_an_ndr_the_feed_stores_meanwhile_is_refused(evaluator: Evaluator) -> None:
+    # The worker's poll can store the same NDR between the check and the evaluator's ingest.
+    class FeedWinsTheRace(NdrIngestionService):
+        async def ingest(
+            self, ndrs: Sequence[TmsNdr], *, is_evaluation: bool = False
+        ) -> IngestResult:
+            await super().ingest(ndrs)  # the poll, first
+            return await super().ingest(ndrs, is_evaluation=is_evaluation)
+
+    settings = evaluator.settings
+    service = EvaluatorService(
+        evaluator.sessions,
+        ingestion=FeedWinsTheRace(evaluator.sessions, pii_hash_key=settings.pii_hash_key),
+        outreach=OutreachService(evaluator.sessions),
+        chat=CustomerChatService(
+            evaluator.sessions,
+            links=ChatLinkSigner(settings.secret_key),
+            link_ttl=timedelta(days=settings.chat_link_ttl_days),
+            rate_limit=ChatRateLimit(evaluator.redis, max_messages=1),
+        ),
+        conversations=evaluator.app.state.conversations,
+    )
+
+    with pytest.raises(NdrNotAvailableError):
+        await service.submit(TmsNdr.model_validate(fake.ndr()))
+
+    async with evaluator.sessions() as session:
+        query = select(NdrCase).where(NdrCase.tms_ndr_id == fake.SYNTHETIC_NDR_ID)
+        case = (await session.scalars(query)).one()
+    assert (case.is_evaluation, case.status.value) == (False, "pending")  # never contacted
+
+
+async def test_a_case_from_the_feed_cannot_be_read(evaluator: Evaluator) -> None:
+    feed = await evaluator.from_the_feed()
+
+    response = await evaluator.read(str(feed))
+
+    assert response.status_code == 404
+    assert error_code(response) == "case_not_found"
+
+
+async def test_a_case_from_the_feed_cannot_be_written_to(evaluator: Evaluator) -> None:
+    feed = await evaluator.from_the_feed()
+
+    response = await evaluator.say(str(feed), "STOP")
+
+    assert response.status_code == 404
+    assert error_code(response) == "case_not_found"
+    assert await evaluator.message_count(feed) == 1  # nothing stored
+    assert evaluator.tms.calls() == []
 
 
 # ---------- talking as the customer ----------

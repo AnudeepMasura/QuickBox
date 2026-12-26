@@ -16,7 +16,7 @@ means never message again; no promises the brand would have to honour) and from
 | `PII_HASH_KEY` | Rotating it orphans every stored phone hash: opted-out customers would be messaged again. |
 | Ops accounts and sessions | They open the dashboard: every conversation and case. |
 | Customer chat links | Each one reads and writes one conversation (the customer's name, what they typed, the bot's read-backs) until it expires. |
-| `EVAL_API_KEY` (only while evaluator endpoints are on) | It creates cases, writes as any customer whose case id it knows, causes real TMS writes and reads any case by id (Phase 10). |
+| `EVAL_API_KEY` (only while evaluator endpoints are on, never in production) | It creates evaluation cases, talks as their customers and causes TMS writes for their shipments (Phase 10). It reaches no other case. |
 
 ## Trust boundaries
 
@@ -88,7 +88,8 @@ flowchart LR
 | A production Next.js server starts without `APP_ENV`, and the desk cookie loses `secure` | The server refuses to start; HSTS on every page (Phase 13) | `config.test.ts`, `next-config.test.ts` |
 | A `%0A` in a URL forges a line in the console log | Control characters in log fields are escaped (deployed environments log JSON, which escapes them too) (Phase 13) | `test_logging.py` |
 | The API map is public in staging | `/docs` and `/openapi.json` are off in staging and production (Phase 13) | `test_api.py` |
-| Someone uses the evaluator routes | Off by default: with `ENABLE_EVAL_ENDPOINTS` false they do not exist (404, not in OpenAPI). On, the API refuses to start without `EVAL_API_KEY` of 32+ characters that is not a placeholder, `SECRET_KEY` or `PII_HASH_KEY`; every route needs it as a bearer token, compared in constant time on bytes (Phase 10) | `test_config.py`, `test_route_guards.py` |
+| Someone uses the evaluator routes | Off by default: with `ENABLE_EVAL_ENDPOINTS` false they do not exist (404, not in OpenAPI). On, the API refuses to start in production, or without `EVAL_API_KEY` of 32+ characters that is not a placeholder, `SECRET_KEY` or `PII_HASH_KEY`; every route needs it as a bearer token, compared in constant time on bytes (Phase 10) | `test_config.py`, `test_route_guards.py` |
+| The evaluator key reads a real customer's conversation or confirms writes on a real shipment (a guessed NDR id would have returned that case: found by the automated review of the first Phase 10 commit) | Cases the evaluator creates are marked (`is_evaluation`); an NDR whose NDR id or AWB belongs to a feed case is refused before anything is stored, and checked again after ingesting (the poll may store it meanwhile); every other case answers 404 to the key (Phase 10) | `test_evaluator_api.py`; Phase 10 live check against a real feed case |
 | The evaluator routes bypass a rule the customer chat keeps | They call the same services: ingestion (one case per NDR id), outreach (opt-out list at the send), `CustomerChatService.send` (message rules, rate limit, row lock), `ConversationService` (every write rule). Answers leave out the phone hash, the draft, desk notes and TMS payloads; paths carry case ids, not AWBs (Phase 10) | `test_evaluator_api.py` |
 
 ## Ops sign-in
@@ -126,7 +127,7 @@ Switching off and a new password end every session of that user at once.
 | Any desk user can open every conversation, and with "Copy chat link" the customer's own chat | Accepted: the desk must see every conversation (R-30). Since Phase 13 the link reaches the browser only for the holder, before any STOP (`chatLinkFor`), never as text; any desk user can still take over first. Needs the trust of a 40-person desk; per-team scoping is not asked for. |
 | An address with no sign at all, as a first message ("Lotus Park, Mysore") | Accepted residual risk: nothing marks it as an address, so it can reach the LLM. Every wording that names an address, a house number before a name, or a reply to our address question is withheld. |
 | Sign-out when the API does not answer | Accepted: the cookie is deleted, the session lives until it expires (12 hours) or the user is switched off. Blocking sign-out on a down API would be worse. |
-| The evaluator key reads any case by id, and test cases mix with real ones | Accepted for an evaluation run (Phase 10): case ids are random UUIDs and there is no list route. Run evaluations on their own database, turn the switch off afterwards and replace the key ([13-evaluator-api.md](13-evaluator-api.md)). |
+| Evaluator cases sit beside real ones on the ops desk and in the metrics | Accepted for an evaluation run (Phase 10): the key reaches only its own cases, and evaluations are refused in production. Give an evaluation its own database, turn the switch off afterwards and replace the key ([13-evaluator-api.md](13-evaluator-api.md)). |
 | The health answer names the environment and version | Accepted: no hostnames, keys or error text; the status page that shows them needs a session. |
 | STOP sends the TMS opt-out for this shipment only | Open: our own opt-out list blocks every message to that customer for every shipment; the TMS may still notify them about another one. |
 | Database pool under load (a message being answered holds a lock connection during LLM and TMS calls) | Done (Phase 14): advisory locks use their own engine (`create_lock_engine`, 5 + 15), each process answers at most `MAX_CONCURRENT_ANSWERS` (5) messages at once, and a load test (20 answers, 25 STOPs and 20 desk takeovers at once) passes with no timeout. Connection budget: [12-deployment.md](12-deployment.md). |
