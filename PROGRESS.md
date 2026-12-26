@@ -21,6 +21,7 @@ verified. Never record a result that was not observed.
 | 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them; a review of the commit then found the pincode cap resettable and pending write bodies kept by retention, both fixed. 26/26 and 10/10 mutants caught. CSP, Playwright, DB pool sizing open (done in Phase 14). **Retention period needs a human decision** |
 | 14 | Deployment and submission | **Done**: a separate lock engine and a cap on concurrent answers (a burst of 65 answers, STOPs and takeovers runs with no pool timeout); a Playwright suite in Chrome against the standalone server (9 tests: sign-in, desk, metrics per role, customer chat, headers, no console error); a Content-Security-Policy on every page (`'unsafe-inline'` needed, proven in the browser); a 10 s sign-in wait; demo data CLI; deployment runbook; README with results, demo script and limitations. **Docker and CI still never run** (no Docker here) |
 | 15 | Evaluator contract (final audit, 1 of 8) | **Done**: the challenge's exact contract (`POST /api/eval/conversations`, `.../{id}/messages`) replaces Phase 10's proposal; each evaluator's TMS key stored sealed and used for every read and write of their cases, never the feed's; 33 contract tests; live run with two fresh sandbox tenants at once. See below |
+| 16 | Discovery summary (final audit, 2 of 8) | **Done**: `docs/discovery.md` (two pages: stakeholders, today's manual workflow, problems, targets vs observed results, scope, risks, architecture trade-offs). Plus a Phase 15 security follow-up: made-up keys can no longer use up a known evaluator's starts. See below |
 
 ---
 
@@ -2174,4 +2175,54 @@ are confirmed.
   database (Phase 21 decides the deployment).
 - With the evaluator switch on, `/api/eval` must be reachable from outside, while the rest
   of the API stays behind the frontend: a Phase 21 deployment decision.
+- Not pushed (the user's approval is needed for a push).
+
+## Phase 16: Discovery summary (final audit, 2 of 8)
+
+### What changed
+
+- **`docs/discovery.md`** (about 1,060 words, two printed pages): stakeholders and users,
+  today's manual NDR workflow, business problems, success metrics, scope and non-scope,
+  risks and mitigations, architecture decisions and trade-offs. Built from the existing
+  discovery (docs 01, 02, 04) and measured results in this file; linked from the docs index
+  and the README.
+- **Targets kept apart from results.** Each target (contact ≤ 30 min, RTO 31 % → < 24 %,
+  re-attempt success > 70 %, median resolution < 2 h, cost ≤ ₹10) has its own
+  "achieved so far" cell with only what was observed:
+  - contact: met once live (120 s, Phase 4);
+  - RTO and re-attempt success: not measurable in a sandbox without delivery outcomes;
+  - median resolution: measured per case, but no representative figure yet;
+  - cost: unknown until a real Gemini run with prices (Phase 19).
+
+### Phase 15 follow-up: start budget (from an automated security review of the commit)
+
+- **Finding (valid):** every start, even one with a made-up key, spent one shared count
+  *before* the TMS checked the key. A flood of made-up keys could use up the 60 starts a
+  minute and lock the real evaluator out (429).
+- **Why not simply count after the check:** then made-up keys would turn the route into an
+  unmetered relay of 401 requests to the TMS.
+- **Fix:** a key the TMS accepted before (its fingerprint is in `eval_tenants`) has a start
+  budget of its own (`EvalTenants.known()`, `EvalTenantRepository.find()`); keys not checked
+  yet share the `unverified` count. Residual: a flood can still delay a new evaluator's
+  **first** start; a per-IP limit belongs in the reverse proxy (docs 13 and 08).
+- **Test-first:** `test_a_key_is_known_only_once_registered`,
+  `test_a_known_evaluator_has_a_start_budget_of_their_own` and
+  `test_refused_keys_cannot_use_up_a_known_evaluators_starts` failed first (no `known`;
+  `[200, 429, 429]`; the lockout reproduced: 429 for the real evaluator). The old
+  `test_starts_are_rate_limited` (one key twice → 429) no longer holds by design; it is
+  replaced by `test_new_keys_share_one_start_budget` (passes before and after: kept
+  behaviour) and the per-tenant test above.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Links | every relative link in `docs/discovery.md`, `docs/README.md` and `README.md` resolves |
+| Evaluator and tenant tests | `test_evaluator_api.py` + `test_eval_tenants.py`: **42 passed** (35 + 7); with route guards and config: 112 passed |
+| Lint | `ruff check`, `ruff format --check`: clean |
+| Backend suite | `uv run pytest`: **1784 passed, 4 skipped** (opt-in live), 0 failed (the known timing test passed this run) |
+| Secrets | `check-sensitive-files.sh` OK; the staged diff scanned against the pilot pack (0 private values) and `.env` values (only non-secret names: localhost URL, database name) |
+
+### Open
+
 - Not pushed (the user's approval is needed for a push).

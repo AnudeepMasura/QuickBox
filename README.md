@@ -6,10 +6,11 @@ fixes it (reschedule, address correction, prepaid conversion, return-to-origin, 
 or hand-off to a human) and updates the Transport Management System (TMS). An
 operations dashboard lets staff watch and take over.
 
-> **Status:** phases 0–15 are done; phases 16–22 (the final completion and compliance
+> **Status:** phases 0–16 are done; phases 17–22 (the final completion and compliance
 > audit) are in progress. The evaluator API follows the challenge's contract exactly
 > (`POST /api/eval/conversations`, `POST /api/eval/conversations/{id}/messages`; off by
 > default, [docs/13-evaluator-api.md](docs/13-evaluator-api.md)). See [PROGRESS.md](PROGRESS.md).
+> Discovery (stakeholders, targets vs observed results, scope, risks): [docs/discovery.md](docs/discovery.md).
 > Architecture, data model and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md). Conventions and rules:
 > [CLAUDE.md](CLAUDE.md). Deploying: [docs/12-deployment.md](docs/12-deployment.md).
 
@@ -200,7 +201,7 @@ Documented in [`.env.example`](.env.example) (root) and
 | `CHAT_MAX_MESSAGES_PER_MINUTE` | no (`8`) | Customer messages per conversation per minute; more get a 429 |
 | `PERSONAL_DATA_RETENTION_DAYS` | no (`90`) | Worker: how long after a case closes its name, remark and message text are kept. 90 is our default, not a stated requirement: set the brand's policy |
 | `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes the evaluator API (the challenge's contract, [docs/13](docs/13-evaluator-api.md)): public routes, the evaluator's own TMS sandbox key is the credential. Keep false outside an evaluation run; refused in production; needs `TMS_API_KEY` |
-| `EVAL_MAX_MESSAGES_PER_MINUTE` / `EVAL_MAX_STARTS_PER_MINUTE` | no (`30` / `60`) | Evaluator messages per conversation, and conversation starts across all evaluators, per minute; more get a 429 |
+| `EVAL_MAX_MESSAGES_PER_MINUTE` / `EVAL_MAX_STARTS_PER_MINUTE` | no (`30` / `60`) | Evaluator messages per conversation, and conversation starts per evaluator (new keys share one count), per minute; more get a 429 |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
 | `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |
 

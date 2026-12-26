@@ -36,7 +36,7 @@ curl -s -X POST "$API/<conversation_id>/messages" -H "Content-Type: application/
 | `ENABLE_EVAL_ENDPOINTS` | `true` (default `false`). Off: the routes do not exist (404, not in OpenAPI) |
 | `TMS_API_KEY` | Required (the API answers messages itself). Evaluator cases never use it |
 | `EVAL_MAX_MESSAGES_PER_MINUTE` | Per conversation, default 30 |
-| `EVAL_MAX_STARTS_PER_MINUTE` | Across all evaluators, default 60 |
+| `EVAL_MAX_STARTS_PER_MINUTE` | Default 60. Per evaluator once the TMS has accepted their key; keys not accepted yet share one count, so made-up keys cannot use up a known evaluator's starts |
 | `SECRET_KEY` | Seals stored evaluator keys (below). Changing it makes them unreadable |
 
 The API refuses to start with the switch on and `APP_ENV=production`: run evaluations as
@@ -147,7 +147,7 @@ stays pending.
 
 | What | Where |
 |---|---|
-| The exact contract (fields, `200`, opener, answers only), writes before the confirmation, two tenants at once, the same AWB in two tenants, a lost write answer retried with the same key, a pending write finished once and never booked twice, a retried start, a restart after close, all four languages end to end, STOP, a tenant's opt-out, the desk holding the conversation, two messages at once, every refusal, rate limits, the key in no log, answer or row, routes absent when off | `backend/tests/integration/test_evaluator_api.py` (33 tests; real Postgres and Redis, fake TMS per tenant, fake LLM) |
+| The exact contract (fields, `200`, opener, answers only), writes before the confirmation, two tenants at once, the same AWB in two tenants, a lost write answer retried with the same key, a pending write finished once and never booked twice, a retried start, a restart after close, all four languages end to end, STOP, a tenant's opt-out, the desk holding the conversation, two messages at once, every refusal, rate limits (made-up keys cannot lock out a known evaluator), the key in no log, answer or row, routes absent when off | `backend/tests/integration/test_evaluator_api.py` (35 tests; real Postgres and Redis, fake TMS per tenant, fake LLM) |
 | Sealing, fingerprints, rotation | `backend/tests/test_tenant_keys.py`, `backend/tests/integration/test_eval_tenants.py` |
 | `find_ndr`, a key per request, the keyless pool, a bucket per key | `backend/tests/test_tms_client.py` |
 | Writes and pincode checks with the tenant's key, never the feed's | `backend/tests/integration/test_tms_writes.py`, `test_conversation_service.py` |
@@ -171,4 +171,6 @@ tenant A's AWB with tenant B's key `404`, a made-up conversation `404`. One rand
 - A start for a shipment with an open conversation returns that conversation, not a new one.
 - Stored keys stay (sealed) until the evaluation database is dropped.
 - Anyone can mint a free sandbox key, so anyone can start conversations while the switch is
-  on: capped by `EVAL_MAX_STARTS_PER_MINUTE`, and the cases land in this database.
+  on: capped by `EVAL_MAX_STARTS_PER_MINUTE`, and the cases land in this database. A flood
+  of made-up keys can delay an evaluator's **first** start (they share the unverified count),
+  never a later one; a per-IP limit belongs in the reverse proxy.

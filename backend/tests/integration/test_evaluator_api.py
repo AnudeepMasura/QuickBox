@@ -44,7 +44,11 @@ from app.repositories.suppressions import SuppressionRepository
 from app.security.pii import evaluation_phone_domain, hash_phone
 from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
-from app.services.evaluator import EVAL_MESSAGES_KEY_PREFIX, EVAL_STARTS_KEY_PREFIX
+from app.services.evaluator import (
+    EVAL_MESSAGES_KEY_PREFIX,
+    EVAL_STARTS_KEY_PREFIX,
+    UNVERIFIED_STARTS_SUBJECT,
+)
 from app.services.ndr_ingestion import NdrIngestionService
 from app.services.outreach import OutreachService
 from app.services.tms_writes import TmsWriteService
@@ -693,18 +697,57 @@ async def test_messages_are_rate_limited_per_conversation(evaluator: Evaluator) 
     assert int(third.headers["Retry-After"]) >= 1
 
 
-async def test_starts_are_rate_limited(evaluator: Evaluator) -> None:
-    await evaluator.redis.delete(ChatRateLimit.key_for("all", prefix=EVAL_STARTS_KEY_PREFIX))
-    evaluator.app.state.settings = evaluator.settings.model_copy(
-        update={"eval_max_starts_per_minute": 1}
+async def _forget_unverified_starts(e: Evaluator) -> None:
+    await e.redis.delete(
+        ChatRateLimit.key_for(UNVERIFIED_STARTS_SUBJECT, prefix=EVAL_STARTS_KEY_PREFIX)
     )
-    key, _ = evaluator.tenant()
-    assert (await evaluator.start(key)).status_code == 200
 
-    response = await evaluator.start(key)
 
-    assert response.status_code == 429
-    await evaluator.redis.delete(ChatRateLimit.key_for("all", prefix=EVAL_STARTS_KEY_PREFIX))
+@pytest.fixture
+async def few_starts(evaluator: Evaluator) -> AsyncIterator[Evaluator]:
+    """Two starts a minute, from a clean count for keys the TMS has not accepted yet."""
+    await _forget_unverified_starts(evaluator)
+    evaluator.app.state.settings = evaluator.settings.model_copy(
+        update={"eval_max_starts_per_minute": 2}
+    )
+    yield evaluator
+    await _forget_unverified_starts(evaluator)
+
+
+async def test_new_keys_share_one_start_budget(few_starts: Evaluator) -> None:
+    first, _ = few_starts.tenant()
+    second, _ = few_starts.tenant()
+    third, third_tms = few_starts.tenant()
+
+    statuses = [(await few_starts.start(key)).status_code for key in (first, second, third)]
+
+    assert statuses == [200, 200, 429]
+    assert third_tms.requests == []  # refused before the TMS is asked
+
+
+async def test_a_known_evaluator_has_a_start_budget_of_their_own(few_starts: Evaluator) -> None:
+    key, tms = few_starts.tenant()
+    assert (await few_starts.start(key)).status_code == 200  # a new key: the shared count
+    tms.script.extend([ok(fake.ndr_page([fake.ndr()])), ok(fake.ndr_page([fake.ndr()]))])
+
+    statuses = [(await few_starts.start(key)).status_code for _ in range(3)]
+
+    assert statuses == [200, 200, 429]
+
+
+async def test_refused_keys_cannot_use_up_a_known_evaluators_starts(few_starts: Evaluator) -> None:
+    key, tms = few_starts.tenant()
+    assert (await few_starts.start(key)).status_code == 200
+    refused = [
+        (await few_starts.start(SecretStr(f"not-a-sandbox-key-{n:010d}"))).status_code
+        for n in range(3)
+    ]
+    tms.script.append(ok(fake.ndr_page([fake.ndr()])))
+
+    response = await few_starts.start(key)
+
+    assert refused == [401, 429, 429]
+    assert response.status_code == 200
 
 
 # ---------- secrets ----------

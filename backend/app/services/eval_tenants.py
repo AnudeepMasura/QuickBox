@@ -44,6 +44,11 @@ class EvalTenants:
         """A client for a key not registered yet: check it works before storing it."""
         return self._pool.client(api_key)
 
+    async def known(self, api_key: SecretStr) -> uuid.UUID | None:
+        """The tenant of a key the TMS accepted before, or None for a key never registered."""
+        async with self._sessions() as session:
+            return await EvalTenantRepository(session).find(self._cipher.fingerprint(api_key))
+
     async def register(self, api_key: SecretStr) -> uuid.UUID:
         async with self._sessions.begin() as session:
             return await EvalTenantRepository(session).add_if_new(

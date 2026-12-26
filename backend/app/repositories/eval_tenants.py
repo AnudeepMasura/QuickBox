@@ -33,6 +33,10 @@ class EvalTenantRepository:
         existing = select(EvalTenant.id).where(EvalTenant.key_fingerprint == fingerprint)
         return (await self._session.execute(existing)).scalar_one()
 
+    async def find(self, fingerprint: str) -> uuid.UUID | None:
+        query = select(EvalTenant.id).where(EvalTenant.key_fingerprint == fingerprint)
+        return (await self._session.execute(query)).scalar_one_or_none()
+
     async def sealed_key(self, tenant_id: uuid.UUID) -> bytes | None:
         query = select(EvalTenant.key_ciphertext).where(EvalTenant.id == tenant_id)
         return (await self._session.execute(query)).scalar_one_or_none()

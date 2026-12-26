@@ -53,6 +53,19 @@ async def test_a_registered_key_is_stored_only_sealed(
     assert key.get_secret_value() not in row.key_fingerprint
 
 
+async def test_a_key_is_known_only_once_registered(
+    db_sessions: Sessions, redis: Redis, live_settings: Settings
+) -> None:
+    key = new_tenant_key()
+    tenants = tenants_for(db_sessions, redis, live_settings, FakeTms())
+    assert await tenants.known(key) is None
+
+    tenant_id = await tenants.register(key)
+
+    assert await tenants.known(key) == tenant_id
+    assert await tenants.known(new_tenant_key()) is None
+
+
 async def test_the_same_key_is_the_same_tenant(
     db_sessions: Sessions, redis: Redis, live_settings: Settings
 ) -> None:

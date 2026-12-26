@@ -5,6 +5,7 @@ Long-lived project documentation. Phase status and decisions live in
 
 | Doc | Contents |
 |---|---|
+| [discovery.md](discovery.md) | Two-page discovery summary: stakeholders, today's manual workflow, problems, targets vs observed results, scope, risks, architecture trade-offs |
 | [01-requirements.md](01-requirements.md) | Requirements catalogue (R-xx, N-xx) with source citations and success metrics |
 | [02-pilot-data.md](02-pilot-data.md) | Pilot dataset profile: schemas, distributions, gold-label semantics (aggregates only, no PII) |
 | [03-tms-api.md](03-tms-api.md) | TMS sandbox API: documented vs observed vs unverified, verbatim docs, design consequences |

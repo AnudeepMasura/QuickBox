@@ -39,7 +39,7 @@ from app.services.outreach import OutreachService
 
 EVAL_MESSAGES_KEY_PREFIX = "rf:eval-messages:"
 EVAL_STARTS_KEY_PREFIX = "rf:eval-starts:"
-STARTS_SUBJECT = "all"  # one count for every evaluator
+UNVERIFIED_STARTS_SUBJECT = "unverified"  # keys the TMS has not accepted yet
 TURN_LOCK_PREFIX = "rf:eval-turn:"
 # A turn holds the lock while the bot answers: an LLM call plus TMS calls that may wait
 # for rate-limit slots and retries. Long enough for that, short enough that a crashed
@@ -121,7 +121,13 @@ class EvaluatorService:
         NdrNotAcceptedError, CustomerOptedOutError, and the TMS client's
         TmsTransientError / TmsProtocolError.
         """
-        retry_after = await self._starts.reserve(STARTS_SUBJECT)
+        # A key the TMS accepted before has a start budget of its own; keys nobody has
+        # checked yet share one. So made-up keys can neither use up a known evaluator's
+        # starts nor turn this route into an unmetered relay of TMS requests.
+        known = await self._tenants.known(api_key)
+        retry_after = await self._starts.reserve(
+            known if known is not None else UNVERIFIED_STARTS_SUBJECT
+        )
         if retry_after is not None:
             raise ChatRateLimitedError(retry_after)
         try:
