@@ -12,9 +12,11 @@ import {
   formatSince,
   paymentLabel,
   signInMessage,
+  timelineText,
 } from "@/lib/ops/display";
 import { DESK_CONFLICTS } from "@/lib/ops/backend";
 import { DETAIL } from "@/lib/ops/fixtures";
+import { CASE_EVENT_KINDS, type TimelineEvent } from "@/lib/ops/types";
 
 describe("deskState", () => {
   const me = "asha";
@@ -165,5 +167,75 @@ describe("paymentLabel", () => {
     ["PREPAID", 0, "PREPAID"],
   ])("shows %s with %d as %s", (mode, amount, shown) => {
     expect(paymentLabel(mode, amount)).toBe(shown);
+  });
+});
+
+describe("timelineText", () => {
+  const at = "2026-12-24T04:31:00Z";
+  const event = (kind: TimelineEvent["kind"], detail: TimelineEvent["detail"] = {}, actor: string | null = null) =>
+    ({ kind, occurred_at: at, actor, detail }) satisfies TimelineEvent;
+
+  it.each(CASE_EVENT_KINDS)("names %s in plain words", (kind) => {
+    expect(timelineText(event(kind)).title).not.toBe("");
+  });
+
+  it.each([
+    [event("ndr_received"), "NDR received from the TMS", null],
+    [event("contacted"), "First message sent to the customer", null],
+    [
+      event("intent_understood", { intent: "reschedule", source: "rules" }),
+      "Understood: wants a new delivery day",
+      "Read by the rules",
+    ],
+    [
+      event("intent_understood", { intent: "address_change", source: "withheld" }),
+      "Understood: wants to change the address",
+      "Read locally: the message holds an address, so it never went to the AI model",
+    ],
+    [event("details_collected", { action: "reattempt", parts: ["date", "slot"] }), "Collected: day, time slot", null],
+    [event("pincode_checked", { pincode_result: "invalid" }), "Pincode checked", "Not a valid pincode"],
+    [event("confirmation_requested", { action: "address_update" }), "Read back: address change", "Waiting for a yes"],
+    [event("confirmed", { action: "reattempt" }), "Customer said yes: re-attempt", null],
+    [event("tms_write_sent", { action: "reattempt", attempt: 2 }), "Sent to the TMS: re-attempt", "Attempt 2"],
+    [
+      event("tms_write_failed_temporarily", { action: "reattempt", http_status: 503, error_code: "TRANSIENT" }),
+      "The TMS did not answer: re-attempt",
+      "HTTP 503. To be sent again with the same key, so the TMS applies it only once",
+    ],
+    [
+      event("tms_write_failed", { action: "reattempt", error_code: "GUARD_ALREADY_SCHEDULED" }),
+      "TMS update not done: re-attempt",
+      "A re-attempt was already booked",
+    ],
+    [
+      event("tms_write_failed", { action: "address_update", http_status: 422, error_code: "BAD_PINCODE" }),
+      "TMS update not done: address change",
+      "The TMS answered HTTP 422 (BAD_PINCODE)",
+    ],
+    [
+      event("tms_write_succeeded", { action: "reattempt", verified: true }),
+      "TMS updated: re-attempt",
+      "The TMS answer shows the change",
+    ],
+    [
+      event("tms_write_succeeded", { action: "address_update", verified: false }),
+      "TMS updated: address change",
+      "The TMS answer does not show the change: check it in the TMS",
+    ],
+    [event("escalated", { reason: "no_reply" }), "Handed to the desk", "No reply after the reminder"],
+    [event("taken_over", {}, "asha"), "Taken over by asha", null],
+    [event("opted_out"), "Customer said STOP", "Never messaged again"],
+    [event("resolved", { outcome: "closed_by_desk" }, "asha"), "Closed by the desk", "Case closed by asha"],
+    [event("resolved", { outcome: "reattempt_booked" }), "Re-attempt booked", "Case closed"],
+    [event("resolved"), "Case closed", null],
+    [event("taken_over"), "Taken over by the desk", null],
+    [
+      event("tms_write_failed", { action: "reattempt", error_code: "PROTOCOL_ERROR" }),
+      "TMS update not done: re-attempt",
+      "The TMS answer could not be read: check the shipment in the TMS",
+    ],
+    [event("tms_write_failed", { action: "rto", error_code: "SOMETHING_NEW" }), "TMS update not done: return to seller", "Refused (SOMETHING_NEW)"],
+  ])("describes %j", (value, title, detail) => {
+    expect(timelineText(value)).toEqual({ title, detail });
   });
 });

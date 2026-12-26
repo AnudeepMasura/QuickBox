@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.cli.demo_data import DEMO_CASES, DEMO_NDR_PREFIX, create_demo, remove_demo
-from app.models import Conversation, Message, NdrCase, TmsAction
+from app.models import CaseEvent, Conversation, Message, NdrCase, TmsAction
 from app.models.enums import CaseStatus, MessageSender, TmsActionStatus, TmsActionType
 from app.models.suppression import Suppression
 from app.repositories.cases import CaseRepository
@@ -110,6 +110,8 @@ async def test_remove_takes_the_demo_cases_with_everything_on_them_and_nothing_e
         assert case is not None
         await SuppressionRepository(session).add(case.customer_phone_hash, source_case_id=first)
 
+    events_of_other = await count(db_sessions, CaseEvent, CaseEvent.case_id == other)
+
     removed = await remove_demo(db_sessions)
 
     assert removed == len(DEMO_CASES)
@@ -118,3 +120,5 @@ async def test_remove_takes_the_demo_cases_with_everything_on_them_and_nothing_e
     assert await count(db_sessions, TmsAction) == 0
     assert await count(db_sessions, Suppression) == 0
     assert await count(db_sessions, NdrCase, NdrCase.id == other) == 1
+    assert await count(db_sessions, CaseEvent, CaseEvent.case_id != other) == 0
+    assert await count(db_sessions, CaseEvent, CaseEvent.case_id == other) == events_of_other > 0

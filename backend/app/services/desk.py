@@ -22,8 +22,15 @@ from sqlalchemy.orm import aliased
 
 from app.core.locks import LockNamespace, advisory_lock
 from app.models import Conversation, Message, NdrCase, OpsUser
-from app.models.enums import CaseOutcome, CaseStatus, ConversationHandler, MessageSender
+from app.models.enums import (
+    CaseEventKind,
+    CaseOutcome,
+    CaseStatus,
+    ConversationHandler,
+    MessageSender,
+)
 from app.nlu.opt_out import is_opt_out
+from app.repositories.case_events import CaseEventRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
@@ -32,6 +39,7 @@ from app.schemas.ops import (
     ConversationPage,
     ConversationSummary,
     ConversationView,
+    DeskFilters,
     DeskMessageOut,
     PageCursor,
     ViewCounts,
@@ -40,8 +48,13 @@ from app.security.chat_links import ChatLinkSigner, chat_link_url
 from app.services.ops_auth import OpsIdentity
 
 DEFAULT_PAGE_SIZE = 50
+# Brands offered as a filter: a handful in the pilot; the cap bounds a bad feed.
+MAX_BRANDS = 200
+_NO_FILTERS = DeskFilters()
 # The latest messages of one conversation; a delivery chat rarely has more.
 DEFAULT_MESSAGE_LIMIT = 200
+# A long case has a few dozen events; the cap keeps a runaway one from flooding the page.
+TIMELINE_LIMIT = 200
 # Notes on desk actions (sender "system", with the person as author): desk only.
 NOTE_TAKEN_OVER = "Took over the conversation."
 NOTE_TAKEN_FROM = "Took over from {previous}."
@@ -97,11 +110,13 @@ class DeskService:
         view: ConversationView,
         user_id: uuid.UUID,
         awb: str | None = None,
+        filters: DeskFilters = _NO_FILTERS,
         cursor: PageCursor | None = None,
         limit: int = DEFAULT_PAGE_SIZE,
     ) -> ConversationPage:
-        """Latest activity first. `awb` narrows it to one shipment's conversations."""
-        query = _listing().where(_in_view(view, user_id))
+        """Latest activity first. `awb` narrows it to one shipment's conversations;
+        `filters` narrow the list and its tab counts alike."""
+        query = _listing().where(_in_view(view, user_id), *_matching(filters))
         if awb is not None:
             query = query.where(NdrCase.awb == awb)
         if cursor is not None:
@@ -113,7 +128,7 @@ class DeskService:
         query = query.order_by(Conversation.last_message_at.desc(), Conversation.id.desc())
         async with self._sessions() as session:
             rows = (await session.execute(query.limit(limit + 1))).all()
-            counts = await _counts(session, user_id)
+            counts = await _counts(session, user_id, filters)
         items = [ConversationSummary(**_summary(*row)) for row in rows[:limit]]
         next_cursor = None
         if len(rows) > limit:
@@ -122,6 +137,18 @@ class DeskService:
                 last_message_at=last.last_message_at, conversation_id=last.conversation_id
             ).encode()
         return ConversationPage(items=items, next_cursor=next_cursor, counts=counts)
+
+    async def brands(self) -> list[str]:
+        """Every brand with a conversation, for the brand filter."""
+        query = (
+            select(NdrCase.brand)
+            .join(Conversation, Conversation.case_id == NdrCase.id)
+            .distinct()
+            .order_by(NdrCase.brand)
+            .limit(MAX_BRANDS)
+        )
+        async with self._sessions() as session:
+            return list((await session.scalars(query)).all())
 
     async def detail(self, conversation_id: uuid.UUID) -> ConversationDetail:
         async with self._sessions() as session:
@@ -133,6 +160,7 @@ class DeskService:
             conversation, case, desk_user = row
             opted_out = await SuppressionRepository(session).is_suppressed(case.customer_phone_hash)
             messages = await self._messages(session, conversation_id)
+            timeline = await CaseEventRepository(session).for_case(case.id, limit=TIMELINE_LIMIT)
         token = self._links.token_for(conversation_id)
         return ConversationDetail(
             **_summary(conversation, case, desk_user),
@@ -146,6 +174,7 @@ class DeskService:
             chat_url=chat_link_url(self._frontend_url, token),
             chat_link_expires_at=conversation.created_at + self._link_ttl,
             messages=messages,
+            timeline=timeline,
         )
 
     async def _messages(
@@ -191,6 +220,9 @@ class DeskService:
                     body=NOTE_PICKED_UP,
                     author_id=user.id,
                 )
+                await CaseEventRepository(session).add(
+                    case.id, CaseEventKind.TAKEN_OVER, actor_id=user.id
+                )
                 return
             if conversation.desk_user_id == user.id:
                 return
@@ -205,6 +237,9 @@ class DeskService:
             case.status = CaseStatus.HANDED_OFF
             await ConversationRepository(session).add_message(
                 conversation.id, sender=MessageSender.SYSTEM, body=note, author_id=user.id
+            )
+            await CaseEventRepository(session).add(
+                case.id, CaseEventKind.TAKEN_OVER, actor_id=user.id
             )
 
     async def reply(self, conversation_id: uuid.UUID, user: OpsIdentity, text: str) -> None:
@@ -231,7 +266,9 @@ class DeskService:
         async with self._holding(conversation_id), self._sessions.begin() as session:
             conversation, case = await _locked(session, conversation_id)
             _check_holder(conversation, case, user)
-            await CaseRepository(session).close(case.id, CaseOutcome.CLOSED_BY_DESK)
+            await CaseRepository(session).close(
+                case.id, CaseOutcome.CLOSED_BY_DESK, actor_id=user.id
+            )
             await ConversationRepository(session).add_message(
                 conversation.id, sender=MessageSender.SYSTEM, body=NOTE_CLOSED, author_id=user.id
             )
@@ -287,13 +324,30 @@ def _in_view(view: ConversationView, user_id: uuid.UUID) -> ColumnElement[bool]:
             assert_never(view)
 
 
-async def _counts(session: AsyncSession, user_id: uuid.UUID) -> ViewCounts:
-    query = select(
-        *(
-            func.count().filter(_in_view(view, user_id)).label(view.value)
-            for view in ConversationView
+def _matching(filters: DeskFilters) -> list[ColumnElement[bool]]:
+    conditions: list[ColumnElement[bool]] = []
+    if filters.brand is not None:
+        conditions.append(NdrCase.brand == filters.brand)
+    if filters.reason_code is not None:
+        conditions.append(NdrCase.reason_code == filters.reason_code)
+    if filters.language is not None:
+        conditions.append(Conversation.language == filters.language)
+    if filters.case_status is not None:
+        conditions.append(NdrCase.status == filters.case_status)
+    return conditions
+
+
+async def _counts(session: AsyncSession, user_id: uuid.UUID, filters: DeskFilters) -> ViewCounts:
+    query = (
+        select(
+            *(
+                func.count().filter(_in_view(view, user_id)).label(view.value)
+                for view in ConversationView
+            )
         )
-    ).join_from(Conversation, NdrCase, NdrCase.id == Conversation.case_id)
+        .join_from(Conversation, NdrCase, NdrCase.id == Conversation.case_id)
+        .where(*_matching(filters))
+    )
     return ViewCounts.model_validate(dict((await session.execute(query)).one()._mapping))
 
 

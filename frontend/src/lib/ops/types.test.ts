@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  isBrandList,
   isConversationDetail,
   isConversationId,
   isConversationPage,
@@ -82,5 +83,54 @@ describe("isOpsMetrics", () => {
     ["a negative median", { ...METRICS, median_minutes_to_rescue: -4 }],
   ])("refuses %s", (_, value) => {
     expect(isOpsMetrics(value)).toBe(false);
+  });
+});
+
+describe("the timeline (Phase 17)", () => {
+  const event = DETAIL.timeline[2];
+
+  it("accepts a conversation with its timeline", () => {
+    expect(isConversationDetail(DETAIL)).toBe(true);
+  });
+
+  it.each([
+    ["no timeline", { ...DETAIL, timeline: undefined }],
+    ["an unknown kind", { ...DETAIL, timeline: [{ ...event, kind: "teleported" }] }],
+    ["a bad time", { ...DETAIL, timeline: [{ ...event, occurred_at: "later" }] }],
+    ["a numeric actor", { ...DETAIL, timeline: [{ ...event, actor: 7 }] }],
+    ["an unknown intent", { ...DETAIL, timeline: [{ ...event, detail: { intent: "gossip" } }] }],
+    ["an attempt as text", { ...DETAIL, timeline: [{ ...event, detail: { attempt: "2" } }] }],
+    ["an unknown part", { ...DETAIL, timeline: [{ ...event, detail: { parts: ["mood"] } }] }],
+    ["free text as an error code", { ...DETAIL, timeline: [{ ...event, detail: { error_code: "pin 1 bad" } }] }],
+  ])("refuses %s", (_, value) => {
+    expect(isConversationDetail(value)).toBe(false);
+  });
+});
+
+describe("the funnel numbers (Phase 17)", () => {
+  it("accepts the numbers with their rates and times", () => {
+    expect(isOpsMetrics(METRICS)).toBe(true);
+    expect(isOpsMetrics({ ...METRICS, rescued_share_of_contacted: null, median_minutes_to_resolve: null })).toBe(
+      true,
+    );
+  });
+
+  it.each([
+    ["no contacted count", { ...METRICS, contacted: undefined }],
+    ["a rate above one", { ...METRICS, rescued_share_of_cases: 1.5 }],
+    ["a negative time", { ...METRICS, median_minutes_to_first_contact: -1 }],
+    ["an escalated count as text", { ...METRICS, escalated: "2" }],
+  ])("refuses %s", (_, value) => {
+    expect(isOpsMetrics(value)).toBe(false);
+  });
+});
+
+describe("isBrandList", () => {
+  it("accepts names", () => {
+    expect(isBrandList({ brands: ["Alpha", "Beta"] })).toBe(true);
+  });
+
+  it.each([null, {}, { brands: "Alpha" }, { brands: [1] }])("refuses %j", (value) => {
+    expect(isBrandList(value)).toBe(false);
   });
 });

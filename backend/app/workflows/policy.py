@@ -32,7 +32,7 @@ from app.integrations.tms.schemas import (
     RtoRequest,
     TmsWriteRequest,
 )
-from app.models.enums import CaseOutcome, ConversationStage, TmsActionType
+from app.models.enums import CaseOutcome, ConversationStage, EscalationReason, TmsActionType
 from app.nlu.address import AddressParse
 from app.workflows.replies import Reply
 from app.workflows.state import ConversationState, Draft
@@ -109,7 +109,8 @@ class Decision:
     check_pincode: str | None = field(default=None, repr=False)
     write: TmsWriteRequest | None = None
     close: CaseOutcome | None = None
-    hand_off: bool = False
+    # Set: the conversation goes to the ops desk, for this reason.
+    escalation: EscalationReason | None = None
     suppress: bool = False
     note: str | None = None
     # The change the replies talk about, when the next state no longer holds it.
@@ -121,6 +122,10 @@ class Decision:
         # dropped never comes with one. STOP's own write always goes out (R-20).
         if self.write is not None and self.replies and not self.suppress:
             raise ValueError("a decision that writes sends no reply, except for STOP")
+
+    @property
+    def hand_off(self) -> bool:
+        return self.escalation is not None
 
     @property
     def topic(self) -> Draft:
@@ -166,7 +171,7 @@ def decide(
             close=CaseOutcome.ENDED_POLITELY,
         )
     if intent is Intent.WANTS_HUMAN:
-        return _hand_off(state, NOTE_ASKED_FOR_A_PERSON)
+        return _hand_off(state, NOTE_ASKED_FOR_A_PERSON, EscalationReason.ASKED_FOR_A_PERSON)
     if intent is Intent.ASKS_DISCOUNT_OR_REFUND:
         # Back to the start: a "yes" now must not confirm what was read back before.
         return Decision(_reset(state, Stage.OPEN), replies=(Reply.NO_PROMISE,))
@@ -217,7 +222,7 @@ def after_pincode_check(state: ConversationState, result: PincodeResult) -> Deci
         return Decision(_with(state, stage=Stage.CONFIRMING), replies=(Reply.CONFIRM_ADDRESS,))
     if state.pincode_checks >= MAX_PINCODE_CHECKS:
         # Asking for another pincode would promise a check the bot may not make.
-        return _hand_off(state, NOTE_PINCODE_CHECKS_USED)
+        return _hand_off(state, NOTE_PINCODE_CHECKS_USED, EscalationReason.PINCODE_CHECKS_USED)
     replies = {
         PincodeResult.INVALID: Reply.PINCODE_INVALID,
         PincodeResult.NOT_SERVICEABLE: Reply.PINCODE_NOT_SERVICEABLE,
@@ -249,7 +254,7 @@ def after_write(
         return Decision(_reset(state, Stage.DONE), replies=(reply,), close=outcome, about=draft)
     if result is WriteResult.PENDING:
         if _gave_up(draft, now):
-            return _hand_off(state, NOTE_WRITE_STUCK)
+            return _hand_off(state, NOTE_WRITE_STUCK, EscalationReason.WRITE_STUCK)
         return Decision(state, replies=(Reply.PROCESSING,) if first else ())
     if result is WriteResult.DATE_GONE:
         collecting = Draft(action=TmsActionType.REATTEMPT, slot=draft.slot)
@@ -257,7 +262,11 @@ def after_write(
             _with(state, stage=Stage.COLLECTING_SCHEDULE, draft=collecting),
             replies=(Reply.DAY_NOT_AVAILABLE,),
         )
-    return _hand_off(state, NOTE_WRITE_REFUSED.format(code=error_code or "no code"))
+    return _hand_off(
+        state,
+        NOTE_WRITE_REFUSED.format(code=error_code or "no code"),
+        EscalationReason.WRITE_REFUSED,
+    )
 
 
 def write_request(draft: Draft) -> TmsWriteRequest:
@@ -395,7 +404,7 @@ def _address(state: ConversationState, parse: AddressParse | None, *, previous: 
     if draft.pincode is None:
         return Decision(collecting, replies=(Reply.ASK_PINCODE,))
     if state.pincode_checks >= MAX_PINCODE_CHECKS:
-        return _hand_off(state, NOTE_PINCODE_CHECKS_USED)
+        return _hand_off(state, NOTE_PINCODE_CHECKS_USED, EscalationReason.PINCODE_CHECKS_USED)
     # Counted before the TMS is asked: every check spends the budget, whatever it answers.
     counted = _with(collecting, pincode_checks=state.pincode_checks + 1)
     return Decision(counted, check_pincode=draft.pincode)
@@ -403,7 +412,7 @@ def _address(state: ConversationState, parse: AddressParse | None, *, previous: 
 
 def _unclear(state: ConversationState, *, previous: int) -> Decision:
     if previous >= 1:
-        return _hand_off(state, NOTE_UNCLEAR)
+        return _hand_off(state, NOTE_UNCLEAR, EscalationReason.NOT_UNDERSTOOD)
     return Decision(
         _with(state, unclear_count=previous + 1),
         replies=(Reply.CLARIFY, *_pending_question(state)),
@@ -424,8 +433,10 @@ def _pending_question(state: ConversationState) -> tuple[Reply, ...]:
     return (Reply.ASK_NEXT,)
 
 
-def _hand_off(state: ConversationState, note: str) -> Decision:
-    return Decision(_reset(state, Stage.DONE), replies=(Reply.HAND_OFF,), hand_off=True, note=note)
+def _hand_off(state: ConversationState, note: str, reason: EscalationReason) -> Decision:
+    return Decision(
+        _reset(state, Stage.DONE), replies=(Reply.HAND_OFF,), escalation=reason, note=note
+    )
 
 
 def _gave_up(draft: Draft, now: datetime) -> bool:

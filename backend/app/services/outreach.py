@@ -16,7 +16,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import NdrCase
-from app.models.enums import CaseOutcome, CaseStatus
+from app.models.enums import CaseEventKind, CaseOutcome, CaseStatus
+from app.repositories.case_events import CaseEventRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
@@ -98,10 +99,12 @@ class OutreachService:
             conversation = await ConversationRepository(session).open(case.id, language=language)
             # Before the send: a blocked opener hands the case to the desk, and that sticks.
             case.status = CaseStatus.IN_PROGRESS
-            await send_bot_message(
+            sent = await send_bot_message(
                 session,
                 conversation,
                 case,
                 opener(language, case.reason_code, name=case.customer_name, brand=case.brand),
             )
+            if sent is not None:
+                await CaseEventRepository(session).add(case.id, CaseEventKind.CONTACTED)
             return _Contact.OPENED

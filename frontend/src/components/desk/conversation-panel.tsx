@@ -16,10 +16,11 @@ import {
   paymentLabel,
   REASON_LABELS,
   STATUS_LABELS,
+  timelineText,
 } from "@/lib/ops/display";
 import { deskListHref, type DeskQuery } from "@/lib/ops/search";
 import { currentUser, opsClient, sessionToken, SIGN_IN_PATH } from "@/lib/ops/server";
-import type { ConversationDetail, DeskMessage } from "@/lib/ops/types";
+import type { ConversationDetail, DeskMessage, TimelineEvent } from "@/lib/ops/types";
 
 // Day labels like "24 December" and 24-hour times: how the desk writes them.
 const DAY_LOCALE = "en-GB";
@@ -78,8 +79,46 @@ function CaseSlip({ detail }: { detail: ConversationDetail }) {
           <Fact label="Language">{detail.language ? LANGUAGE_LABELS[detail.language] : "Not known yet"}</Fact>
           <Fact label="AI calls">{detail.llm_calls}</Fact>
         </dl>
+        <Timeline events={detail.timeline} />
       </div>
     </section>
+  );
+}
+
+/**
+ * What happened to the shipment, oldest first: closed facts only, never the customer's
+ * words. Folded away by default (a native <details>, no script) so the thread keeps its room.
+ */
+function Timeline({ events }: { events: TimelineEvent[] }) {
+  if (events.length === 0) return null;
+  return (
+    <details className="mt-3 border-t border-dashed border-desk-ink/25 pt-2.5">
+      <summary className="cursor-pointer text-[0.9375rem] font-medium marker:text-desk-muted">
+        Case history{" "}
+        <span className="font-normal text-desk-muted">
+          ({events.length} {events.length === 1 ? "event" : "events"})
+        </span>
+      </summary>
+      <ol aria-label="Case history, oldest first" className="mt-1.5 max-h-56 overflow-y-auto pr-1" tabIndex={0}>
+        {events.map((event, index) => {
+          const { title, detail } = timelineText(event);
+          return (
+            <li
+              key={`${event.occurred_at}-${event.kind}-${index}`}
+              className="grid grid-cols-[6.5rem_1fr] gap-x-3 border-b border-desk-rule/70 py-1.5 last:border-b-0"
+            >
+              <time dateTime={event.occurred_at} className="pt-px text-sm text-desk-muted tabular-nums">
+                {formatClock(event.occurred_at)}
+              </time>
+              <div className="min-w-0">
+                <p className="text-[0.9375rem] leading-snug">{title}</p>
+                {detail ? <p className="text-sm leading-snug text-desk-muted">{detail}</p> : null}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </details>
   );
 }
 

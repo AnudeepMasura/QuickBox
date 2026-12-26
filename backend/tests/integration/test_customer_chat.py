@@ -24,7 +24,7 @@ from app.agents.understanding import UnderstandingAgent
 from app.api.deps import get_conversation_service, get_customer_chat_service
 from app.core.config import Settings
 from app.main import create_app
-from app.models import Conversation, Message, NdrCase
+from app.models import CaseEvent, Conversation, Message, NdrCase
 from app.models.enums import (
     CaseOutcome,
     CaseStatus,
@@ -374,6 +374,7 @@ async def test_a_message_sent_while_the_bot_stores_an_answer_comes_after_that_an
         async with sessions.begin() as session:
             await session.execute(delete(Message).where(Message.conversation_id == conversation_id))
             await session.execute(delete(Conversation).where(Conversation.id == conversation_id))
+            await session.execute(delete(CaseEvent).where(CaseEvent.case_id == case_id))
             await session.execute(delete(NdrCase).where(NdrCase.id == case_id))
         await redis.delete(ChatRateLimit.key_for(conversation_id))
 

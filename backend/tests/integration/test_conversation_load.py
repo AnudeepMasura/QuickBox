@@ -36,7 +36,7 @@ from app.core.database import (
 )
 from app.integrations.llm import LlmResult
 from app.integrations.llm.base import OutputT
-from app.models import Conversation, Message, NdrCase, TmsAction
+from app.models import CaseEvent, Conversation, Message, NdrCase, TmsAction
 from app.models.enums import ConversationHandler, MessageSender
 from app.models.ops_user import OpsUser
 from app.models.suppression import Suppression
@@ -255,6 +255,7 @@ async def test_a_burst_bigger_than_the_pools_is_served_without_stalling(
             )
             await session.execute(delete(Conversation).where(Conversation.case_id.in_(case_ids)))
             await session.execute(delete(TmsAction).where(TmsAction.case_id.in_(case_ids)))
+            await session.execute(delete(CaseEvent).where(CaseEvent.case_id.in_(case_ids)))
             await session.execute(
                 delete(Suppression).where(Suppression.source_case_id.in_(case_ids))
             )

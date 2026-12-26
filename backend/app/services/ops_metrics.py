@@ -6,17 +6,21 @@
 - Cost per rescued shipment (Q4): every LLM token spent, on any conversation,
   priced from Settings, divided by the rescued count. Failed conversations cost
   too, and the rescues carry them. Without prices the cost is unknown, not zero.
+- The funnel (Phase 17): contacted = the customer got a message (bot or desk; a blocked
+  opener is not a contact). Rescue rates name their denominator. A rescue is a recovery
+  action written to the TMS, not a delivery: the TMS reports no deliveries.
 """
 
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import Float, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.models import Conversation, NdrCase
-from app.models.enums import CaseOutcome, CaseStatus
+from app.models import Conversation, Message, NdrCase
+from app.models.enums import CaseOutcome, CaseStatus, ConversationHandler, MessageSender
 from app.schemas.ops import OpsMetrics
 
 RESCUE_OUTCOMES = (
@@ -27,6 +31,8 @@ RESCUE_OUTCOMES = (
 TOKENS_PER_PRICE_UNIT = 1_000_000
 PAISA = Decimal("0.01")
 SECONDS_PER_MINUTE = 60
+# Messages the customer sees: the first one is the contact.
+CUSTOMER_FACING = (MessageSender.BOT, MessageSender.DESK)
 
 
 class LlmPrices(BaseModel):
@@ -78,16 +84,45 @@ class OpsMetricsService:
                 )
             ).one()
             median = await session.scalar(
+                select(_median_seconds(NdrCase.closed_at - NdrCase.attempted_at)).where(
+                    NdrCase.outcome.in_(RESCUE_OUTCOMES)
+                )
+            )
+            to_resolve = await session.scalar(
+                select(_median_seconds(NdrCase.closed_at - NdrCase.attempted_at)).where(
+                    NdrCase.status == CaseStatus.CLOSED
+                )
+            )
+            first_contact = (
                 select(
-                    func.percentile_cont(0.5).within_group(
-                        func.extract("epoch", NdrCase.closed_at - NdrCase.attempted_at)
+                    Conversation.case_id.label("case_id"),
+                    func.min(Message.created_at).label("first_at"),
+                )
+                .join(Message, Message.conversation_id == Conversation.id)
+                .where(Message.sender.in_(CUSTOMER_FACING))
+                .group_by(Conversation.case_id)
+                .subquery()
+            )
+            contacted, to_contact = (
+                await session.execute(
+                    select(
+                        func.count(),
+                        _median_seconds(first_contact.c.first_at - NdrCase.attempted_at),
                     )
-                ).where(NdrCase.outcome.in_(RESCUE_OUTCOMES))
+                    .select_from(first_contact)
+                    .join(NdrCase, NdrCase.id == first_contact.c.case_id)
+                )
+            ).one()
+            escalated = await session.scalar(
+                select(func.count())
+                .select_from(Conversation)
+                .where(Conversation.handler == ConversationHandler.DESK)
             )
         rescued = sum(by_outcome[outcome] for outcome in RESCUE_OUTCOMES)
+        cases = sum(by_status.values())
         cost = None if self._prices is None else self._prices.cost(input_tokens, output_tokens)
         return OpsMetrics(
-            cases=sum(by_status.values()),
+            cases=cases,
             by_status=by_status,
             by_outcome=by_outcome,
             rescued=rescued,
@@ -96,7 +131,15 @@ class OpsMetricsService:
             llm_output_tokens=output_tokens,
             llm_cost_inr=None if cost is None else _rupees(cost),
             cost_per_rescue_inr=None if cost is None or rescued == 0 else _rupees(cost / rescued),
-            median_minutes_to_rescue=None if median is None else median / SECONDS_PER_MINUTE,
+            median_minutes_to_rescue=_minutes(median),
+            contacted=contacted,
+            resolved=by_status[CaseStatus.CLOSED],
+            escalated=escalated or 0,
+            rto_confirmed=by_outcome[CaseOutcome.RTO_REQUESTED],
+            rescued_share_of_contacted=_share(rescued, contacted),
+            rescued_share_of_cases=_share(rescued, cases),
+            median_minutes_to_resolve=_minutes(to_resolve),
+            median_minutes_to_first_contact=_minutes(to_contact),
         )
 
 
@@ -120,3 +163,16 @@ async def _by_outcome(session: AsyncSession) -> dict[CaseOutcome, int]:
 
 def _rupees(amount: Decimal) -> Decimal:
     return amount.quantize(PAISA, rounding=ROUND_HALF_UP)
+
+
+def _median_seconds(interval: Any) -> Any:
+    return func.percentile_cont(0.5).within_group(cast(func.extract("epoch", interval), Float))
+
+
+def _minutes(seconds: float | None) -> float | None:
+    return None if seconds is None else seconds / SECONDS_PER_MINUTE
+
+
+def _share(part: int, whole: int) -> float | None:
+    """`part` of `whole`, or None: a rate over nothing is unknown, not zero."""
+    return None if whole == 0 else part / whole

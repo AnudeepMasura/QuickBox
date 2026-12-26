@@ -47,6 +47,24 @@ export const DETAIL = {
       author: null,
     },
   ],
+  timeline: [
+    { kind: "ndr_received", occurred_at: "2026-12-24T04:20:00Z", actor: null, detail: {} },
+    { kind: "contacted", occurred_at: "2026-12-24T04:30:00Z", actor: null, detail: {} },
+    {
+      kind: "intent_understood",
+      occurred_at: "2026-12-24T04:31:00Z",
+      actor: null,
+      detail: { intent: "reschedule", source: "rules" },
+    },
+    {
+      kind: "details_collected",
+      occurred_at: "2026-12-24T04:31:00Z",
+      actor: null,
+      detail: { action: "reattempt", parts: ["date"] },
+    },
+    { kind: "reminder_sent", occurred_at: "2026-12-24T04:45:00Z", actor: null, detail: {} },
+    { kind: "escalated", occurred_at: "2026-12-24T05:12:00Z", actor: null, detail: { reason: "no_reply" } },
+  ],
 };
 
 export const METRICS = {
@@ -69,4 +87,12 @@ export const METRICS = {
   llm_cost_inr: "0.24",
   cost_per_rescue_inr: "0.08",
   median_minutes_to_rescue: 42.5,
+  contacted: 8,
+  resolved: 4,
+  escalated: 2,
+  rto_confirmed: 1,
+  rescued_share_of_contacted: 0.375,
+  rescued_share_of_cases: 0.3,
+  median_minutes_to_resolve: 95,
+  median_minutes_to_first_contact: 12,
 };

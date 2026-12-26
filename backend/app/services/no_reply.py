@@ -23,16 +23,20 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Conversation, Message, NdrCase
 from app.models.enums import (
+    CaseEventKind,
     CaseOutcome,
     CaseStatus,
     ConversationHandler,
     ConversationStage,
+    EscalationReason,
     Language,
     MessageSender,
 )
+from app.repositories.case_events import CaseEventRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
+from app.schemas.case_events import CaseEventDetail
 from app.services.bot_messages import send_bot_message
 from app.services.outreach_templates import FALLBACK_LANGUAGE, reminder
 
@@ -167,6 +171,11 @@ class NoReplyService:
                 )
                 conversation.handler = ConversationHandler.DESK
                 case.status = CaseStatus.HANDED_OFF
+                await CaseEventRepository(session).add(
+                    case.id,
+                    CaseEventKind.ESCALATED,
+                    CaseEventDetail(reason=EscalationReason.NO_REPLY),
+                )
                 return "handed_off"
             if await SuppressionRepository(session).is_suppressed(case.customer_phone_hash):
                 await CaseRepository(session).close(case.id, CaseOutcome.SUPPRESSED)
@@ -181,4 +190,5 @@ class NoReplyService:
             if sent is None:
                 return "handed_off"  # blocked (K4): the send path gave it to the desk
             conversation.reminder_sent_at = now
+            await CaseEventRepository(session).add(case.id, CaseEventKind.REMINDER_SENT)
             return "reminded"

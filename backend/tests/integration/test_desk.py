@@ -17,6 +17,7 @@ from app.agents.understanding import UnderstandingAgent
 from app.core.config import Settings
 from app.core.locks import LockNamespace, advisory_lock
 from app.models import Conversation, Message, NdrCase
+from app.models.enums import CaseEventKind as Event
 from app.models.enums import (
     CaseOutcome,
     CaseStatus,
@@ -25,11 +26,12 @@ from app.models.enums import (
     Language,
     MessageSender,
     OpsRole,
+    ReasonCode,
 )
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
-from app.schemas.ops import ConversationView, PageCursor
+from app.schemas.ops import ConversationView, DeskFilters, PageCursor
 from app.security.chat_links import ChatLinkSigner, chat_link_url
 from app.services.conversation import ConversationService
 from app.services.desk import (
@@ -574,3 +576,78 @@ async def test_a_closed_case_cannot_be_closed_again(world: DeskWorld) -> None:
 
     with pytest.raises(CaseClosedError):
         await world.desk.close(conversation_id, world.me)
+
+
+# ---------- the timeline (Phase 17) ----------
+
+
+async def test_a_takeover_and_a_desk_close_are_on_the_timeline_with_who(
+    world: DeskWorld,
+) -> None:
+    conversation_id = await world.conversation()
+
+    await world.desk.take_over(conversation_id, world.me)
+    await world.desk.close(conversation_id, world.me)
+
+    events = (await world.desk.detail(conversation_id)).timeline
+    assert [(e.kind, e.actor) for e in events] == [
+        (Event.NDR_RECEIVED, None),
+        (Event.CONTACTED, None),
+        (Event.TAKEN_OVER, "asha"),
+        (Event.RESOLVED, "asha"),
+    ]
+    assert events[-1].detail.outcome is CaseOutcome.CLOSED_BY_DESK
+
+
+async def test_picking_up_an_abuse_case_is_on_the_timeline(world: DeskWorld) -> None:
+    conversation_id = await world.conversation("abuse")
+
+    await world.desk.take_over(conversation_id, world.me)
+
+    last = (await world.desk.detail(conversation_id)).timeline[-1]
+    assert (last.kind, last.actor) == (Event.TAKEN_OVER, "asha")
+
+
+# ---------- filters (Phase 17) ----------
+
+
+async def test_each_filter_narrows_the_list(world: DeskWorld) -> None:
+    hindi = await world.conversation(
+        brand="Alpha", reason_code=ReasonCode.ADDRESS_ISSUE, preferred_language=Language.HI
+    )
+    tamil = await world.conversation(
+        brand="Beta", reason_code=ReasonCode.COD_NOT_READY, preferred_language=Language.TA
+    )
+    queued = await world.conversation("queue", brand="Beta")
+    view = ConversationView.ALL
+
+    assert await _ids(world, view, filters=DeskFilters(brand="Beta")) == {tamil, queued}
+    assert await _ids(world, view, filters=DeskFilters(reason_code=ReasonCode.ADDRESS_ISSUE)) == {
+        hindi
+    }
+    assert await _ids(world, view, filters=DeskFilters(language=Language.TA)) == {tamil}
+    assert await _ids(world, view, filters=DeskFilters(case_status=CaseStatus.HANDED_OFF)) == {
+        queued
+    }
+    assert await _ids(world, view, filters=DeskFilters(brand="Beta", language=Language.TA)) == {
+        tamil
+    }
+
+
+async def test_the_tab_counts_follow_the_filters(world: DeskWorld) -> None:
+    await world.conversation("queue", brand="Alpha")
+    await world.conversation("queue", brand="Beta")
+    await world.conversation("bot", brand="Beta")
+
+    page = await world.desk.page(
+        view=ConversationView.QUEUE, user_id=world.me.id, filters=DeskFilters(brand="Beta")
+    )
+
+    assert (page.counts.queue, page.counts.bot, page.counts.all) == (1, 1, 2)
+
+
+async def test_the_brands_are_listed_once_each_in_order(world: DeskWorld) -> None:
+    for brand in ("Gamma", "Alpha", "Gamma", "Beta"):
+        await world.conversation(brand=brand)
+
+    assert await world.desk.brands() == ["Alpha", "Beta", "Gamma"]

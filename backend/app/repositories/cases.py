@@ -7,7 +7,9 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import NdrCase
-from app.models.enums import CaseOutcome, CaseStatus
+from app.models.enums import CaseEventKind, CaseOutcome, CaseStatus
+from app.repositories.case_events import CaseEventRepository
+from app.schemas.case_events import CaseEventDetail
 from app.schemas.cases import NewCase
 
 
@@ -32,6 +34,7 @@ class CaseRepository:
         )
         created = (await self._session.scalars(statement)).one_or_none()
         if created is not None:
+            await CaseEventRepository(self._session).add(created.id, CaseEventKind.NDR_RECEIVED)
             return created, True
 
         existing = await self._session.execute(
@@ -64,16 +67,30 @@ class CaseRepository:
         )
         created = (await self._session.execute(statement)).scalar_one_or_none()
         if created is not None:
+            await CaseEventRepository(self._session).add(created, CaseEventKind.NDR_RECEIVED)
             return created
         # READ COMMITTED: this statement sees the row the other start committed.
         return (await self._session.execute(open_case)).scalar_one()
 
-    async def close(self, case_id: uuid.UUID, outcome: CaseOutcome) -> bool:
-        """Close an open case. Returns False if it was already closed (outcomes are final)."""
+    async def close(
+        self, case_id: uuid.UUID, outcome: CaseOutcome, *, actor_id: uuid.UUID | None = None
+    ) -> bool:
+        """Close an open case. Returns False if it was already closed (outcomes are final).
+
+        Every close is on the timeline: whichever flow closes, it closes through here.
+        """
         statement = (
             update(NdrCase)
             .where(NdrCase.id == case_id, NdrCase.status != CaseStatus.CLOSED)
             .values(status=CaseStatus.CLOSED, outcome=outcome, closed_at=func.now())
             .returning(NdrCase.id)
         )
-        return (await self._session.execute(statement)).scalar_one_or_none() is not None
+        if (await self._session.execute(statement)).scalar_one_or_none() is None:
+            return False
+        await CaseEventRepository(self._session).add(
+            case_id,
+            CaseEventKind.RESOLVED,
+            CaseEventDetail(outcome=outcome),
+            actor_id=actor_id,
+        )
+        return True

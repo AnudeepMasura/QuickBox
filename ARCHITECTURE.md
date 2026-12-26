@@ -86,7 +86,7 @@ own TMS sandbox key, which every later TMS call of their conversation uses
 | TMS client | `backend/app/integrations/tms/` | rate limiter shared in Redis, retries, error mapping |
 | Worker | `backend/app/workers/` | periodic jobs, each under an advisory lock |
 | Customer chat | `frontend/src/app/chat` | mobile web chat, polls for new messages |
-| Ops desk | `frontend/src/app/(desk)` | queue, take over, reply, close, the ops head's numbers |
+| Ops desk | `frontend/src/app/(desk)` | queue with filters, take over, reply, close, each case's timeline, the ops head's numbers |
 | Evaluator API | `backend/app/api/evaluator.py`, `services/evaluator.py`, `services/eval_tenants.py` | the challenge's contract; each evaluator's TMS key sealed and used for their cases only |
 | Evaluation | `backend/evals/` | replays the 300 pilot conversations through the real pipeline |
 
@@ -101,6 +101,7 @@ erDiagram
     ops_users ||--o{ ops_sessions : "signed in"
     ops_users |o--o{ conversations : "holds (desk)"
     eval_tenants |o--o{ ndr_cases : "evaluator's cases"
+    ndr_cases ||--o{ case_events : "timeline"
 
     ndr_cases {
         uuid id PK
@@ -147,6 +148,11 @@ erDiagram
         uuid id PK
         string key_fingerprint UK "keyed HMAC of the TMS key"
         bytes key_ciphertext "AES-256-GCM, never the key itself"
+    }
+    case_events {
+        bigint id PK "identity = order"
+        string kind "ndr_received ... resolved"
+        jsonb detail "closed values only, never PII"
     }
 ```
 

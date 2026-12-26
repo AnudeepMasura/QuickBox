@@ -16,13 +16,15 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from app.api.auth import CurrentOpsUser, require_role
 from app.api.deps import ConversationServiceDep, DeskServiceDep, OpsMetricsServiceDep
 from app.core.errors import CodedHTTPException
-from app.models.case import TMS_ID_MAX_LENGTH
-from app.models.enums import OpsRole
+from app.models.case import BRAND_MAX_LENGTH, TMS_ID_MAX_LENGTH
+from app.models.enums import CaseStatus, Language, OpsRole, ReasonCode
 from app.schemas.ops import (
     MAX_CURSOR_LENGTH,
+    BrandList,
     ConversationDetail,
     ConversationPage,
     ConversationView,
+    DeskFilters,
     DeskMessageIn,
     InvalidCursorError,
     OpsMetrics,
@@ -58,6 +60,10 @@ async def list_conversations(
         str | None, Query(max_length=MAX_CURSOR_LENGTH, pattern=_PLAIN_ID_PATTERN)
     ] = None,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
+    brand: Annotated[str | None, Query(min_length=1, max_length=BRAND_MAX_LENGTH)] = None,
+    reason_code: ReasonCode | None = None,
+    language: Language | None = None,
+    case_status: CaseStatus | None = None,
 ) -> ConversationPage:
     start = None
     if cursor is not None:
@@ -69,7 +75,17 @@ async def list_conversations(
                 "invalid_cursor",
                 "This place in the list is not valid; start from the top",
             ) from None
-    return await desk.page(view=view, user_id=user.id, awb=awb, cursor=start, limit=limit)
+    filters = DeskFilters(
+        brand=brand, reason_code=reason_code, language=language, case_status=case_status
+    )
+    return await desk.page(
+        view=view, user_id=user.id, awb=awb, filters=filters, cursor=start, limit=limit
+    )
+
+
+@router.get("/brands")
+async def list_brands(_user: CurrentOpsUser, desk: DeskServiceDep) -> BrandList:
+    return BrandList(brands=await desk.brands())
 
 
 @router.get("/conversations/{conversation_id}")

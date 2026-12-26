@@ -17,6 +17,8 @@ erDiagram
     ops_users ||--o{ ops_sessions : "signed in"
     ops_users |o--o{ conversations : "holds (desk)"
     ops_users |o--o{ messages : "wrote (desk, notes)"
+    ndr_cases ||--o{ case_events : "timeline (Phase 17)"
+    ops_users |o--o{ case_events : "acted (desk)"
 
     ndr_cases {
         uuid id PK
@@ -69,6 +71,14 @@ erDiagram
         string phone_hash UK "HMAC only"
         uuid source_case_id FK
     }
+    case_events {
+        bigint id PK "identity = order"
+        uuid case_id FK
+        string kind "18 kinds, CHECK"
+        jsonb detail "closed values only: never PII"
+        uuid actor_id FK "the desk user, for desk actions"
+        timestamptz occurred_at
+    }
 ```
 
 | Table | One row per | Written by (phase) |
@@ -80,6 +90,7 @@ erDiagram
 | `suppressions` | customer who said STOP | STOP handling (6, 7) |
 | `ops_users` | ops staff account (no customer data) | `python -m app.cli.create_ops_user` (7), `manage_ops_user` (9) |
 | `ops_sessions` | signed-in browser: SHA-256 of the token, expiry | sign-in / sign-out (7) |
+| `case_events` | thing that happened to a case (append-only timeline) | the change's own transaction: case creation and close (`CaseRepository`), outreach, conversation, TMS writes, no-reply, desk (17) |
 
 ## Rules the database enforces
 
@@ -105,6 +116,7 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | A case from the TMS feed is never the evaluator's | `ndr_cases.is_evaluation` (default `false`, set only by the evaluator API; migration `0007`) and `ndr_cases.eval_tenant_id` → `eval_tenants` (migration `0008`): CHECK `eval_tenant_id IS NULL OR is_evaluation`. Evaluator cases have their own namespaces: `tms_ndr_id` is `eval:` + a random id (new for every case), and `customer_phone_hash` is taken in the tenant's own domain (`evaluation_phone_domain`), so they never share an NDR id or an opt-out entry with the feed or with another tenant (Phase 10, 15) | an evaluator never reaches a real customer, and one evaluator's STOP never silences another's ([13-evaluator-api.md](13-evaluator-api.md)) |
 | One live conversation per evaluator shipment | partial unique index `uq_ndr_cases_open_evaluation_shipment` on (`eval_tenant_id`, `awb`) where the case is not closed (Phase 15) | two live conversations on one shipment could each confirm a re-attempt |
 | An evaluator's TMS key is stored only sealed | `eval_tenants.key_ciphertext` (AES-256-GCM, key from `SECRET_KEY` via HKDF) and `key_fingerprint` (keyed HMAC, unique: one tenant per key) (Phase 15) | a database dump alone reveals no key |
+| A timeline event belongs to a real case and names a real desk user; only known kinds | `fk_case_events_case_id_ndr_cases`, `fk_case_events_actor_id_ops_users`, `ck_case_events_kind` (Phase 17). Rows are only ever added; a case that is deleted (demo data, tests) loses its events first, explicitly, like its messages and actions | the history cannot point at nothing |
 | Only staff messages carry an author (`desk`, `system`) | `ck_messages_author_only_for_staff` (Phase 9) | a customer or bot message is never attributed to a person |
 | An outbox row only moves `pending → succeeded` or `pending → failed`, never back | `UPDATE … WHERE status = 'pending'` in `TmsActionRepository.finish()` (Phase 3) | a late or conflicting result cannot rewrite history |
 | `attempts` is counted **before** each send | `TmsActionRepository.start_attempt()`, committed before the HTTP call (Phase 3) | after a crash, `attempts > 0` tells the retry the TMS may already have it |
@@ -146,6 +158,7 @@ Conventions from Phase 9 (`docs/10-ops-dashboard.md`):
 | Message text | Yes | The desk must see every conversation (R-30). Never logged; redacted before any LLM call (Phase 5). |
 | Ops staff password | **No**, only an argon2id hash | `app/security/passwords.py`; a stolen table costs a guesser 64 MiB and several passes per try. |
 | Ops session token | **No**, only its SHA-256 | The browser holds the token; a leaked `ops_sessions` table signs nobody in. |
+| Case timeline (`case_events`) | Yes, **closed values only** | Kinds, actions, intents, part *names*, pincode check results, HTTP statuses, error codes of the shape `^[A-Z][A-Z0-9_]{0,63}$` (else `OTHER`), counts, outcomes (`CaseEventDetail`, `extra="forbid"`). Never words, names, phones, addresses, pincodes, TMS bodies or model reasoning, so retention has nothing to remove here (Phase 17). |
 
 Code-level guards: the `NewCase` input model forbids unknown fields (a raw `customer_phone`
 can't slip in), hides the name and hash from `repr`, never echoes a rejected value in

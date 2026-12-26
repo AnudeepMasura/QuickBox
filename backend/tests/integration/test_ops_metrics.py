@@ -9,8 +9,14 @@ import pytest
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models import Conversation, NdrCase
-from app.models.enums import CaseOutcome, CaseStatus, Language
+from app.models import Conversation, Message, NdrCase
+from app.models.enums import (
+    CaseOutcome,
+    CaseStatus,
+    ConversationHandler,
+    Language,
+    MessageSender,
+)
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.services.ops_metrics import RESCUE_OUTCOMES, LlmPrices, OpsMetricsService
@@ -57,6 +63,31 @@ class Operation:
                     llm_output_tokens=output,
                     llm_thinking_tokens=thinking,
                 )
+            )
+
+    async def contact(
+        self,
+        case_id: uuid.UUID,
+        *,
+        minutes_after_attempt: int = 10,
+        sender: MessageSender = MessageSender.BOT,
+        handler: ConversationHandler = ConversationHandler.BOT,
+    ) -> None:
+        """A conversation whose first message (the opener) came this long after the attempt."""
+        async with self.sessions.begin() as session:
+            conversation = await ConversationRepository(session).open(case_id, language=Language.EN)
+            message = await ConversationRepository(session).add_message(
+                conversation.id, sender=sender, body="Hello"
+            )
+            await session.execute(
+                update(Message)
+                .where(Message.id == message.id)
+                .values(created_at=ATTEMPT + timedelta(minutes=minutes_after_attempt))
+            )
+            await session.execute(
+                update(Conversation)
+                .where(Conversation.id == conversation.id)
+                .values(handler=handler)
             )
 
     async def rescued(self, minutes_to_close: int = 30) -> uuid.UUID:
@@ -171,3 +202,83 @@ async def test_an_empty_operation_has_zeros_and_no_averages(operation: Operation
     assert metrics.llm_cost_inr == Decimal("0.00")
     assert metrics.cost_per_rescue_inr is None
     assert metrics.median_minutes_to_rescue is None
+    assert (metrics.contacted, metrics.resolved, metrics.escalated, metrics.rto_confirmed) == (
+        0,
+        0,
+        0,
+        0,
+    )
+    assert (metrics.rescued_share_of_contacted, metrics.rescued_share_of_cases) == (None, None)
+    assert metrics.median_minutes_to_resolve is None
+    assert metrics.median_minutes_to_first_contact is None
+
+
+# ---------- Phase 17: the funnel, with its denominators ----------
+
+
+async def test_contacted_counts_customers_who_got_a_message(operation: Operation) -> None:
+    contacted = await operation.case(CaseStatus.IN_PROGRESS)
+    await operation.contact(contacted)
+    await operation.case()  # pending: nobody contacted yet
+    blocked = await operation.case(CaseStatus.HANDED_OFF)
+    # The opener was blocked (K4): only an internal note, the customer heard nothing.
+    await operation.contact(blocked, sender=MessageSender.SYSTEM, handler=ConversationHandler.DESK)
+
+    metrics = await _service(operation).snapshot()
+
+    assert (metrics.cases, metrics.contacted) == (3, 1)
+
+
+async def test_the_rescue_rate_names_its_denominator(operation: Operation) -> None:
+    rescued = await operation.rescued()
+    await operation.contact(rescued)
+    for _ in range(3):
+        await operation.contact(await operation.case(CaseStatus.IN_PROGRESS))
+    for _ in range(4):
+        await operation.case()  # not contacted
+
+    metrics = await _service(operation).snapshot()
+
+    assert (metrics.rescued, metrics.contacted, metrics.cases) == (1, 4, 8)
+    assert metrics.rescued_share_of_contacted == 0.25
+    assert metrics.rescued_share_of_cases == 0.125
+
+
+async def test_resolved_escalated_and_returns_confirmed_are_counted(operation: Operation) -> None:
+    await operation.rescued()
+    await operation.case(CaseStatus.CLOSED, CaseOutcome.RTO_REQUESTED)
+    await operation.case(CaseStatus.CLOSED, CaseOutcome.RTO_REQUESTED)
+    desk = await operation.case(CaseStatus.HANDED_OFF)
+    await operation.contact(desk, handler=ConversationHandler.DESK)
+    closed_by_desk = await operation.case(CaseStatus.CLOSED, CaseOutcome.CLOSED_BY_DESK)
+    await operation.contact(closed_by_desk, handler=ConversationHandler.DESK)
+    await operation.case(CaseStatus.IN_PROGRESS)
+
+    metrics = await _service(operation).snapshot()
+
+    assert (metrics.resolved, metrics.escalated, metrics.rto_confirmed) == (4, 2, 2)
+
+
+async def test_the_median_time_to_resolve_covers_every_outcome(operation: Operation) -> None:
+    await operation.rescued(minutes_to_close=30)
+    await operation.case(CaseStatus.CLOSED, CaseOutcome.OPTED_OUT, minutes_to_close=60)
+    await operation.case(CaseStatus.CLOSED, CaseOutcome.CLOSED_BY_DESK, minutes_to_close=240)
+    await operation.case(CaseStatus.IN_PROGRESS)  # open: not resolved
+
+    metrics = await _service(operation).snapshot()
+
+    assert metrics.median_minutes_to_resolve == 60
+
+
+async def test_the_median_time_to_first_contact_runs_from_the_failed_attempt(
+    operation: Operation,
+) -> None:
+    for minutes in (5, 20, 90):
+        await operation.contact(
+            await operation.case(CaseStatus.IN_PROGRESS), minutes_after_attempt=minutes
+        )
+    await operation.case()  # never contacted: no time to count
+
+    metrics = await _service(operation).snapshot()
+
+    assert metrics.median_minutes_to_first_contact == 20

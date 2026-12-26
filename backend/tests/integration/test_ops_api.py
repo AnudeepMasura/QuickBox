@@ -20,7 +20,7 @@ from app.core.config import Settings
 from app.core.locks import LockNamespace, advisory_lock
 from app.main import create_app
 from app.models import Suppression
-from app.models.enums import CaseOutcome, CaseStatus, MessageSender, OpsRole
+from app.models.enums import CaseOutcome, CaseStatus, Language, MessageSender, OpsRole
 from app.repositories.conversations import ConversationRepository
 from app.schemas.chat import MAX_CHAT_MESSAGE_CHARS
 from app.services.ops_auth import OpsIdentity
@@ -59,6 +59,7 @@ DETAIL_KEYS = SUMMARY_KEYS | {
     "chat_url",
     "chat_link_expires_at",
     "messages",
+    "timeline",
 }
 
 
@@ -120,6 +121,28 @@ async def test_the_list_starts_with_the_queue(api: ApiWorld) -> None:
     assert [item["conversation_id"] for item in response.json()["items"]] == [str(queued)]
 
 
+async def test_the_list_takes_filters(api: ApiWorld) -> None:
+    await api.world.conversation("queue", brand="Alpha")
+    wanted = await api.world.conversation("queue", brand="Beta", preferred_language=Language.TA)
+
+    response = await api.http.get(
+        f"{API}/conversations",
+        params={"view": "all", "brand": "Beta", "language": "ta", "case_status": "handed_off"},
+    )
+
+    assert response.status_code == 200
+    assert [item["conversation_id"] for item in response.json()["items"]] == [str(wanted)]
+
+
+async def test_the_brands_come_from_the_cases(api: ApiWorld) -> None:
+    await api.world.conversation(brand="Beta")
+    await api.world.conversation(brand="Alpha")
+
+    response = await api.http.get(f"{API}/brands")
+
+    assert (response.status_code, response.json()) == (200, {"brands": ["Alpha", "Beta"]})
+
+
 async def test_a_conversation_shows_its_case_and_every_message(api: ApiWorld) -> None:
     conversation_id = await api.world.conversation("mine")
     await api.world.say(conversation_id, "Can you come on Friday?")
@@ -131,6 +154,20 @@ async def test_a_conversation_shows_its_case_and_every_message(api: ApiWorld) ->
     assert set(body) == DETAIL_KEYS
     assert [m["sender"] for m in body["messages"]] == ["bot", "customer"]
     assert set(body["messages"][0]) == {"id", "sender", "body", "sent_at", "author"}
+    assert set(body["timeline"][0]) == {"kind", "occurred_at", "actor", "detail"}
+    assert [e["kind"] for e in body["timeline"]][:2] == ["ndr_received", "contacted"]
+    assert "Friday" not in str(body["timeline"])  # the customer's words stay in the thread
+
+
+async def test_a_timeline_detail_carries_only_what_the_event_has(api: ApiWorld) -> None:
+    # The desk's validator reads a missing field as "not carried"; null is not that.
+    conversation_id = await api.world.conversation("mine")
+
+    response = await api.http.get(f"{API}/conversations/{conversation_id}")
+
+    timeline = response.json()["timeline"]
+    assert timeline[0] == {**timeline[0], "kind": "ndr_received", "detail": {}}
+    assert all(None not in event["detail"].values() for event in timeline)
 
 
 # ---------- acting ----------
@@ -226,6 +263,11 @@ async def test_the_numbers_are_for_the_ops_head(api: ApiWorld) -> None:
         ({"awb": "A" * 65}, "validation_error"),
         ({"limit": 0}, "validation_error"),
         ({"limit": 101}, "validation_error"),
+        ({"reason_code": "LOST_IN_SPACE"}, "validation_error"),
+        ({"language": "fr"}, "validation_error"),
+        ({"case_status": "maybe"}, "validation_error"),
+        ({"brand": ""}, "validation_error"),
+        ({"brand": "B" * 101}, "validation_error"),
     ],
 )
 async def test_bad_list_parameters_are_refused(

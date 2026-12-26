@@ -37,14 +37,17 @@ from app.integrations.tms.schemas import (
     PAYMENT_MODE_PREPAID_PENDING,
     STATUS_REATTEMPT_SCHEDULED,
     STATUS_RTO_CONFIRMED,
+    AddressRequest,
     NextAttempt,
     ReattemptRequest,
     ShipmentState,
     TmsWriteRequest,
 )
 from app.models import NdrCase
-from app.models.enums import TmsActionStatus, TmsActionType
+from app.models.enums import CaseEventKind, TmsActionStatus, TmsActionType
+from app.repositories.case_events import CaseEventRepository
 from app.repositories.tms_actions import TmsActionRepository
+from app.schemas.case_events import CaseEventDetail, safe_error_code
 from app.services.eval_tenants import TenantClients, client_for_case
 
 # Our own codes, stored in tms_actions.last_error_code. The GUARD_ prefix keeps
@@ -117,6 +120,23 @@ def _shows_our_earlier_write(shipment: ShipmentState, request: TmsWriteRequest) 
     if request.action is TmsActionType.PAYMENT_MODE:
         return shipment.payment_mode == PAYMENT_MODE_PREPAID_PENDING
     return False
+
+
+def write_verified(shipment: ShipmentState, request: TmsWriteRequest) -> bool:
+    """Whether the TMS's answer to a write shows the change asked for (the timeline).
+
+    Compared in memory: the address and pincode are never stored, only the verdict.
+    """
+    if isinstance(request, AddressRequest):
+        address = shipment.address
+        return (
+            address.line1 == request.line1
+            and address.pincode == request.pincode
+            and (request.landmark is None or address.landmark == request.landmark)
+        )
+    if request.action is TmsActionType.OPT_OUT:
+        return shipment.opted_out
+    return _shows_our_earlier_write(shipment, request)
 
 
 def write_refusal(shipment: ShipmentState, request: TmsWriteRequest, *, resend: bool) -> str | None:
@@ -201,18 +221,25 @@ class TmsWriteService:
                 await actions.supersede_pending(
                     case_id=case_id, action_type=request.action, error_code=SUPERSEDED
                 )
-            action, _ = await actions.create_pending(
+            action, created = await actions.create_pending(
                 case_id=case_id,
                 action_type=request.action,
                 idempotency_key=key,
                 payload=request.payload(),
             )
+            if created:
+                await CaseEventRepository(session).add(
+                    case_id,
+                    CaseEventKind.TMS_WRITE_REQUESTED,
+                    CaseEventDetail(action=request.action),
+                )
             action_id, status, attempts = action.id, action.status, action.attempts
             error_code = action.last_error_code
 
         if status is not TmsActionStatus.PENDING:
             return WriteOutcome(action_id=action_id, status=status, error_code=error_code)
 
+        row = _Row(case_id=case_id, action_id=action_id, action=request.action)
         # No key for the case (TmsConfigurationError): the row stays pending, untried.
         tms = await client_for_case(
             self._tms, self._tenants, is_evaluation=is_evaluation, eval_tenant_id=tenant_id
@@ -220,13 +247,18 @@ class TmsWriteService:
         try:
             refusal = await self._refusal(tms, awb, request, resend=attempts > 0)
             if refusal is not None:
-                return await self._fail(action_id, http_status=None, error_code=refusal)
+                return await self._fail(row, http_status=None, error_code=refusal)
             async with self._sessions.begin() as session:
                 await TmsActionRepository(session).start_attempt(action_id)
+                await CaseEventRepository(session).add(
+                    case_id,
+                    CaseEventKind.TMS_WRITE_SENT,
+                    CaseEventDetail(action=request.action, attempt=attempts + 1),
+                )
             shipment = await tms.write(awb, request, idempotency_key=key)
         except TmsRejectedError as error:
             return await self._fail(
-                action_id,
+                row,
                 http_status=error.status_code,
                 error_code=error.code or REJECTED_WITHOUT_CODE,
             )
@@ -235,12 +267,27 @@ class TmsWriteService:
                 await TmsActionRepository(session).record_transient_failure(
                     action_id, http_status=error.status_code, error_code=TRANSIENT_ERROR
                 )
+                await CaseEventRepository(session).add(
+                    case_id,
+                    CaseEventKind.TMS_WRITE_FAILED_TEMPORARILY,
+                    CaseEventDetail(
+                        action=request.action,
+                        http_status=error.status_code,
+                        error_code=TRANSIENT_ERROR,
+                    ),
+                )
             raise
         except TmsProtocolError:
-            await self._fail(action_id, http_status=None, error_code=PROTOCOL_ERROR)
+            await self._fail(row, http_status=None, error_code=PROTOCOL_ERROR)
             raise
 
-        await self._finish(action_id, TmsActionStatus.SUCCEEDED, WRITE_SUCCESS_HTTP_STATUS, None)
+        await self._finish(
+            row,
+            TmsActionStatus.SUCCEEDED,
+            WRITE_SUCCESS_HTTP_STATUS,
+            None,
+            verified=write_verified(shipment, request),
+        )
         return WriteOutcome(
             action_id=action_id, status=TmsActionStatus.SUCCEEDED, shipment=shipment
         )
@@ -258,24 +305,48 @@ class TmsWriteService:
         shipment = await tms.get_shipment(awb)
         return write_refusal(shipment, request, resend=resend)
 
-    async def _fail(
-        self, action_id: uuid.UUID, *, http_status: int | None, error_code: str
-    ) -> WriteOutcome:
-        await self._finish(action_id, TmsActionStatus.FAILED, http_status, error_code)
+    async def _fail(self, row: "_Row", *, http_status: int | None, error_code: str) -> WriteOutcome:
+        await self._finish(row, TmsActionStatus.FAILED, http_status, error_code)
         return WriteOutcome(
-            action_id=action_id, status=TmsActionStatus.FAILED, error_code=error_code
+            action_id=row.action_id, status=TmsActionStatus.FAILED, error_code=error_code
         )
 
     async def _finish(
         self,
-        action_id: uuid.UUID,
+        row: "_Row",
         status: TmsActionStatus,
         http_status: int | None,
         error_code: str | None,
+        *,
+        verified: bool | None = None,
     ) -> None:
         async with self._sessions.begin() as session:
             finished = await TmsActionRepository(session).finish(
-                action_id, status=status, http_status=http_status, error_code=error_code
+                row.action_id, status=status, http_status=http_status, error_code=error_code
             )
+            if finished:
+                succeeded = status is TmsActionStatus.SUCCEEDED
+                await CaseEventRepository(session).add(
+                    row.case_id,
+                    CaseEventKind.TMS_WRITE_SUCCEEDED
+                    if succeeded
+                    else CaseEventKind.TMS_WRITE_FAILED,
+                    CaseEventDetail(
+                        action=row.action,
+                        http_status=None if succeeded else http_status,
+                        error_code=safe_error_code(error_code),
+                        verified=verified,
+                    ),
+                )
         if not finished:
             raise ActionStateConflictError("TMS action was finished by another flow")
+
+
+class _Row(BaseModel):
+    """The outbox row a write flow works on, for the timeline."""
+
+    model_config = ConfigDict(frozen=True)
+
+    case_id: uuid.UUID
+    action_id: uuid.UUID
+    action: TmsActionType

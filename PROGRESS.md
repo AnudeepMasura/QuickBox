@@ -22,6 +22,7 @@ verified. Never record a result that was not observed.
 | 14 | Deployment and submission | **Done**: a separate lock engine and a cap on concurrent answers (a burst of 65 answers, STOPs and takeovers runs with no pool timeout); a Playwright suite in Chrome against the standalone server (9 tests: sign-in, desk, metrics per role, customer chat, headers, no console error); a Content-Security-Policy on every page (`'unsafe-inline'` needed, proven in the browser); a 10 s sign-in wait; demo data CLI; deployment runbook; README with results, demo script and limitations. **Docker and CI still never run** (no Docker here) |
 | 15 | Evaluator contract (final audit, 1 of 8) | **Done**: the challenge's exact contract (`POST /api/eval/conversations`, `.../{id}/messages`) replaces Phase 10's proposal; each evaluator's TMS key stored sealed and used for every read and write of their cases, never the feed's; 33 contract tests; live run with two fresh sandbox tenants at once. See below |
 | 16 | Discovery summary (final audit, 2 of 8) | **Done**: `docs/discovery.md` (two pages: stakeholders, today's manual workflow, problems, targets vs observed results, scope, risks, architecture trade-offs). Plus a Phase 15 security follow-up: made-up keys can no longer use up a known evaluator's starts. See below |
+| 17 | Case timeline and ops metrics (final audit, 3 of 8) | **Done**: an append-only timeline per shipment (18 event kinds, closed values only, written in the same transaction as the change) on the conversation screen; funnel numbers that name their denominators (contacted, closed, rescued as a share of contacted and of NDRs, handed to a person, returns confirmed, median time to first contact and to close against the 30 min and 2 h targets; deliveries marked not available); list filters by brand, failure reason, language and status. Found and fixed on the way: demo data removal broken by the new table, a timeline shape the desk refused (caught by the browser tests). See below |
 
 ---
 
@@ -2222,6 +2223,97 @@ are confirmed.
 | Lint | `ruff check`, `ruff format --check`: clean |
 | Backend suite | `uv run pytest`: **1784 passed, 4 skipped** (opt-in live), 0 failed (the known timing test passed this run) |
 | Secrets | `check-sensitive-files.sh` OK; the staged diff scanned against the pilot pack (0 private values) and `.env` values (only non-secret names: localhost URL, database name) |
+
+### Open
+
+- Not pushed (the user's approval is needed for a push).
+
+## Phase 17: Case timeline and ops metrics (final audit, 3 of 8)
+
+**Date:** 2026-12-26.
+
+### What changed
+
+- **Timeline table `case_events`** (migration `0009`, `app/models/case_event.py`,
+  `app/repositories/case_events.py`): append-only, one row per thing that happened to a
+  case, written **in the same transaction as the change**, so it never records something
+  that was rolled back. 18 kinds (`CaseEventKind`): NDR received, first message sent,
+  customer replied, understood (intent + source), details collected (action + part
+  **names**), pincode checked (result), read back, customer said yes, TMS update saved,
+  sent (attempt n), TMS did not answer (HTTP status), TMS update not done (HTTP status,
+  error code), TMS updated (`verified`), reminder sent, handed to the desk (reason), taken
+  over (person), STOP, closed (outcome, person for a desk close).
+- **Where it is written:** at the choke points, not in each feature. `CaseRepository`
+  records "received" on insert and "closed" in `close()` (only when it really closed);
+  `TmsWriteService` records the write's life; `ConversationService` records each turn;
+  outreach, the no-reply sweep, the send path (blocked promise) and `DeskService` record
+  theirs. Hand-off reasons come from the policy: `Decision.escalation`
+  (`EscalationReason`) replaces the `hand_off` flag, which is now a property.
+- **Write verification:** `write_verified()` checks that the TMS's own answer shows the
+  change (day and slot, address line, pincode, landmark, prepaid switch, RTO status,
+  opt-out flag). Compared in memory; only the verdict is stored.
+- **No PII by construction:** `CaseEventDetail` (`extra="forbid"`) takes enums, part
+  names, an HTTP status, an error code of the TMS's shape (else `OTHER`), a boolean, a
+  count. No free text, so retention has nothing to remove. A test stores a full rescue's
+  timeline and checks that none of the customer's words, name, address or pincode is in it.
+- **Numbers** (`GET /ops/metrics`): `contacted` (first bot or desk message), `resolved`,
+  `escalated`, `rto_confirmed`, `rescued_share_of_contacted`, `rescued_share_of_cases`
+  (`null` over 0), `median_minutes_to_first_contact`, `median_minutes_to_resolve`. The page
+  shows "From NDR to outcome" (each rate names its denominator) and "Time to act" (each
+  median beside the pilot's target, "Met" or "Missed" with an icon). "Delivered after a
+  rescue" is shown as **not available** (the sandbox reports no deliveries); a rescue is
+  called a TMS write, never a delivery.
+- **Filters:** `brand`, `reason_code`, `language`, `case_status` on the list (the tab counts
+  follow them) and `GET /ops/brands`. On the page: a GET form under "Filters"; the URL keeps
+  them, and so do the tabs, search, paging and conversation links. Search, pagination, live
+  refresh, sign-in and takeover are unchanged (browser tests below).
+- **Desk screen:** "Case history (n events)" under the case facts, folded away by default (a
+  native `<details>`; checked in the browser that it stays open across the 4 s refresh).
+
+### Found and fixed during the phase
+
+1. **Demo data removal broke (real regression).** `remove_demo` deletes a case's rows table
+   by table; the new foreign key refused the case delete. `test_demo_data` reproduced it,
+   and three test cleanups with the same pattern left rows behind, which made **55 other
+   tests fail** in the full run (they passed alone). Fix: delete the case's events first in
+   `app/cli/demo_data.py` and the three cleanups; the demo test now also checks that the
+   demo timeline goes and the other case's stays. Red without the fix, green with it.
+2. **The desk refused the real timeline (caught by the browser tests).** The API sent every
+   detail field, absent ones as `null`; the desk's validator accepts "missing or valid" and
+   refused the whole conversation ("Cannot load this conversation"). The unit tests passed
+   because the frontend fixture was hand-written without nulls. Fix in the backend: a wrap
+   serializer on `CaseEventDetail` sends only the fields an event carries (stored and served
+   alike). A contract test (`test_a_timeline_detail_carries_only_what_the_event_has`) failed
+   first; the desk browser test now opens the case history, and with the nulls put back it
+   fails.
+3. **Rates hid small numbers.** On the seeded data, 3 of 2,006 closed showed as "0% of NDRs".
+   A share above 0 now reads "under 1%", one below 1 "over 99%" (test first).
+4. **An unreadable TMS answer** now says "check the shipment in the TMS": the write may have
+   gone through.
+
+### Notes, recorded honestly
+
+- The outreach and no-reply timeline hooks were written before their tests. A mutation check
+  (each hook replaced with `pass`) made both new tests fail; files restored and re-verified.
+- The three `case_events` constraint tests in `test_schema_constraints.py` passed on arrival:
+  they pin constraints the migration already created (guard tests, not red-green).
+- Two of my own new display-test wordings were changed before they went green ("Closed:
+  Closed by the desk" read badly; the retry line now says the TMS applies it only once).
+- On the seeded sandbox backlog (NDRs hours to days old when they arrived) both time targets
+  show as **missed**: the medians run from the failed attempt. That is true about the data;
+  the page says how the times are measured.
+- Cost per rescued shipment is still **unknown**: no LLM prices and no Gemini run (Phase 19).
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Backend suite | `uv run pytest -p no:randomly`: **1850 passed, 4 skipped** (opt-in live), 0 failed |
+| Backend lint and schema | `ruff check`, `ruff format --check`: clean; `alembic check`: no new operations (dev DB at `0009`; down/up verified) |
+| Frontend | `npm test`: **401 passed** (19 files); `npm run lint`: clean; `npm run typecheck`: clean; `npm run build`: compiled |
+| Browser tests | `npm run e2e` (Chrome, standalone server, real backend): **9 passed**, including the desk test that now opens the case history |
+| Replays (rules only) | pack **284/300**, writes 224/224 precision and recall, safety and privacy 300/300; held-out **61/62**, writes 44/44. Same as before the phase |
+| Visual check | screenshots of the desk (filters and case history open) and the numbers page at 1440×900, synthetic demo data only |
 
 ### Open
 

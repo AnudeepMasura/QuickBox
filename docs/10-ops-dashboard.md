@@ -1,4 +1,4 @@
-# 10. Ops dashboard (Phase 9)
+# 10. Ops dashboard (Phase 9; timeline, funnel and filters in Phase 17)
 
 The desk sees every conversation, takes one over, replies and closes it. The ops head
 also sees how many shipments were rescued and what each rescue cost. Requirements:
@@ -11,8 +11,8 @@ shipment. If it's more than ten rupees I need a story for finance."
 | Page | Who | What |
 |---|---|---|
 | `/login` | anyone | Username and password. A failure keeps the username in the field. |
-| `/desk` | desk, ops head | The list: tabs, search by AWB, older pages. Refreshes every 10 s. |
-| `/desk/<conversation id>` | desk, ops head | The list beside the conversation: case slip, thread with desk notes, actions. Refreshes every 4 s. On a narrow screen only the conversation shows, with a link back. |
+| `/desk` | desk, ops head | The list: tabs, search by AWB, filters, older pages. Refreshes every 10 s. |
+| `/desk/<conversation id>` | desk, ops head | The list beside the conversation: case slip with the case history, thread with desk notes, actions. Refreshes every 4 s. On a narrow screen only the conversation shows, with a link back. |
 | `/metrics` | ops head | The numbers. A desk user sees "Only the ops head sees these numbers." Refreshes every 60 s. |
 
 The pages live in the `src/app/(desk)` route group, with their own fonts and no
@@ -32,6 +32,14 @@ Each tab shows its count. Newest activity first (`conversations.last_message_at`
 by every stored message). Pages of 50, paged by a keyset cursor
 (`(last_message_at, id)`, base64url), so new messages never skip or repeat a row. The
 AWB search is exact, after removing spaces and upper-casing.
+
+**Filters (Phase 17):** brand, failure reason (reason code), language and case status,
+under "Filters" below the search. A plain GET form, so a filtered list is a link: the URL
+carries `brand`, `reason`, `language` and `status` (`src/lib/ops/search.ts`), and the tabs,
+the search, "Older conversations" and the conversation links keep them. The tab counts
+follow the filters. The brand choices come from `GET /ops/brands` (brands that have a
+conversation, at most 200); without that answer the list still works. A value the page
+does not know is dropped, never sent.
 
 ## What the desk can do
 
@@ -81,6 +89,46 @@ STOP (`chatLinkFor` in `src/lib/ops/display.ts`). Anyone else's page never carri
 **The status page** (`/`, Phase 13) shows environments, versions and dependency health
 only with a desk session: the customer chat shares the origin. No session goes to sign-in.
 
+## The case timeline (Phase 17)
+
+Every shipment's case keeps an append-only history in `case_events` (`docs/05-data-model.md`),
+written **in the same transaction as the change it records**, so the history cannot claim
+something that was rolled back. The conversation screen shows it under the case facts,
+folded away ("Case history (n events)", a native `<details>`), oldest first, the latest 200.
+
+| Event | Recorded when | Detail |
+|---|---|---|
+| NDR received | A case is created from the feed or by the evaluator (`CaseRepository`) | none |
+| First message sent | The opener is stored (`OutreachService`) | none |
+| Customer replied | The bot handles a customer message | none |
+| Understood | The message was read | intent, source (rules, AI model, fallback, withheld) |
+| Collected | A day, slot or address part is new or changed | action, the **names** of the parts |
+| Pincode checked | After the TMS pincode check | ok, invalid, not serviceable, unavailable |
+| Read back | The confirmation question is sent | action |
+| Customer said yes | The read-back is confirmed and the write recorded | action |
+| TMS update saved | The write's outbox row is created (`TmsWriteService`) | action |
+| Sent to the TMS | Each attempt starts | action, attempt number |
+| TMS did not answer | A 5xx, timeout or rate limit: retried later with the same key | action, HTTP status |
+| TMS update not done | A guard or the TMS refused it | action, HTTP status, error code |
+| TMS updated | The TMS accepted it | action, `verified` |
+| Reminder sent | The one reminder (`NoReplyService`) | none |
+| Handed to the desk | Any hand-off | reason (no reply, asked for a person, not understood, pincode checks used, write refused, write stuck, promise blocked, bot failed) |
+| Taken over | A desk takeover (`DeskService`) | the person |
+| Customer said STOP | STOP is understood | none |
+| Closed | The case closes (`CaseRepository.close`, once) | outcome; the person for a desk close |
+
+**Write verification.** `verified` says whether the TMS's own answer to the write shows
+the change: the booked day and slot, the address line, pincode and landmark, the prepaid
+switch, the RTO status or the opt-out flag (`write_verified` in `app/services/tms_writes.py`).
+The comparison happens in memory; only the verdict is stored.
+
+**Only closed values.** A detail is a `CaseEventDetail` (`app/schemas/case_events.py`,
+`extra="forbid"`): enums, part names, an HTTP status, an error code that must look like
+one (`^[A-Z][A-Z0-9_]{0,63}$`, anything else is stored as `OTHER`), a boolean, a count.
+Never the customer's words, name, phone, address, pincode or landmark, a TMS body, a key or
+the model's reasoning, so the timeline needs nothing from the retention job. The API sends
+only the fields an event carries (no `null`s); the desk refuses a shape it does not know.
+
 ## The numbers
 
 `GET /api/v1/ops/metrics` (ops head only), `app/services/ops_metrics.py`:
@@ -92,6 +140,19 @@ only with a desk session: the customer chat shares the origin. No session goes t
 | Cost per rescued shipment | LLM cost ÷ rescued. Failed conversations cost too, and the rescues carry them (Q4). |
 | Median time to rescue | From the failed attempt (`attempted_at`) to the close, over rescued cases. |
 | Cases by status, by outcome, LLM calls and tokens | Counts. |
+| NDRs received (`cases`) | Every case. The denominator of "% of NDRs". |
+| Contacted | Cases whose customer got a first message, from the bot or the desk. The denominator of "% of customers contacted". |
+| Resolved | Closed cases, whatever the outcome. |
+| Escalated | Conversations a person holds or held (handler `desk`). |
+| RTO confirmed | Cases closed with `rto_requested`. |
+| Rescued share | Rescued ÷ contacted and rescued ÷ cases, `null` when the denominator is 0. |
+| Median time to first contact | From the failed attempt to the first bot or desk message. Target ≤ 30 min. |
+| Median time to resolve | From the failed attempt to the close, over closed cases. Target < 2 h. |
+
+**Rescue is a write, not a delivery.** A rescue is a change the TMS accepted; whether the
+parcel then arrived is the TMS's to report, and the sandbox reports no deliveries. The page
+says "Delivered after a rescue: not available" instead of inventing a figure. A share above
+0 never shows as 0% ("under 1%"), nor one below 1 as 100% ("over 99%").
 
 Prices come from `LLM_INR_PER_MILLION_INPUT_TOKENS` and `LLM_INR_PER_MILLION_OUTPUT_TOKENS`
 (both or neither; never negative). **Unset, the cost is "unknown", never ₹0:** the page
@@ -102,7 +163,12 @@ message.
 The page leads with the rescued count, then the cost per rescued shipment on a ruler
 from ₹0 to ₹15 with a dashed line at ₹10 (the finance line). Below the line the marker
 is ink with "Within the ₹10 finance line"; above it the marker turns red, with an icon
-and "Above the ₹10 finance line" (never colour alone). Outcomes, statuses and AI usage follow as tables with bars.
+and "Above the ₹10 finance line" (never colour alone). "From NDR to outcome" lists each
+step with its count and the number it is a share of; "Time to act" puts each median beside
+its target with "Met" or "Missed" (icon and word). Outcomes, statuses and AI usage follow
+as tables with bars. The times run from the failed attempt, so an NDR that reached us late
+brings its wait with it: on the seeded sandbox backlog (hours to days old on arrival) both
+targets show as missed, which is the truth about that data, not about new NDRs.
 
 ## API
 
@@ -111,8 +177,9 @@ envelope `{"error": {"code", "message", "request_id"}}`.
 
 | Call | Answer |
 |---|---|
-| `GET /conversations?view=&awb=&cursor=&limit=` | `{items[], next_cursor, counts}`. `view` defaults to `queue`; `limit` 1 to 100 (50); a bad cursor is `422 invalid_cursor`. |
-| `GET /conversations/{id}` | The summary plus case facts, `customer_opted_out`, `stage`, `llm_calls`, `chat_url`, `chat_link_expires_at` and the latest 200 messages (with `author` for staff messages). `404` if unknown. |
+| `GET /conversations?view=&awb=&brand=&reason_code=&language=&case_status=&cursor=&limit=` | `{items[], next_cursor, counts}`. `view` defaults to `queue`; `limit` 1 to 100 (50); a bad cursor is `422 invalid_cursor`; an unknown reason code, language or status is `422`. The counts follow the filters. |
+| `GET /conversations/{id}` | The summary plus case facts, `customer_opted_out`, `stage`, `llm_calls`, `chat_url`, `chat_link_expires_at`, the latest 200 messages (with `author` for staff messages) and `timeline` (the latest 200 events, oldest first: `{kind, occurred_at, actor, detail}`). `404` if unknown. |
+| `GET /brands` | `{brands[]}`: the brands that have a conversation, sorted, at most 200. |
 | `POST /conversations/{id}/takeover` | `204`. Also "Mark as seen" for an abuse case. |
 | `POST /conversations/{id}/messages` | `{text}`: the customer chat's rules (1,000 characters, no NUL). `204`. |
 | `POST /conversations/{id}/close` | `204`. |

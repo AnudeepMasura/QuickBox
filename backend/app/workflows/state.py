@@ -45,3 +45,19 @@ class ConversationState(BaseModel):
     # Pincode checks the TMS was asked for in this conversation (policy.MAX_PINCODE_CHECKS).
     # Outside the draft on purpose: a "no" or a new topic resets the draft, never this.
     pincode_checks: int = Field(default=0, ge=0)
+
+
+# The parts of a change the customer gives, in the order a read-back names them.
+DRAFT_PARTS = ("date", "slot", "line1", "landmark", "pincode")
+
+
+def collected_parts(before: Draft, after: Draft) -> tuple[str, ...]:
+    """The names of the parts `after` holds that are new or changed since `before`.
+
+    Names only: the timeline never stores the values (an address, a pincode).
+    """
+    return tuple(
+        part
+        for part in DRAFT_PARTS
+        if getattr(after, part) is not None and getattr(after, part) != getattr(before, part)
+    )

@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Conversation, Message, NdrCase
+from app.models.enums import CaseEventKind as Event
 from app.models.enums import (
     CaseOutcome,
     CaseStatus,
@@ -24,6 +25,7 @@ from app.services.no_reply import HAND_OFF_NOTE, NoReplyResult, NoReplyService
 from app.services.outreach import OutreachService
 from app.services.outreach_templates import reminder
 from tests.factories import make_new_case
+from tests.timeline import timeline
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -291,3 +293,15 @@ async def test_a_reminder_that_reads_as_a_promise_goes_to_the_desk_instead(world
     assert messages[1:] == [(MessageSender.SYSTEM, NOTE_PROMISE_BLOCKED)]
     assert conversation.reminder_sent_at is None  # no reminder reached the customer
     assert (case.status, conversation.handler) == (CaseStatus.HANDED_OFF, ConversationHandler.DESK)
+
+
+async def test_the_reminder_and_the_hand_off_are_on_the_timeline(world: World) -> None:
+    await world.sweep_after(REMIND_AFTER + MARGIN)
+    await world.sweep_after(HAND_OFF_AFTER + MARGIN)
+
+    assert await timeline(world.sessions, world.case_id) == [
+        (Event.NDR_RECEIVED, {}),
+        (Event.CONTACTED, {}),
+        (Event.REMINDER_SENT, {}),
+        (Event.ESCALATED, {"reason": "no_reply"}),
+    ]

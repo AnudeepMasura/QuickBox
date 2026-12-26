@@ -1,4 +1,4 @@
-import { TriangleAlert } from "lucide-react";
+import { Check, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
 
 import {
@@ -8,7 +8,16 @@ import {
   formatInr,
   formatMinutes,
 } from "@/lib/ops/display";
-import { costMeter, outcomeRows, statusRows, type Row } from "@/lib/ops/metrics";
+import {
+  costMeter,
+  funnelRows,
+  outcomeRows,
+  statusRows,
+  timeRows,
+  type FunnelRow,
+  type Row,
+  type TimeRow,
+} from "@/lib/ops/metrics";
 import type { OpsMetrics } from "@/lib/ops/types";
 
 const COUNT = new Intl.NumberFormat("en-IN");
@@ -48,6 +57,81 @@ function MeterRows({ rows, tone }: { rows: Row[]; tone: "lead" | "context" }) {
       <td className="py-1.5 pl-3 text-right text-[0.9375rem] tabular-nums">{COUNT.format(row.count)}</td>
     </tr>
   ));
+}
+
+/** Each step beside the number it is a share of: no rate without its denominator. */
+function Funnel({ rows }: { rows: FunnelRow[] }) {
+  return (
+    <table className="mt-2 w-full text-[0.9375rem]">
+      <caption className="sr-only">From NDR to outcome, each share naming what it is a share of</caption>
+      <thead className="sr-only">
+        <tr>
+          <th scope="col">Step</th>
+          <th scope="col">Count</th>
+          <th scope="col">Share</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.label} className="border-b border-desk-rule/60 align-baseline last:border-b-0">
+            <th scope="row" className="py-1.5 pr-4 text-left font-normal">
+              {row.label}
+              {row.note ? <span className="block text-sm text-desk-muted">{row.note}</span> : null}
+            </th>
+            <td className="py-1.5 pr-4 text-right font-semibold tabular-nums">
+              {row.count === null ? <span className="sr-only">Not available</span> : COUNT.format(row.count)}
+            </td>
+            <td className="py-1.5 text-sm text-desk-muted">{row.rate}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function Verdict({ met }: { met: boolean | null }) {
+  if (met === null) return null;
+  // An icon and a word, never colour alone.
+  return met ? (
+    <span className="inline-flex items-center gap-1 text-desk-ink">
+      <Check aria-hidden className="size-4" />
+      Met
+    </span>
+  ) : (
+    <span className="inline-flex items-center gap-1 font-medium text-desk-alert">
+      <TriangleAlert aria-hidden className="size-4" />
+      Missed
+    </span>
+  );
+}
+
+/** Medians, each beside the pilot's target where it set one. */
+function Times({ rows }: { rows: TimeRow[] }) {
+  return (
+    <table className="mt-2 w-full text-[0.9375rem]">
+      <caption className="sr-only">Median times from the failed attempt, with the pilot&apos;s targets</caption>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.label} className="border-b border-desk-rule/60 align-baseline last:border-b-0">
+            <th scope="row" className="py-1.5 pr-4 text-left font-normal">
+              {row.label}
+              {row.target ? <span className="block text-sm text-desk-muted">{row.target}</span> : null}
+            </th>
+            <td className="py-1.5 pr-4 text-right font-semibold whitespace-nowrap tabular-nums">
+              {row.minutes === null ? (
+                <span className="font-normal text-desk-muted">Nothing yet</span>
+              ) : (
+                formatMinutes(row.minutes)
+              )}
+            </td>
+            <td className="py-1.5 text-sm whitespace-nowrap">
+              <Verdict met={row.met} />
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
 }
 
 function CostRuler({ metrics }: { metrics: OpsMetrics }) {
@@ -133,15 +217,22 @@ export function OpsNumbers({ metrics, asOf }: { metrics: OpsMetrics; asOf: Date 
             of {COUNT.format(metrics.cases)} {metrics.cases === 1 ? "case" : "cases"}. A rescue is a re-attempt
             booked, an address updated or a switch to prepaid.
           </p>
-          <p className="mt-3 text-[0.9375rem]">
-            Median time from the failed attempt to the rescue:{" "}
-            <span className="font-semibold">
-              {metrics.median_minutes_to_rescue === null ? "no rescues yet" : formatMinutes(metrics.median_minutes_to_rescue)}
-            </span>
-          </p>
         </Section>
         <Section title="Cost per rescued shipment">
           <CostRuler metrics={metrics} />
+        </Section>
+      </div>
+
+      <div className="grid gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+        <Section title="From NDR to outcome">
+          <Funnel rows={funnelRows(metrics)} />
+        </Section>
+        <Section title="Time to act">
+          <Times rows={timeRows(metrics)} />
+          <p className="mt-2 text-sm leading-relaxed text-desk-muted">
+            Medians, timed from the failed attempt: an NDR that reaches RescueFlow late brings its wait
+            with it.
+          </p>
         </Section>
       </div>
 

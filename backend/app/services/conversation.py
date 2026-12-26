@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Select, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.agents.understanding import MessageContext, UnderstandingAgent
+from app.agents.understanding import MessageContext, Understanding, UnderstandingAgent
 from app.core.locks import LockNamespace, advisory_lock
 from app.integrations.llm import LlmUsage
 from app.integrations.tms.client import TmsClient
@@ -39,19 +39,23 @@ from app.integrations.tms.reattempt_window import ist_today
 from app.integrations.tms.schemas import TmsWriteRequest
 from app.models import Conversation, Message, NdrCase
 from app.models.enums import (
+    CaseEventKind,
     CaseOutcome,
     CaseStatus,
     ConversationHandler,
     ConversationStage,
+    EscalationReason,
     MessageSender,
     TmsActionStatus,
     TmsActionType,
 )
 from app.nlu.opt_out import is_opt_out
+from app.repositories.case_events import CaseEventRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.repositories.tms_actions import DuplicateReattemptError, IdempotencyKeyReuseError
+from app.schemas.case_events import CaseEventDetail
 from app.services.bot_messages import send_bot_message
 from app.services.eval_tenants import TenantClients, client_for_case
 from app.services.outreach_templates import FALLBACK_LANGUAGE
@@ -75,7 +79,7 @@ from app.workflows.policy import (
     write_request,
 )
 from app.workflows.replies import render
-from app.workflows.state import ConversationState, Draft
+from app.workflows.state import ConversationState, Draft, collected_parts
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +127,17 @@ class _Snapshot:
     @property
     def bot_owns(self) -> bool:
         return self.bot_answers and not self.suppressed
+
+
+@dataclass(frozen=True)
+class _Turn:
+    """What the bot made of one customer message, for the timeline (Phase 17)."""
+
+    understanding: Understanding
+    # The draft's action and the parts this message gave (names only, never values).
+    action: TmsActionType | None
+    collected: tuple[str, ...]
+    pincode: PincodeResult | None = None
 
 
 class ConversationService:
@@ -226,6 +241,7 @@ class ConversationService:
         now = self._clock()
         snapshot = await self._snapshot(conversation_id)
         usage: LlmUsage | None = None
+        turn: _Turn | None = None
         if snapshot.suppressed:
             # On the opt-out list, maybe through another shipment: never message them again.
             decision = Decision(snapshot.state)
@@ -239,9 +255,16 @@ class ConversationService:
             understanding = await self._agent.understand(body, context=snapshot.context)
             usage = understanding.usage
             decision = decide(snapshot.state, understanding, now=now, message_id=message_id)
+            # Before the pincode check: the parts the customer gave, even a pincode it refuses.
+            turn = _Turn(
+                understanding=understanding,
+                action=decision.state.draft.action,
+                collected=collected_parts(snapshot.state.draft, decision.state.draft),
+            )
             if decision.check_pincode is not None:
                 result = await self._check_pincode(decision.check_pincode, snapshot)
                 decision = after_pincode_check(decision.state, result)
+                turn = _Turn(turn.understanding, turn.action, turn.collected, pincode=result)
         applied = await self._apply(
             conversation_id,
             decision,
@@ -249,6 +272,7 @@ class ConversationService:
             handled=message_id,
             usage=usage,
             bot_decided=snapshot.bot_owns,
+            turn=turn,
         )
         # Sent under the conversation lock (drain holds it): anything that takes the
         # conversation from the bot must take that lock too (docs/07).
@@ -369,6 +393,7 @@ class ConversationService:
         usage: LlmUsage | None = None,
         intent_id: str | None = None,
         bot_decided: bool = False,
+        turn: _Turn | None = None,
     ) -> bool:
         """Apply `decision` in one transaction. False if it was dropped.
 
@@ -392,8 +417,10 @@ class ConversationService:
                     extra={"conversation_id": str(conversation_id)},
                 )
                 return False
+            events = CaseEventRepository(session)
             if handled is not None:
                 conversation.last_handled_message_id = handled
+                await events.add(case.id, CaseEventKind.CUSTOMER_REPLIED)
             if usage is not None:
                 _count_llm_use(conversation, usage)
             stop_waiting = not decision.suppress and await _stop_waiting(session, conversation)
@@ -403,7 +430,10 @@ class ConversationService:
                 and (stop_waiting or not await _bot_owns(session, conversation, case))
             ):
                 return False
+            before = _state_of(conversation)
             state = decision.state
+            if turn is not None:
+                await _record_turn(events, case.id, turn)
             messages = ConversationRepository(session)
             if decision.note is not None:
                 await messages.add_message(
@@ -427,17 +457,34 @@ class ConversationService:
                 if reply is not None and state.stage is ConversationStage.CONFIRMING:
                     # Only a customer message after this one confirms it (R-15).
                     state = read_back_sent(state, message_id=reply.id)
+                    await events.add(
+                        case.id,
+                        CaseEventKind.CONFIRMATION_REQUESTED,
+                        CaseEventDetail(action=state.draft.action),
+                    )
+            if (
+                before.stage is ConversationStage.CONFIRMING
+                and state.stage is ConversationStage.SUBMITTING
+                and not decision.suppress  # a STOP during a read-back confirms nothing
+            ):
+                await events.add(
+                    case.id, CaseEventKind.CONFIRMED, CaseEventDetail(action=state.draft.action)
+                )
             _store_state(conversation, state)
             if decision.suppress:
                 # After the reply above: its confirmation is the last message they get.
                 await SuppressionRepository(session).add(
                     case.customer_phone_hash, source_case_id=case.id
                 )
+                await events.add(case.id, CaseEventKind.OPTED_OUT)
             if decision.close is not None:
                 await CaseRepository(session).close(case.id, decision.close)
             elif decision.hand_off and case.status is not CaseStatus.CLOSED:
                 conversation.handler = ConversationHandler.DESK
                 case.status = CaseStatus.HANDED_OFF
+                await events.add(
+                    case.id, CaseEventKind.ESCALATED, CaseEventDetail(reason=decision.escalation)
+                )
             return True
 
     async def _give_up(self, conversation_id: uuid.UUID, message_id: int, body: str) -> None:
@@ -456,11 +503,14 @@ class ConversationService:
                 )
             ).one()
             conversation.last_handled_message_id = message_id
+            events = CaseEventRepository(session)
+            await events.add(case.id, CaseEventKind.CUSTOMER_REPLIED)
             messages = ConversationRepository(session)
             if is_opt_out(body):
                 await SuppressionRepository(session).add(
                     case.customer_phone_hash, source_case_id=case.id
                 )
+                await events.add(case.id, CaseEventKind.OPTED_OUT)
                 await CaseRepository(session).close(case.id, CaseOutcome.OPTED_OUT)
                 # Built afresh: the stored state may be what broke the bot.
                 fresh = ConversationState(
@@ -478,6 +528,11 @@ class ConversationService:
             if case.status is CaseStatus.IN_PROGRESS:
                 conversation.handler = ConversationHandler.DESK
                 case.status = CaseStatus.HANDED_OFF
+                await events.add(
+                    case.id,
+                    CaseEventKind.ESCALATED,
+                    CaseEventDetail(reason=EscalationReason.BOT_FAILED),
+                )
 
     async def _next_unhandled(self, conversation_id: uuid.UUID) -> Message | None:
         async with self._sessions() as session:
@@ -558,3 +613,22 @@ def _count_llm_use(conversation: Conversation, usage: LlmUsage) -> None:
     conversation.llm_prompt_tokens += usage.prompt_tokens
     conversation.llm_output_tokens += usage.output_tokens
     conversation.llm_thinking_tokens += usage.thinking_tokens
+
+
+async def _record_turn(events: CaseEventRepository, case_id: uuid.UUID, turn: _Turn) -> None:
+    understood = turn.understanding
+    await events.add(
+        case_id,
+        CaseEventKind.INTENT_UNDERSTOOD,
+        CaseEventDetail(intent=understood.intent, source=understood.source),
+    )
+    if turn.collected:
+        await events.add(
+            case_id,
+            CaseEventKind.DETAILS_COLLECTED,
+            CaseEventDetail.model_validate({"action": turn.action, "parts": turn.collected}),
+        )
+    if turn.pincode is not None:
+        await events.add(
+            case_id, CaseEventKind.PINCODE_CHECKED, CaseEventDetail(pincode_result=turn.pincode)
+        )

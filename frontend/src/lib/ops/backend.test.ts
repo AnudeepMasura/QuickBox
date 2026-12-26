@@ -6,6 +6,7 @@ import {
   getConversationDetail,
   getMe,
   getMetrics,
+  listBrands,
   listConversations,
   sendReply,
   SIGN_IN_TIMEOUT_MS,
@@ -194,6 +195,17 @@ describe("listConversations", () => {
     expect(calls[0]?.path).toBe("/api/v1/ops/conversations?view=queue");
   });
 
+  it("passes the filters under the backend's names", async () => {
+    const { client, calls } = fakeClient({ status: 200, body: PAGE });
+    const filters = { brand: "Alpha Mart", reason: "COD_NOT_READY", language: "ta", status: "closed" } as const;
+
+    await listConversations(client, TOKEN, { view: "all", awb: null, cursor: null, filters });
+
+    expect(calls[0]?.path).toBe(
+      "/api/v1/ops/conversations?view=all&brand=Alpha+Mart&reason_code=COD_NOT_READY&language=ta&case_status=closed",
+    );
+  });
+
   it.each([
     [401, "unauthorized"],
     [422, "invalid"],
@@ -330,5 +342,31 @@ describe("getMetrics", () => {
     const { client } = fakeClient({ status, body: errorBody("x") });
 
     expect(await getMetrics(client, TOKEN)).toEqual({ kind });
+  });
+});
+
+describe("listBrands", () => {
+  it("lists the brands", async () => {
+    const { client, calls } = fakeClient({ status: 200, body: { brands: ["Alpha", "Beta"] } });
+
+    expect(await listBrands(client, TOKEN)).toEqual(["Alpha", "Beta"]);
+    expect(calls).toEqual([{ method: "GET", path: "/api/v1/ops/brands", options: BEARER }]);
+  });
+
+  it.each([
+    [{ status: 200, body: { brands: [1] } }],
+    [{ status: 401, body: errorBody("x") }],
+    [new ApiError("network", "down")],
+  ])("offers no brands when the answer is not usable", async (answer) => {
+    const { client } = fakeClient(answer);
+
+    expect(await listBrands(client, TOKEN)).toEqual([]);
+  });
+
+  it("asks nothing without a session", async () => {
+    const { client, calls } = fakeClient({ status: 200, body: { brands: [] } });
+
+    expect(await listBrands(client, undefined)).toEqual([]);
+    expect(calls).toEqual([]);
   });
 });

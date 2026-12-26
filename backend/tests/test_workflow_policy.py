@@ -18,7 +18,13 @@ from app.integrations.tms.schemas import (
     RtoRequest,
     Slot,
 )
-from app.models.enums import CaseOutcome, ConversationStage, Language, TmsActionType
+from app.models.enums import (
+    CaseOutcome,
+    ConversationStage,
+    EscalationReason,
+    Language,
+    TmsActionType,
+)
 from app.nlu.address import AddressParse
 from app.workflows.policy import (
     MAX_PINCODE_CHECKS,
@@ -250,6 +256,7 @@ def test_the_last_pincode_check_allowed_hands_the_case_to_the_desk(result: Pinco
     decision = after_pincode_check(last_check, result)
 
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.PINCODE_CHECKS_USED
     assert decision.note == NOTE_PINCODE_CHECKS_USED
     assert decision.replies == (Reply.HAND_OFF,)
     assert decision.state.draft == Draft()
@@ -272,6 +279,7 @@ def test_pincode_checks_that_passed_count_and_a_no_does_not_reset_them() -> None
 
     assert decision.check_pincode is None  # decided before the TMS is asked
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.PINCODE_CHECKS_USED
     assert decision.note == NOTE_PINCODE_CHECKS_USED
 
 
@@ -289,6 +297,7 @@ def test_a_change_of_topic_does_not_give_back_the_pincode_checks_spent() -> None
 
     assert asked.check_pincode == PINCODE  # the last check allowed
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.PINCODE_CHECKS_USED
     assert decision.note == NOTE_PINCODE_CHECKS_USED
 
 
@@ -386,6 +395,7 @@ def test_a_second_unreadable_address_in_a_row_goes_to_the_desk() -> None:
     decision = step(COLLECTING_LINE1.model_copy(update={"unclear_count": 1}), UNREADABLE_ADDRESS)
 
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.NOT_UNDERSTOOD
     assert decision.replies == (Reply.HAND_OFF,)
 
 
@@ -509,6 +519,7 @@ def test_a_second_unclear_message_in_a_row_goes_to_the_desk() -> None:
     decision = step(at(unclear_count=1), understood(Intent.UNCLEAR, source=Source.FALLBACK))
 
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.NOT_UNDERSTOOD
     assert decision.replies == (Reply.HAND_OFF,)
     assert decision.state.stage is Stage.DONE
     assert decision.note
@@ -550,6 +561,7 @@ def test_asking_for_a_person_goes_to_the_desk() -> None:
     decision = step(at(), understood(Intent.WANTS_HUMAN, source=Source.LLM))
 
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.ASKED_FOR_A_PERSON
     assert decision.replies == (Reply.HAND_OFF,)
     assert decision.state.stage is Stage.DONE
     assert decision.note
@@ -659,6 +671,7 @@ def test_a_write_still_pending_at_the_give_up_time_goes_to_the_desk() -> None:
     )
 
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.WRITE_STUCK
     assert decision.replies == (Reply.HAND_OFF,)
     assert decision.state.stage is Stage.DONE
     assert decision.note
@@ -685,6 +698,7 @@ def test_a_refused_write_goes_to_the_desk_with_the_reason() -> None:
     )
 
     assert decision.hand_off
+    assert decision.escalation is EscalationReason.WRITE_REFUSED
     assert decision.replies == (Reply.HAND_OFF,)
     assert decision.note is not None
     assert "GUARD_ALREADY_SCHEDULED" in decision.note

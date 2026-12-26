@@ -6,7 +6,7 @@ fixes it (reschedule, address correction, prepaid conversion, return-to-origin, 
 or hand-off to a human) and updates the Transport Management System (TMS). An
 operations dashboard lets staff watch and take over.
 
-> **Status:** phases 0–16 are done; phases 17–22 (the final completion and compliance
+> **Status:** phases 0–17 are done; phases 18–22 (the final completion and compliance
 > audit) are in progress. The evaluator API follows the challenge's contract exactly
 > (`POST /api/eval/conversations`, `POST /api/eval/conversations/{id}/messages`; off by
 > default, [docs/13-evaluator-api.md](docs/13-evaluator-api.md)). See [PROGRESS.md](PROGRESS.md).
@@ -26,7 +26,7 @@ Measured on this machine; how each is produced is in
 | Held-out set, 62 synthetic conversations written before the last rule changes, rules only | 61 / 62 |
 | Gemini on the pack | **not measured**: no Gemini key was available |
 | Safety checks in every replay above: one write at most (`safety/one_write`), no promise words (`safety/no_promise`), no phone number or address in an LLM prompt (`privacy/llm`) | passed in every conversation |
-| Backend tests / frontend unit tests / browser tests (Chrome) | 1780 passed, 1 timing test failed under full-suite load (known flaky, passes alone), 4 opt-in live tests skipped (Phase 15) / 320 passed / 9 passed (browser tests last run in Phase 14) |
+| Backend tests / frontend unit tests / browser tests (Chrome) | 1850 passed, 4 opt-in live tests skipped / 401 passed / 9 passed (Phase 17). One timing test is known to fail now and then under full-suite load and pass alone |
 
 ## Stack
 
@@ -251,10 +251,14 @@ Vitest fails with "failed to find the current suite".
    a phone-sized window. Ask to pay online ("can I pay with my debit card"): the bot
    reads the change back and waits for a yes. Type STOP in another one: it stops for good.
 4. **The desk:** sign in as a desk user at `/login`. Every conversation is in the list
-   (Waiting for a person / Mine / With the bot / Closed / All). Open one, take over and
-   reply: the bot stops, and the customer sees the reply in their chat.
+   (Waiting for a person / Mine / With the bot / Closed / All), with filters by brand,
+   failure reason, language and status. Open one: "Case history" lists what happened to the
+   shipment, step by step. Take over and reply: the bot stops, and the customer sees the
+   reply in their chat.
 5. **The ops head:** sign in as the ops head and open `/metrics`: rescued shipments, the
-   cost per rescued shipment against the ₹10 finance line, outcomes and time to rescue.
+   cost per rescued shipment against the ₹10 finance line, the path from NDR to outcome
+   (each share names what it is a share of), the times against the pilot's targets, and
+   outcomes.
    The cost shows as unknown until the `LLM_INR_PER_MILLION_*` prices are set.
 
 A confirmed change on a **demo** case goes to the TMS sandbox, which does not know the
@@ -318,6 +322,7 @@ output of every check.
 | 25 Dec | Phases 11–14: evaluation harness, held-out set, test and security audit, deployment | Mutation checks, dependency audits, a secret scan of the whole history, browser tests |
 | 26 Dec | Phase 10: evaluator API, three rounds of security-review fixes; first push and CI | CI on GitHub; its two failures reproduced, then fixed |
 | 26 Dec | Phase 15: the challenge's evaluator contract, each evaluator's TMS key sealed and used for their cases only, test-first | 33 contract tests on real Postgres and Redis; live run with two fresh sandbox tenants; the server log scanned for the keys |
+| 26 Dec | Phases 16–17: discovery summary; per-shipment timeline, funnel numbers, desk filters | Tests first; the browser tests caught a timeline shape the desk refused, fixed in the backend with a contract test; replays unchanged |
 
 The rules the assistant worked under are in [CLAUDE.md](CLAUDE.md): never invent a TMS
 endpoint, never report a result that was not observed, test first, no customer data in

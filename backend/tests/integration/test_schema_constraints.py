@@ -5,6 +5,7 @@ just for code that remembers to check. Each test names the exact constraint it
 expects, so it cannot pass on an unrelated error.
 """
 
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,8 +14,17 @@ from sqlalchemy import text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Conversation, EvalTenant, Message, NdrCase, Suppression, TmsAction
+from app.models import (
+    CaseEvent,
+    Conversation,
+    EvalTenant,
+    Message,
+    NdrCase,
+    Suppression,
+    TmsAction,
+)
 from app.models.enums import (
+    CaseEventKind,
     CaseOutcome,
     CaseStatus,
     ConversationHandler,
@@ -209,6 +219,35 @@ async def test_an_evaluator_key_is_stored_once(db_session: AsyncSession) -> None
     await _add(db_session, _tenant(1))
 
     await _expect_violation(db_session, "uq_eval_tenants_key_fingerprint", _tenant(1))
+
+
+async def test_a_timeline_event_belongs_to_a_real_case(db_session: AsyncSession) -> None:
+    await _expect_violation(
+        db_session,
+        "fk_case_events_case_id_ndr_cases",
+        CaseEvent(case_id=uuid.uuid4(), kind=CaseEventKind.CONTACTED),
+    )
+
+
+async def test_a_timeline_event_names_a_real_desk_user(db_session: AsyncSession) -> None:
+    case = await _saved_case(db_session)
+
+    await _expect_violation(
+        db_session,
+        "fk_case_events_actor_id_ops_users",
+        CaseEvent(case_id=case.id, kind=CaseEventKind.TAKEN_OVER, actor_id=uuid.uuid4()),
+    )
+
+
+async def test_database_rejects_an_unknown_timeline_event(db_session: AsyncSession) -> None:
+    case = await _saved_case(db_session)
+
+    # Raw SQL on purpose: bypasses the ORM's own enum check.
+    with pytest.raises(IntegrityError, match="ck_case_events_kind"):
+        await db_session.execute(
+            text("INSERT INTO case_events (case_id, kind) VALUES (:id, 'teleported')"),
+            {"id": case.id},
+        )
 
 
 async def test_case_has_at_most_one_conversation(db_session: AsyncSession) -> None:

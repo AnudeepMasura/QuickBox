@@ -25,6 +25,7 @@ from app.integrations.llm.base import OutputT
 from app.integrations.tms.idempotency import derive_idempotency_key
 from app.integrations.tms.schemas import TmsWriteRequest
 from app.models import Conversation, Message, NdrCase, TmsAction
+from app.models.enums import CaseEventKind as Event
 from app.models.enums import (
     CaseOutcome,
     CaseStatus,
@@ -52,6 +53,7 @@ from tests import tms_payloads as fake
 from tests.factories import make_new_case
 from tests.llm_fakes import FAKE_USAGE, FakeLlm
 from tests.tenant_fakes import FakeTenant
+from tests.timeline import kinds, timeline
 from tests.tms_fakes import FakeLimiter, FakeTms, Recorder, err, make_client, ok
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -967,3 +969,162 @@ async def test_an_evaluation_case_without_its_tenants_key_never_checks_a_pincode
 
     assert world.tms.requests == []
     assert "could not check the pincode" in (await world.bot())[-1]
+
+
+# ---------- the timeline (Phase 17) ----------
+
+
+async def test_a_rescue_is_on_the_timeline_step_by_step(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "evening")))
+    await world.say("Yes, correct")
+
+    assert await timeline(world.sessions, world.case_id) == [
+        (Event.NDR_RECEIVED, {}),
+        (Event.CONTACTED, {}),
+        (Event.CUSTOMER_REPLIED, {}),
+        (Event.INTENT_UNDERSTOOD, {"intent": "reschedule", "source": "rules"}),
+        (Event.DETAILS_COLLECTED, {"action": "reattempt", "parts": ["date", "slot"]}),
+        (Event.CONFIRMATION_REQUESTED, {"action": "reattempt"}),
+        (Event.CUSTOMER_REPLIED, {}),
+        (Event.INTENT_UNDERSTOOD, {"intent": "confirm", "source": "rules"}),
+        (Event.CONFIRMED, {"action": "reattempt"}),
+        (Event.TMS_WRITE_REQUESTED, {"action": "reattempt"}),
+        (Event.TMS_WRITE_SENT, {"action": "reattempt", "attempt": 1}),
+        (Event.TMS_WRITE_SUCCEEDED, {"action": "reattempt", "verified": True}),
+        (Event.RESOLVED, {"outcome": "reattempt_booked"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "result"),
+    [
+        (ok({"pincode": "799034", "valid": True, "serviceable": True}), "ok"),
+        (ok({"pincode": "799034", "valid": False, "serviceable": False}), "invalid"),
+        (ok({"pincode": "799034", "valid": True, "serviceable": False}), "not_serviceable"),
+        (err(503), "unavailable"),
+    ],
+)
+async def test_a_pincode_check_records_its_result_never_the_pincode(
+    world: World, answer: Any, result: str
+) -> None:
+    world.answers(answer)
+
+    await world.say(FULL_ADDRESS)
+
+    events = await timeline(world.sessions, world.case_id)
+    assert (Event.PINCODE_CHECKED, {"pincode_result": result}) in events
+    assert (
+        Event.DETAILS_COLLECTED,
+        {"action": "address_update", "parts": ["line1", "landmark", "pincode"]},
+    ) in events
+    assert "799034" not in json.dumps([detail for _, detail in events])
+
+
+async def test_stop_is_an_opt_out_then_a_resolution_on_the_timeline(world: World) -> None:
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+
+    await world.say("STOP")
+
+    assert (await kinds(world.sessions, world.case_id))[2:] == [
+        Event.CUSTOMER_REPLIED,
+        Event.INTENT_UNDERSTOOD,
+        Event.OPTED_OUT,
+        Event.RESOLVED,
+        Event.TMS_WRITE_REQUESTED,
+        Event.TMS_WRITE_SENT,
+        Event.TMS_WRITE_SUCCEEDED,
+    ]
+    events = await timeline(world.sessions, world.case_id)
+    assert (Event.RESOLVED, {"outcome": "opted_out"}) in events
+    assert (Event.TMS_WRITE_SUCCEEDED, {"action": "opt_out", "verified": True}) in events
+
+
+async def test_a_stop_during_a_read_back_is_not_a_confirmation(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+
+    await world.say("STOP")
+
+    events = await kinds(world.sessions, world.case_id)
+    assert Event.CONFIRMED not in events
+    assert Event.OPTED_OUT in events
+
+
+async def test_an_escalation_records_why(world: World) -> None:
+    world.llm_answers({"intent": "unclear"}, {"intent": "unclear"})
+
+    await world.say("hello?")
+    await world.say("hmm what")
+
+    events = await timeline(world.sessions, world.case_id)
+    assert (Event.INTENT_UNDERSTOOD, {"intent": "unclear", "source": "llm"}) in events
+    assert events[-1] == (Event.ESCALATED, {"reason": "not_understood"})
+
+
+async def test_a_write_retried_later_shows_the_failure_and_the_second_attempt(
+    world: World,
+) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment()), err(503))
+    await world.say("Yes, correct")
+    world.answers(ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "evening")))
+
+    await world.service.recover()
+
+    events = await timeline(world.sessions, world.case_id)
+    writes = [(kind, detail) for kind, detail in events if kind.value.startswith("tms_write")]
+    assert writes == [
+        (Event.TMS_WRITE_REQUESTED, {"action": "reattempt"}),
+        (Event.TMS_WRITE_SENT, {"action": "reattempt", "attempt": 1}),
+        (
+            Event.TMS_WRITE_FAILED_TEMPORARILY,
+            {"action": "reattempt", "http_status": 503, "error_code": "TRANSIENT"},
+        ),
+        (Event.TMS_WRITE_SENT, {"action": "reattempt", "attempt": 2}),
+        (Event.TMS_WRITE_SUCCEEDED, {"action": "reattempt", "verified": True}),
+    ]
+
+
+async def test_a_refused_write_records_the_guard_and_the_escalation(world: World) -> None:
+    await world.say("Please come tomorrow evening")
+    world.answers(ok(fake.shipment(status="REATTEMPT_SCHEDULED", next_attempt=None)))
+
+    await world.say("Yes, correct")
+
+    events = await timeline(world.sessions, world.case_id)
+    assert events[-2:] == [
+        (Event.TMS_WRITE_FAILED, {"action": "reattempt", "error_code": "GUARD_ALREADY_SCHEDULED"}),
+        (Event.ESCALATED, {"reason": "write_refused"}),
+    ]
+
+
+async def test_a_blocked_promise_is_an_escalation(world: World) -> None:
+    world.answers(ok({"pincode": "799034", "valid": True, "serviceable": True}))
+
+    await world.say("Flat 9, Free School Street, near City Mall, 799034")
+
+    events = await timeline(world.sessions, world.case_id)
+    assert (Event.ESCALATED, {"reason": "promise_blocked"}) in events
+    assert Event.CONFIRMATION_REQUESTED not in [kind for kind, _ in events]
+
+
+async def test_a_message_that_breaks_the_bot_is_an_escalation(world: World) -> None:
+    await world.say("hello?")
+
+    assert (await timeline(world.sessions, world.case_id))[-1] == (
+        Event.ESCALATED,
+        {"reason": "bot_failed"},
+    )
+
+
+async def test_the_timeline_holds_no_customer_data(world: World) -> None:
+    case = await world.case()
+    world.answers(ok({"pincode": "799034", "valid": True, "serviceable": True}))
+    await world.say(FULL_ADDRESS)
+    world.answers(ok(fake.shipment()), ok(fake.shipment_state()))
+    await world.say("Yes, correct")
+
+    stored = json.dumps(await timeline(world.sessions, world.case_id))
+    for private in (case.customer_name, case.awb, case.city, "Rose Villa", "City Mall", "799034"):
+        assert private not in stored

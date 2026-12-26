@@ -16,9 +16,17 @@ import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation, Message, NdrCase
-from app.models.enums import CaseStatus, ConversationHandler, MessageSender
+from app.models.enums import (
+    CaseEventKind,
+    CaseStatus,
+    ConversationHandler,
+    EscalationReason,
+    MessageSender,
+)
+from app.repositories.case_events import CaseEventRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
+from app.schemas.case_events import CaseEventDetail
 from app.security.promises import reads_as_a_promise
 
 logger = logging.getLogger(__name__)
@@ -54,5 +62,10 @@ async def send_bot_message(
         if case.status is not CaseStatus.CLOSED:
             conversation.handler = ConversationHandler.DESK
             case.status = CaseStatus.HANDED_OFF
+            await CaseEventRepository(session).add(
+                case.id,
+                CaseEventKind.ESCALATED,
+                CaseEventDetail(reason=EscalationReason.PROMISE_BLOCKED),
+            )
         return None
     return await messages.add_message(conversation.id, sender=MessageSender.BOT, body=body)

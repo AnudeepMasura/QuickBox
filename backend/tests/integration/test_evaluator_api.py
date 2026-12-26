@@ -32,7 +32,7 @@ from app.agents.understanding import UnderstandingAgent
 from app.core.config import Settings
 from app.integrations.tms.schemas import TmsNdr
 from app.main import create_app
-from app.models import Conversation, EvalTenant, Message, NdrCase, TmsAction
+from app.models import CaseEvent, Conversation, EvalTenant, Message, NdrCase, TmsAction
 from app.models.enums import (
     CaseStatus,
     ConversationHandler,
@@ -244,6 +244,7 @@ async def concurrent_evaluator(
             await session.execute(delete(TmsAction).where(TmsAction.case_id.in_(cases)))
             await session.execute(delete(Message).where(Message.conversation_id.in_(conversations)))
             await session.execute(delete(Conversation).where(Conversation.case_id.in_(cases)))
+            await session.execute(delete(CaseEvent).where(CaseEvent.case_id.in_(cases)))
             await session.execute(delete(NdrCase).where(NdrCase.eval_tenant_id.is_not(None)))
             await session.execute(delete(EvalTenant))
 

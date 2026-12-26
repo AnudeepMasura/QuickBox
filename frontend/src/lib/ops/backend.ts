@@ -9,9 +9,10 @@
 
 import { ApiError, type ApiClient, type ApiResponse, type RequestOptions } from "@/lib/api/client";
 import { cleanMessageText } from "@/lib/chat/types";
-import type { DeskQuery } from "@/lib/ops/search";
+import { NO_FILTERS, type DeskQuery } from "@/lib/ops/search";
 import { isSessionToken } from "@/lib/ops/session";
 import {
+  isBrandList,
   isConversationDetail,
   isConversationId,
   isConversationPage,
@@ -35,6 +36,7 @@ export const LOGOUT_PATH = "/api/v1/auth/logout";
 export const ME_PATH = "/api/v1/auth/me";
 export const CONVERSATIONS_PATH = "/api/v1/ops/conversations";
 export const METRICS_PATH = "/api/v1/ops/metrics";
+export const BRANDS_PATH = "/api/v1/ops/brands";
 
 // Same limits as the backend's LoginRequest, in code points like Python's len().
 export const MAX_USERNAME_LENGTH = 64;
@@ -160,11 +162,16 @@ export async function getMe(client: ApiClient, token: string | undefined): Promi
 export async function listConversations(
   client: ApiClient,
   token: string | undefined,
-  { view, awb, cursor }: DeskQuery,
+  { view, awb, cursor, filters = NO_FILTERS }: DeskQuery,
 ): Promise<PageOutcome> {
   if (!isSessionToken(token)) return { kind: "unauthorized" };
   const params = new URLSearchParams({ view });
   if (awb !== null) params.set("awb", awb);
+  // The URL's short names (search.ts) become the API's (app/api/v1/ops.py).
+  if (filters.brand !== null) params.set("brand", filters.brand);
+  if (filters.reason !== null) params.set("reason_code", filters.reason);
+  if (filters.language !== null) params.set("language", filters.language);
+  if (filters.status !== null) params.set("case_status", filters.status);
   if (cursor !== null) params.set("cursor", cursor);
   const response = await reach(() => client.get(`${CONVERSATIONS_PATH}?${params.toString()}`, bearer(token)));
   if (response === null) return { kind: "unavailable" };
@@ -251,6 +258,14 @@ export async function getMetrics(client: ApiClient, token: string | undefined): 
   if (response.status === HTTP_FORBIDDEN) return { kind: "forbidden" };
   if (response.status === HTTP_OK && isOpsMetrics(response.body)) return { kind: "ok", metrics: response.body };
   return { kind: "unavailable" };
+}
+
+/** The brand filter's choices. Best effort: without them the list still works, unfiltered by brand. */
+export async function listBrands(client: ApiClient, token: string | undefined): Promise<string[]> {
+  if (!isSessionToken(token)) return [];
+  const response = await reach(() => client.get(BRANDS_PATH, bearer(token)));
+  if (response?.status === HTTP_OK && isBrandList(response.body)) return response.body.brands;
+  return [];
 }
 
 function errorCode(body: unknown): unknown {

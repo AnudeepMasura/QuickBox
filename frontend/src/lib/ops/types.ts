@@ -54,6 +54,70 @@ export const STAGES = [
 ] as const;
 export type Stage = (typeof STAGES)[number];
 
+/** What happened to a shipment's case: backend/app/models/enums.py CaseEventKind. */
+export const CASE_EVENT_KINDS = [
+  "ndr_received",
+  "contacted",
+  "customer_replied",
+  "intent_understood",
+  "details_collected",
+  "pincode_checked",
+  "confirmation_requested",
+  "confirmed",
+  "tms_write_requested",
+  "tms_write_sent",
+  "tms_write_failed_temporarily",
+  "tms_write_failed",
+  "tms_write_succeeded",
+  "reminder_sent",
+  "escalated",
+  "taken_over",
+  "opted_out",
+  "resolved",
+] as const;
+export type CaseEventKind = (typeof CASE_EVENT_KINDS)[number];
+
+export const TMS_ACTIONS = ["reattempt", "address_update", "payment_mode", "rto", "opt_out"] as const;
+export type TmsAction = (typeof TMS_ACTIONS)[number];
+
+export const INTENTS = [
+  "reschedule",
+  "address_change",
+  "pay_online",
+  "return_order",
+  "opt_out",
+  "confirm",
+  "deny",
+  "abuse",
+  "off_topic",
+  "asks_discount_or_refund",
+  "wants_human",
+  "unclear",
+] as const;
+export type Intent = (typeof INTENTS)[number];
+
+export const INTENT_SOURCES = ["rules", "llm", "fallback", "withheld"] as const;
+export type IntentSource = (typeof INTENT_SOURCES)[number];
+
+/** The names of what the customer gave: never the values. */
+export const DRAFT_PARTS = ["date", "slot", "line1", "landmark", "pincode"] as const;
+export type DraftPart = (typeof DRAFT_PARTS)[number];
+
+export const PINCODE_RESULTS = ["ok", "invalid", "not_serviceable", "unavailable"] as const;
+export type PincodeResult = (typeof PINCODE_RESULTS)[number];
+
+export const ESCALATION_REASONS = [
+  "no_reply",
+  "asked_for_a_person",
+  "not_understood",
+  "pincode_checks_used",
+  "write_refused",
+  "write_stuck",
+  "promise_blocked",
+  "bot_failed",
+] as const;
+export type EscalationReason = (typeof ESCALATION_REASONS)[number];
+
 export interface OpsUser {
   username: string;
   role: OpsRole;
@@ -102,6 +166,31 @@ export interface ConversationDetail extends ConversationSummary {
   chat_url: string;
   chat_link_expires_at: string;
   messages: DeskMessage[];
+  /** Oldest first; the latest TIMELINE_LIMIT events (backend/app/services/desk.py). */
+  timeline: TimelineEvent[];
+}
+
+/** Closed values only (backend/app/schemas/case_events.py): never the customer's words. */
+export interface TimelineDetail {
+  action?: TmsAction;
+  intent?: Intent;
+  source?: IntentSource;
+  parts?: DraftPart[];
+  pincode_result?: PincodeResult;
+  http_status?: number;
+  error_code?: string;
+  verified?: boolean;
+  reason?: EscalationReason;
+  outcome?: CaseOutcome;
+  attempt?: number;
+}
+
+export interface TimelineEvent {
+  kind: CaseEventKind;
+  occurred_at: string;
+  /** The desk user, for desk actions. */
+  actor: string | null;
+  detail: TimelineDetail;
 }
 
 export interface OpsMetrics {
@@ -116,10 +205,29 @@ export interface OpsMetrics {
   llm_cost_inr: string | null;
   cost_per_rescue_inr: string | null;
   median_minutes_to_rescue: number | null;
+  /** Cases whose customer got a first message (bot or desk). */
+  contacted: number;
+  resolved: number;
+  /** Conversations a person holds or held. */
+  escalated: number;
+  rto_confirmed: number;
+  /** Shares from 0 to 1, or null when the denominator is 0. */
+  rescued_share_of_contacted: number | null;
+  rescued_share_of_cases: number | null;
+  median_minutes_to_resolve: number | null;
+  median_minutes_to_first_contact: number | null;
+}
+
+export interface BrandList {
+  brands: string[];
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const RUPEES = /^\d+\.\d{2}$/;
+// The TMS's codes (NOT_FOUND) and ours (GUARD_NOT_COD): never free text.
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const HTTP_STATUS_MIN = 100;
+const HTTP_STATUS_MAX = 599;
 
 /** A conversation id from a URL segment: user input until proven otherwise. */
 export function isConversationId(value: string): boolean {
@@ -208,7 +316,65 @@ export function isConversationDetail(value: unknown): value is ConversationDetai
     isWebUrl(value.chat_url) &&
     isIsoTime(value.chat_link_expires_at) &&
     Array.isArray(value.messages) &&
-    value.messages.every(isDeskMessage)
+    value.messages.every(isDeskMessage) &&
+    Array.isArray(value.timeline) &&
+    value.timeline.every(isTimelineEvent)
+  );
+}
+
+/** Absent, or present and valid: the backend leaves out what an event does not carry. */
+function isOptional<T>(check: (value: unknown) => value is T, value: unknown): boolean {
+  return value === undefined || check(value);
+}
+
+function oneOf<T extends string>(options: readonly T[]): (value: unknown) => value is T {
+  return (value: unknown): value is T => isOneOf(options, value);
+}
+
+function isHttpStatus(value: unknown): value is number {
+  return isCount(value) && value >= HTTP_STATUS_MIN && value <= HTTP_STATUS_MAX;
+}
+
+function isErrorCode(value: unknown): value is string {
+  return isString(value) && ERROR_CODE.test(value);
+}
+
+function isParts(value: unknown): value is DraftPart[] {
+  return Array.isArray(value) && value.every(oneOf(DRAFT_PARTS));
+}
+
+function isAttempt(value: unknown): value is number {
+  return isCount(value) && value >= 1;
+}
+
+function isBoolean(value: unknown): value is boolean {
+  return typeof value === "boolean";
+}
+
+function isTimelineDetail(value: unknown): value is TimelineDetail {
+  return (
+    isRecord(value) &&
+    isOptional(oneOf(TMS_ACTIONS), value.action) &&
+    isOptional(oneOf(INTENTS), value.intent) &&
+    isOptional(oneOf(INTENT_SOURCES), value.source) &&
+    isOptional(isParts, value.parts) &&
+    isOptional(oneOf(PINCODE_RESULTS), value.pincode_result) &&
+    isOptional(isHttpStatus, value.http_status) &&
+    isOptional(isErrorCode, value.error_code) &&
+    isOptional(isBoolean, value.verified) &&
+    isOptional(oneOf(ESCALATION_REASONS), value.reason) &&
+    isOptional(oneOf(CASE_OUTCOMES), value.outcome) &&
+    isOptional(isAttempt, value.attempt)
+  );
+}
+
+function isTimelineEvent(value: unknown): value is TimelineEvent {
+  return (
+    isRecord(value) &&
+    isOneOf(CASE_EVENT_KINDS, value.kind) &&
+    isIsoTime(value.occurred_at) &&
+    isNullable(isString, value.actor) &&
+    isTimelineDetail(value.detail)
   );
 }
 
@@ -216,8 +382,15 @@ function isRupees(value: unknown): value is string {
   return isString(value) && RUPEES.test(value);
 }
 
+function isMinutes(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isShare(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
 export function isOpsMetrics(value: unknown): value is OpsMetrics {
-  const median = isRecord(value) ? value.median_minutes_to_rescue : undefined;
   return (
     isRecord(value) &&
     isCount(value.cases) &&
@@ -229,6 +402,18 @@ export function isOpsMetrics(value: unknown): value is OpsMetrics {
     isCount(value.llm_output_tokens) &&
     isNullable(isRupees, value.llm_cost_inr) &&
     isNullable(isRupees, value.cost_per_rescue_inr) &&
-    (median === null || (typeof median === "number" && Number.isFinite(median) && median >= 0))
+    isNullable(isMinutes, value.median_minutes_to_rescue) &&
+    isCount(value.contacted) &&
+    isCount(value.resolved) &&
+    isCount(value.escalated) &&
+    isCount(value.rto_confirmed) &&
+    isNullable(isShare, value.rescued_share_of_contacted) &&
+    isNullable(isShare, value.rescued_share_of_cases) &&
+    isNullable(isMinutes, value.median_minutes_to_resolve) &&
+    isNullable(isMinutes, value.median_minutes_to_first_contact)
   );
+}
+
+export function isBrandList(value: unknown): value is BrandList {
+  return isRecord(value) && Array.isArray(value.brands) && value.brands.every(isString);
 }

@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Conversation, Message, NdrCase
+from app.models.enums import CaseEventKind as Event
 from app.models.enums import (
     CaseOutcome,
     CaseStatus,
@@ -23,6 +24,7 @@ from app.services.bot_messages import NOTE_PROMISE_BLOCKED
 from app.services.outreach import OutreachResult, OutreachService
 from app.services.outreach_templates import opener
 from tests.factories import FIXED_ATTEMPT_TIME, make_new_case
+from tests.timeline import kinds, timeline
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -140,3 +142,25 @@ async def test_only_pending_cases_are_contacted_and_only_once(db_sessions: Sessi
 
     assert (first.opened, second.opened) == (1, 0)
     assert set(await conversations(db_sessions)) == {pending.id}
+
+
+async def test_contact_suppression_and_a_blocked_opener_are_on_the_timeline(
+    db_sessions: Sessions,
+) -> None:
+    contacted = await add_case(db_sessions)
+    suppressed = await add_case(db_sessions)
+    blocked = await add_case(db_sessions, brand="Free Delivery Mart")
+    async with db_sessions.begin() as session:
+        await SuppressionRepository(session).add(suppressed.customer_phone_hash)
+
+    await OutreachService(db_sessions).open_conversations()
+
+    assert await kinds(db_sessions, contacted.id) == [Event.NDR_RECEIVED, Event.CONTACTED]
+    assert await timeline(db_sessions, suppressed.id) == [
+        (Event.NDR_RECEIVED, {}),
+        (Event.RESOLVED, {"outcome": "suppressed"}),
+    ]
+    assert await timeline(db_sessions, blocked.id) == [
+        (Event.NDR_RECEIVED, {}),
+        (Event.ESCALATED, {"reason": "promise_blocked"}),
+    ]

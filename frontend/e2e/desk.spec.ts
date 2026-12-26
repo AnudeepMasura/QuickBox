@@ -39,6 +39,9 @@ test("the desk finds a case by AWB, takes it over and replies", async ({ page })
   await page.goto(`/desk?view=all&awb=${awb}`);
   await page.getByRole("link", { name: new RegExp(awb) }).click();
   await expect(page).toHaveURL(/\/desk\/[0-9a-f-]{36}/);
+  // The timeline as the real backend serves it: the desk refuses a shape it does not know.
+  await page.getByText("Case history").click();
+  await expect(page.getByText("NDR received from the TMS")).toBeVisible();
 
   await page.getByRole("button", { name: "Take over", exact: true }).click();
   const reply = page.getByLabel("Reply to the customer");

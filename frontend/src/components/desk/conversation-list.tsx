@@ -1,22 +1,38 @@
-import { Search } from "lucide-react";
+import { ListFilter, Search } from "lucide-react";
 import Form from "next/form";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
 
-import { listConversations } from "@/lib/ops/backend";
+import { CHAT_LANGUAGES } from "@/lib/chat/types";
+import { listBrands, listConversations } from "@/lib/ops/backend";
 import {
   deskState,
   formatSince,
+  LANGUAGE_LABELS,
   OUTCOME_LABELS,
   REASON_LABELS,
+  STATUS_LABELS,
   unhandledState,
   VIEW_LABELS,
   type DeskState,
 } from "@/lib/ops/display";
-import { conversationHref, deskListHref, MAX_AWB_LENGTH, type ParsedDeskQuery } from "@/lib/ops/search";
+import {
+  activeFilterCount,
+  conversationHref,
+  deskListHref,
+  MAX_AWB_LENGTH,
+  type DeskFilters,
+  type ParsedDeskQuery,
+} from "@/lib/ops/search";
 import { currentUser, opsClient, sessionToken, SIGN_IN_PATH } from "@/lib/ops/server";
-import { CONVERSATION_VIEWS, type ConversationSummary, type ConversationView } from "@/lib/ops/types";
+import {
+  CASE_STATUSES,
+  CONVERSATION_VIEWS,
+  REASON_CODES,
+  type ConversationSummary,
+  type ConversationView,
+} from "@/lib/ops/types";
 
 const EMPTY: Record<ConversationView, string> = {
   queue: "Nobody is waiting for a person. Hand-offs and abuse cases from the bot land here.",
@@ -35,7 +51,7 @@ function Tabs({ query, counts }: { query: ParsedDeskQuery; counts: Record<Conver
         return (
           <Link
             key={view}
-            href={deskListHref({ view, awb: query.awb, cursor: null })}
+            href={deskListHref({ ...query, view, cursor: null })}
             aria-current={current ? "page" : undefined}
             title={VIEW_LABELS[view].long}
             className={`flex shrink-0 items-center gap-1 border-b-2 px-1.5 pt-1 pb-2 text-[0.9375rem] focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-desk-ink ${
@@ -60,10 +76,23 @@ function Tabs({ query, counts }: { query: ParsedDeskQuery; counts: Record<Conver
   );
 }
 
+/** The URL names (search.ts) as hidden fields: a GET form sends only what it holds. */
+function KeepFilters({ filters }: { filters: DeskFilters }) {
+  return (
+    <>
+      {filters.brand === null ? null : <input type="hidden" name="brand" value={filters.brand} />}
+      {filters.reason === null ? null : <input type="hidden" name="reason" value={filters.reason} />}
+      {filters.language === null ? null : <input type="hidden" name="language" value={filters.language} />}
+      {filters.status === null ? null : <input type="hidden" name="status" value={filters.status} />}
+    </>
+  );
+}
+
 function AwbSearch({ query }: { query: ParsedDeskQuery }) {
   return (
     <Form action="/desk" className="px-3 py-2.5" role="search">
       {query.view === "queue" ? null : <input type="hidden" name="view" value={query.view} />}
+      <KeepFilters filters={query.filters} />
       <label htmlFor="awb-search" className="sr-only">
         Find a shipment by AWB
       </label>
@@ -95,7 +124,7 @@ function AwbSearch({ query }: { query: ParsedDeskQuery }) {
         <p className="mt-1.5 text-sm text-desk-muted">
           Showing AWB <span className="font-semibold text-desk-ink">{query.awb}</span> only.{" "}
           <Link
-            href={deskListHref({ view: query.view, awb: null, cursor: null })}
+            href={deskListHref({ ...query, awb: null, cursor: null })}
             className="font-medium text-desk-ink underline underline-offset-2"
           >
             Clear
@@ -103,6 +132,106 @@ function AwbSearch({ query }: { query: ParsedDeskQuery }) {
         </p>
       ) : null}
     </Form>
+  );
+}
+
+const SELECT =
+  "w-full min-w-0 rounded-md border border-desk-rule bg-desk-paper px-2 py-1 text-sm focus-visible:border-desk-ink focus-visible:outline-2 focus-visible:outline-desk-ink/30";
+
+function Choice({
+  name,
+  label,
+  value,
+  options,
+}: {
+  name: keyof DeskFilters;
+  label: string;
+  value: string | null;
+  options: readonly { value: string; label: string }[];
+}) {
+  const id = `filter-${name}`;
+  return (
+    <div className="min-w-0">
+      <label htmlFor={id} className="text-sm text-desk-muted">
+        {label}
+      </label>
+      <select id={id} name={name} defaultValue={value ?? ""} className={SELECT}>
+        <option value="">Any</option>
+        {options.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+/** Brand, failure reason, language, status: a plain GET form, so a filtered list is a link. */
+function Filters({ query, brands }: { query: ParsedDeskQuery; brands: string[] }) {
+  const active = activeFilterCount(query.filters);
+  const { brand } = query.filters;
+  // A brand from a shared link stays selectable even when it has no conversation now.
+  const brandNames = brand !== null && !brands.includes(brand) ? [brand, ...brands] : brands;
+  return (
+    <details open={active > 0} className="border-t border-desk-rule px-3 py-2">
+      <summary className="flex cursor-pointer items-center gap-1.5 text-[0.9375rem] font-medium">
+        <ListFilter aria-hidden className="size-4 text-desk-muted" />
+        Filters
+        {active > 0 ? (
+          <span className="rounded-full bg-desk-ink px-1.5 text-[0.8125rem] text-desk-paper tabular-nums">
+            {active}
+            <span className="sr-only"> set</span>
+          </span>
+        ) : null}
+      </summary>
+      <Form action="/desk" className="mt-2">
+        {query.view === "queue" ? null : <input type="hidden" name="view" value={query.view} />}
+        {query.awb === null ? null : <input type="hidden" name="awb" value={query.awb} />}
+        <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+          <Choice
+            name="brand"
+            label="Brand"
+            value={brand}
+            options={brandNames.map((name) => ({ value: name, label: name }))}
+          />
+          <Choice
+            name="reason"
+            label="Failure reason"
+            value={query.filters.reason}
+            options={REASON_CODES.map((code) => ({ value: code, label: REASON_LABELS[code] }))}
+          />
+          <Choice
+            name="language"
+            label="Language"
+            value={query.filters.language}
+            options={CHAT_LANGUAGES.map((code) => ({ value: code, label: LANGUAGE_LABELS[code] }))}
+          />
+          <Choice
+            name="status"
+            label="Case status"
+            value={query.filters.status}
+            options={CASE_STATUSES.map((status) => ({ value: status, label: STATUS_LABELS[status] }))}
+          />
+        </div>
+        <div className="mt-2.5 flex items-center gap-4">
+          <button
+            type="submit"
+            className="rounded-md bg-desk-ink px-3 py-1 text-sm font-medium text-desk-paper focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-desk-ink"
+          >
+            Apply filters
+          </button>
+          {active > 0 ? (
+            <Link
+              href={deskListHref({ view: query.view, awb: query.awb, cursor: null })}
+              className="text-sm font-medium underline underline-offset-2"
+            >
+              Clear filters
+            </Link>
+          ) : null}
+        </div>
+      </Form>
+    </details>
   );
 }
 
@@ -183,9 +312,10 @@ export async function ConversationList({
   query: ParsedDeskQuery;
   selectedId: string | null;
 }) {
-  const [user, outcome] = await Promise.all([
+  const [user, outcome, brands] = await Promise.all([
     currentUser(),
     sessionToken().then((token) => listConversations(opsClient(), token, query)),
+    sessionToken().then((token) => listBrands(opsClient(), token)),
   ]);
   if (outcome.kind === "unauthorized") redirect(SIGN_IN_PATH);
   // Read after the request data: this list is never prerendered with a stale clock.
@@ -214,9 +344,16 @@ export async function ConversationList({
     <>
       <Tabs query={query} counts={counts} />
       <AwbSearch query={query} />
+      <Filters query={query} brands={brands} />
       <div className="min-h-0 flex-1 overflow-y-auto border-t border-desk-rule">
         {items.length === 0 ? (
-          <Notice>{query.awb === null ? EMPTY[query.view] : "No conversation with that AWB in this view."}</Notice>
+          <Notice>
+            {query.awb !== null
+              ? "No conversation with that AWB in this view."
+              : activeFilterCount(query.filters) > 0
+                ? "No conversation in this view matches the filters."
+                : EMPTY[query.view]}
+          </Notice>
         ) : (
           <ul aria-label={VIEW_LABELS[query.view].long}>
             {items.map((conversation) => (

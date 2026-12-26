@@ -249,7 +249,14 @@ bash scripts/check-sensitive-files.sh
   never a rescue. Abuse cases (`ended_politely`) sit on the queue until picked up and stay
   closed. After a desk action the route drains waiting customer messages
   (`answer_in_background`). Rescued = `RESCUE_OUTCOMES` in `ops_metrics.py`; with no LLM
-  prices the cost is `None`, never 0.
+  prices the cost is `None`, never 0. Every rate names its denominator and is `None` over 0;
+  a rescue is a TMS write, never reported as a delivery.
+- **Case timeline** (`case_events`, docs/10): a change records its `CaseEvent` with
+  `CaseEventRepository.add()` **in the same transaction**. The detail is a `CaseEventDetail`
+  (closed values only: enums, part names, HTTP status, error-code shape, counts); never a
+  free-text field, so the timeline holds no PII and needs no retention. The API serves only
+  the fields an event carries. Code that deletes cases (demo data, test cleanups) deletes
+  their events first.
 - **Evaluation harness** (`docs/11-evaluation-harness.md`): `evals.replay` drives the real
   services (never a copy of their logic) in a throwaway `rf_eval_*` schema against the TMS
   double; the policy and `TmsWriteService` share one fixed clock. It prints counts and
@@ -295,9 +302,10 @@ bash scripts/check-sensitive-files.sh
   (`src/lib/ops/backend.ts`, answers validated in `types.ts`); every change is a Server
   Action in `(desk)/actions.ts`. The token never reaches client code. Decision logic stays
   in tested functions in `src/lib/ops/` (`deskState`, `actionResult`, `chatLinkFor`, metrics
-  rows), and a `switch` on `DeskState` ends with `unhandledState()` so a new state fails the
-  typecheck. Data reaches a client component only where it is shown (the chat link: holder
-  only, `chatLinkFor`). The status page (`/`) needs a desk session.
+  rows), and a `switch` on `DeskState` ends with `unhandledState()` (on a timeline event kind,
+  `unhandledKind()` in `timelineText`) so a new value fails the typecheck. The list's filters
+  live in the URL (`brand`, `reason`, `language`, `status`; `search.ts`). Data reaches a
+  client component only where it is shown (the chat link: holder only, `chatLinkFor`). The status page (`/`) needs a desk session.
   The customer chat (`src/app/chat`) shows Dellivery only, never internal branding.
   The customer's browser reaches the backend only through Route Handlers
   (`src/app/api/chat`); its link token stays in the URL fragment and the `X-Chat-Token` header.

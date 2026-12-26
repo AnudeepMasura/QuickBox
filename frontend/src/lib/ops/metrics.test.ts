@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { METRICS } from "@/lib/ops/fixtures";
-import { costMeter, outcomeRows, RESCUE_OUTCOMES, statusRows } from "@/lib/ops/metrics";
+import { costMeter, funnelRows, outcomeRows, RESCUE_OUTCOMES, statusRows, timeRows } from "@/lib/ops/metrics";
 import { isOpsMetrics, type OpsMetrics } from "@/lib/ops/types";
 
 function metrics(overrides: Partial<OpsMetrics> = {}): OpsMetrics {
@@ -88,5 +88,93 @@ describe("costMeter", () => {
 
     expect(result.over).toBe(meter.over);
     expect(result.position).toBeCloseTo(meter.position);
+  });
+});
+
+describe("funnelRows (Phase 17)", () => {
+  it("names every rate's denominator", () => {
+    expect(funnelRows(metrics())).toEqual([
+      { label: "NDRs received", count: 10, rate: null, note: null },
+      { label: "Customers contacted", count: 8, rate: "80% of NDRs", note: null },
+      { label: "Cases closed", count: 4, rate: "40% of NDRs", note: null },
+      {
+        label: "Rescued",
+        count: 3,
+        rate: "38% of customers contacted, 30% of NDRs",
+        note: "A rescue written to the TMS, not a delivery",
+      },
+      { label: "Handed to a person", count: 2, rate: "25% of customers contacted", note: null },
+      { label: "Returns confirmed (RTO)", count: 1, rate: "10% of NDRs", note: null },
+      {
+        label: "Delivered after a rescue",
+        count: null,
+        rate: null,
+        note: "Not available: the TMS sandbox reports no deliveries",
+      },
+    ]);
+  });
+
+  it("shows no rate over nothing", () => {
+    const empty = metrics({
+      cases: 0,
+      contacted: 0,
+      resolved: 0,
+      rescued: 0,
+      escalated: 0,
+      rto_confirmed: 0,
+      rescued_share_of_contacted: null,
+      rescued_share_of_cases: null,
+    });
+
+    expect(funnelRows(empty).map((row) => row.rate)).toEqual([null, null, null, null, null, null, null]);
+  });
+});
+
+describe("funnel rates near the ends", () => {
+  it("never rounds a few cases to 0% or nearly all to 100%", () => {
+    const rows = funnelRows(
+      metrics({
+        cases: 2006,
+        contacted: 2005,
+        resolved: 3,
+        rescued: 2,
+        rescued_share_of_contacted: 2 / 2005,
+        rescued_share_of_cases: 2 / 2006,
+      }),
+    );
+    const rate = (label: string) => rows.find((row) => row.label === label)?.rate;
+
+    expect(rate("Customers contacted")).toBe("over 99% of NDRs");
+    expect(rate("Cases closed")).toBe("under 1% of NDRs");
+    expect(rate("Rescued")).toBe("under 1% of customers contacted, under 1% of NDRs");
+  });
+
+  it("keeps 0% and 100% for none and all", () => {
+    const rows = funnelRows(metrics({ cases: 4, contacted: 4, resolved: 0 }));
+
+    expect(rows[1]?.rate).toBe("100% of NDRs");
+    expect(rows[2]?.rate).toBe("0% of NDRs");
+  });
+});
+
+describe("timeRows (Phase 17)", () => {
+  it("compares each median with the pilot's target", () => {
+    expect(timeRows(metrics())).toEqual([
+      { label: "Failed attempt to first message", minutes: 12, target: "Target: within 30 min", met: true },
+      { label: "Failed attempt to case closed", minutes: 95, target: "Target: under 2 h", met: true },
+      { label: "Failed attempt to rescue", minutes: 42.5, target: null, met: null },
+    ]);
+  });
+
+  it("says when a target is missed and when nothing is measured yet", () => {
+    const rows = timeRows(
+      metrics({ median_minutes_to_first_contact: 45, median_minutes_to_resolve: null, median_minutes_to_rescue: null }),
+    );
+
+    expect(rows.map((row) => [row.minutes, row.met])).toEqual([
+      [45, false],
+      [null, null],
+      [null, null],
+    ]);
   });
 });
