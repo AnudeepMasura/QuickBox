@@ -651,6 +651,10 @@ async def test_without_an_address_in_play_the_llm_is_still_asked() -> None:
         "ग्राम रामपुर, पोस्ट भदोही, जिला मिर्ज़ापुर",
         "நான் வீடு மாறிவிட்டேன், இப்போது தாம்பரம்",  # I moved house, now Tambaram
         "நான் இப்போது தாம்பரத்தில் வசிக்கிறேன்",  # I now live in Tambaram
+        # Phase 18 review: "to me" / "to my home" with a place after it.
+        "deliver to me at Kamala Mansion, Mysore",
+        "send it to my home, Kamala Mansion, Mysore",
+        "send it to me in Kothrud",
     ],
 )
 async def test_an_address_in_an_unfamiliar_format_never_reaches_the_llm(message: str) -> None:
@@ -682,6 +686,47 @@ async def test_ordinary_messages_still_reach_the_llm(message: str) -> None:
     await UnderstandingAgent(llm).understand(message)
 
     assert len(llm.calls) == 1
+
+
+# ---------- a firm refusal (R-14, Phase 18 review) ----------
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "I never ordered this",
+        "I told you, I never ordered this",
+        "मुझे नहीं चाहिए, वापस भेज दो",
+        "எனக்கு வேண்டாம்",
+        "mujhe nahi chahiye",
+    ],
+)
+async def test_a_plain_refusal_is_firm(message: str) -> None:
+    understanding = await UnderstandingAgent(FakeLlm()).understand(message)
+
+    assert understanding.intent is Intent.RETURN_ORDER
+    assert understanding.firm_refusal
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "I never ordered this?",  # a question is never a yes, nor what stands for one
+        "I never ordered this, but my brother might have, let me check",
+        "maybe I don't want it",
+        "wait, I never ordered this",
+        "shayad bhai ne kiya ho, mujhe nahi chahiye",
+        "मुझे नहीं चाहिए लेकिन पहले देख लूँ",
+        "எனக்கு வேண்டாம், ஆனால் கேட்டுவிட்டு சொல்கிறேன்",
+        "I never ordered this " + "and I am really not happy about it " * 3,  # long
+    ],
+)
+async def test_a_hedged_or_questioning_refusal_is_not_firm(message: str) -> None:
+    understanding = await UnderstandingAgent(FakeLlm({"intent": "return_order"})).understand(
+        message
+    )
+
+    assert not understanding.firm_refusal
 
 
 # ---------- prompt injection (Phase 18) ----------

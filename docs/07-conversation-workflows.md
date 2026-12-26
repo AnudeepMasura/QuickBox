@@ -56,7 +56,10 @@ and a second unclear message end the bot's part from any stage.
 8. **Pay online / return the order** → read back the prepaid switch / RTO. A refusal
    said **again** in answer to the RTO read-back marks the RTO (R-14, kickoff: "If they
    insist, we mark RTO. Don't fight."; Phase 18). Only the rules' reading counts (the LLM
-   never decides a write) and only a message sent after the read-back (`read_back_id`).
+   never decides a write), only a **firm** refusal (`firm_refusal`: the whole message, no
+   question mark, at most 12 words, no hedge or "but" such as "let me check", "shayad",
+   "लेकिन", "ஆனால்"; the gates of a yes), and only a message sent after the read-back
+   (`read_back_id`). Anything else gets the read-back again.
 9. **Address** → merge the parts into the draft. Then: invalid pincode (5 or 7 digits)
    → ask again, without asking the TMS. Missing house/street → ask for the full address.
    Missing pincode → ask for it. Missing landmark → ask for it (Phase 18: the kickoff asks for
@@ -194,7 +197,7 @@ future path ever forgets it, the reply after a write still sees the desk and sta
 | 5 | House number, landmark, valid pincode | `parse_address` (line1 needs a digit), `_address` (landmark asked before the check), 5/7 digits refused locally | `test_an_address_without_a_landmark_asks_for_one_before_any_check`, `test_an_address_without_a_landmark_gets_one_before_the_read_back` |
 | 6 | TMS pincode serviceability | `check_pincode` → `GET /v1/pincodes/{pin}` before the read-back, capped (`MAX_PINCODE_CHECKS`) | `test_a_full_address_is_checked_with_the_tms_before_the_read_back`, `test_a_pincode_that_cannot_be_used_is_asked_for_again` |
 | 7 | Prepaid via the TMS's payment link | `POST …/payment-mode` only; the TMS makes and sends the link (docs/03); COD only (`GUARD_NOT_COD`) | `test_no_reply_carries_a_link_of_its_own`, the `GUARD_NOT_COD` tests |
-| 8 | Confirmed refusal or persistent denial → RTO | read-back + yes, or the refusal repeated after the read-back (rules only) | `test_a_refusal_repeated_after_the_return_read_back_marks_rto`, `test_the_llm_s_reading_of_a_refusal_never_marks_rto`, `test_a_customer_who_insists_they_never_ordered_it_gets_an_rto` |
+| 8 | Confirmed refusal or persistent denial → RTO | read-back + yes, or the refusal repeated after the read-back (rules only) | `test_a_refusal_repeated_after_the_return_read_back_marks_rto`, `test_a_refusal_that_is_not_firm_is_read_back_again`, `test_the_llm_s_reading_of_a_refusal_never_marks_rto`, `test_a_customer_who_insists_they_never_ordered_it_gets_an_rto`, `test_a_hedged_refusal_at_the_read_back_writes_nothing` |
 | 9 | One reminder, then a person | `NoReplyService` (`reminder_used`) | `tests/integration/test_no_reply.py` |
 | 10 | Abuse → polite close | `local_request` (insults aimed at us, not at a product; the brand's own name excluded) → `ENDED_POLITELY` | `test_an_insult_aimed_at_us_is_abuse`, `test_borderline_words_not_aimed_at_us_stay_with_the_llm`, `test_the_brand_s_own_name_never_ends_the_conversation` |
 | 11 | Off-topic → redirect | `OFF_TOPIC` → `REDIRECT` + the pending question | `test_an_off_topic_question_is_steered_back_to_the_pending_question` |

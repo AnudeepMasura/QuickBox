@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from app.nlu.requests import Request, local_request
+from app.nlu.requests import Request, is_hedged, local_request
 
 
 @pytest.mark.parametrize(
@@ -136,6 +136,13 @@ def test_insult_words_not_aimed_at_anyone_else_go_to_the_llm(text: str) -> None:
 def test_hostile_input_stays_fast(text: str) -> None:
     started = time.perf_counter()
     local_request(text)
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize("text", ["but " * 5000, "pata " * 5000, "a" * 20000])
+def test_the_hedge_check_stays_fast(text: str) -> None:
+    started = time.perf_counter()
+    is_hedged(text)
     assert time.perf_counter() - started < 1.0
 
 

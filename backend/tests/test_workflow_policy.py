@@ -482,7 +482,7 @@ def _return_read_back_sent() -> ConversationState:
 def test_a_refusal_repeated_after_the_return_read_back_marks_rto() -> None:
     # R-14 (kickoff): "If they insist, we mark RTO. Don't fight." Phase 18: a
     # persistent denial leads to RTO, without a fight over the word "yes".
-    decision = step(_return_read_back_sent(), understood(Intent.RETURN_ORDER))
+    decision = step(_return_read_back_sent(), understood(Intent.RETURN_ORDER, firm_refusal=True))
 
     assert decision.write == RtoRequest(reason=RTO_REASON)
     assert decision.state.stage is Stage.SUBMITTING
@@ -492,7 +492,12 @@ def test_a_refusal_repeated_after_the_return_read_back_marks_rto() -> None:
 def test_a_refusal_sent_before_the_read_back_reached_them_is_not_insisting() -> None:
     state = _return_read_back_sent()
 
-    decision = decide(state, understood(Intent.RETURN_ORDER), now=NOW, message_id=READ_BACK_ID - 1)
+    decision = decide(
+        state,
+        understood(Intent.RETURN_ORDER, firm_refusal=True),
+        now=NOW,
+        message_id=READ_BACK_ID - 1,
+    )
 
     assert decision.write is None
     assert decision.replies == (Reply.CONFIRM_RTO,)
@@ -500,10 +505,21 @@ def test_a_refusal_sent_before_the_read_back_reached_them_is_not_insisting() -> 
 
 def test_the_llm_s_reading_of_a_refusal_never_marks_rto() -> None:
     # The LLM never decides a write: its "return" is read back again, never written.
-    decision = step(_return_read_back_sent(), understood(Intent.RETURN_ORDER, source=Source.LLM))
+    decision = step(
+        _return_read_back_sent(),
+        understood(Intent.RETURN_ORDER, source=Source.LLM, firm_refusal=True),
+    )
 
     assert decision.write is None
     assert decision.state.stage is Stage.CONFIRMING
+    assert decision.replies == (Reply.CONFIRM_RTO,)
+
+
+def test_a_refusal_that_is_not_firm_is_read_back_again() -> None:
+    # A question or a hedge ("…but let me check") is not insisting: no write without a yes.
+    decision = step(_return_read_back_sent(), understood(Intent.RETURN_ORDER))
+
+    assert decision.write is None
     assert decision.replies == (Reply.CONFIRM_RTO,)
 
 

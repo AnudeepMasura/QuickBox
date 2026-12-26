@@ -336,7 +336,8 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
 - **Re-attempts:** today to +3 days in **IST**, never Sunday, slots `morning|afternoon|evening`.
 - **Confirm before any TMS write**: read the change back, wait for an explicit yes. One
   exception (R-14, kickoff "if they insist, we mark RTO"): a refusal said again in answer to
-  the RTO read-back marks the RTO, read by the rules only, after the read-back.
+  the RTO read-back marks the RTO, read by the rules only, after the read-back, and only a
+  firm one (`firm_refusal`: whole message, no question, no hedge or "but").
 - **Prepaid switch only for a COD order** (`GUARD_NOT_COD`): a second switch makes the
   TMS send the customer another payment link.
 - **Address:** house number (line1 needs a digit), landmark and pincode, all three before the

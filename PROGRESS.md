@@ -2414,11 +2414,30 @@ are confirmed.
 - No frontend code changed: `npm run lint`, `typecheck` and `build` were not re-run; the unit
   and browser tests were (the browser tests drive the real backend).
 
+### Review of the commit (automated security review, two findings, both fixed)
+
+1. **The RTO insistence path was looser than a yes.** Any refusal the rules settled counted,
+   so "I never ordered this?" or "I never ordered this, but my brother might have, let me
+   check" at the RTO read-back would have marked the RTO. Now the rules mark a refusal
+   `firm_refusal` only with the gates of a yes: the whole message (never cut), no question
+   mark, at most 12 words, and no hedge or "but" in any of the four languages (`is_hedged`,
+   generous on purpose: a missed firm refusal costs one more read-back). The policy requires
+   the flag. Agent, policy and service tests failed first; with the gate removed, the policy
+   and service tests fail again.
+2. **"to me" / "to my home" let a place after it through.** "deliver to me at Kamala Mansion,
+   Mysore" and "send it to my home, Kamala Mansion, Mysore" reached the LLM (as they did
+   before Phase 18). Now a place after the recipient counts ("at / in / near <place>", or a
+   comma and two capitalised words); a time does not ("at 5 pm", "in the evening", "in 2
+   days", "at home"). Tests failed first; a lower-case place name after a comma is still
+   the known limit.
+
+Replays unchanged after both: pack 300/300, held-out 62/62, oracle 35 calls.
+
 ### Verification
 
 | Check | Result |
 |---|---|
-| Backend suite | `uv run pytest -p no:randomly`: **2100 passed, 4 skipped** (opt-in live), **1 failed** (the known timing test above) |
+| Backend suite | `uv run pytest -p no:randomly`: **2100 passed, 4 skipped** (opt-in live), **1 failed** (the known timing test above). After the review fixes: **2123 passed, 4 skipped, 0 failed** (the timing test passed that run; Phase 19's red tests in `test_eval_recording.py` and `test_eval_render.py`, not part of this fix, left out of the run) |
 | Backend lint and schema | `ruff check`, `ruff format --check`: clean; `alembic check`: no new operations (no model change) |
 | Frontend | `npm test`: **401 passed** (19 files) |
 | Browser tests | `npm run e2e` (Chrome, standalone server, real backend): **9 passed** |

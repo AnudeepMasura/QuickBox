@@ -36,7 +36,7 @@ from app.nlu.confirmation import Confirmation, asks_a_question, confirmation
 from app.nlu.language import detect_language
 from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
-from app.nlu.requests import Request, local_request
+from app.nlu.requests import Request, is_hedged, local_request
 from app.nlu.schedule import day_offset, slot, weekday
 from app.nlu.text import PHONE_NUMBER, clauses, tidy, words
 from app.security.promises import reads_as_a_promise
@@ -59,6 +59,8 @@ PINCODE_REPLY_MAX_OTHER_WORDS = 3
 # "Krishna Sweets", "the temple behind the bus stand": a landmark is a name, not a
 # sentence. A longer answer to our landmark question may say something else.
 LANDMARK_MAX_WORDS = 6
+# "I told you, I never ordered this": insisting is short. A longer refusal is read back.
+FIRM_REFUSAL_MAX_WORDS = 12
 # Dropped from the end of a landmark answer ("Canara Bank ATM."): never part of the place.
 _TRAILING_MARKS = ".,;:!\u0964"
 
@@ -130,6 +132,9 @@ class Understanding(BaseModel):
     weekday: int | None = Field(default=None, ge=0, le=6)
     slot: Slot | None = None
     address: AddressParse | None = None
+    # A return request said plainly enough to stand for the yes at the RTO read-back
+    # (R-14, "if they insist"): set by the rules only (see `_is_firm_refusal`).
+    firm_refusal: bool = False
     # Set when the LLM answered (Q4: cost per conversation).
     usage: LlmUsage | None = None
     model: str | None = None
@@ -190,7 +195,7 @@ def read_locally(message: str) -> Understanding | None:
         return decided
     if _withhold_for_address(message, redact(bounded_message(message))):
         return _withheld(signals)
-    return _settled_request(signals)
+    return _settled_request(signals, message)
 
 
 class UnderstandingAgent:
@@ -245,7 +250,7 @@ class UnderstandingAgent:
             return {"understanding": _withheld(signals)}
         if state["context"].expecting_address:
             return {"understanding": _not_sent(signals)}
-        request = _settled_request(signals)
+        request = _settled_request(signals, state["message"])
         if request is not None:
             return {"understanding": request}
         cut = len(state["message"]) > MESSAGE_MAX_CHARS or len(redacted) > LLM_MESSAGE_MAX_CHARS
@@ -419,7 +424,7 @@ def _landmark_answer(message: str, signals: _Signals) -> Understanding | None:
     )
 
 
-def _settled_request(signals: _Signals) -> Understanding | None:
+def _settled_request(signals: _Signals, message: str) -> Understanding | None:
     """A clear request, once no address sign and no address question are in play."""
     request = signals.request
     if request is None or signals.asks_for_money:
@@ -429,7 +434,21 @@ def _settled_request(signals: _Signals) -> Understanding | None:
     if request in (Request.RETURN, Request.ABUSE) and signals.mentions_a_time:
         return None
     return Understanding(
-        intent=_REQUEST_INTENT[request], source=Source.RULES, language=signals.language
+        intent=_REQUEST_INTENT[request],
+        source=Source.RULES,
+        language=signals.language,
+        firm_refusal=request is Request.RETURN and _is_firm_refusal(message, signals),
+    )
+
+
+def _is_firm_refusal(message: str, signals: _Signals) -> bool:
+    """The same gates as a yes (R-15): the whole message, never cut, and no question.
+    Also short, with no hedge or "but" ("…but let me check with my brother")."""
+    return (
+        len(message) <= MESSAGE_MAX_CHARS
+        and not signals.asks_a_question
+        and len(words(message)) <= FIRM_REFUSAL_MAX_WORDS
+        and not is_hedged(message)
     )
 
 

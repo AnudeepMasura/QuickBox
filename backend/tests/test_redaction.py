@@ -485,6 +485,11 @@ def test_a_message_about_an_address_is_recognised(text: str) -> None:
         "postpone it to friday",
         "I will pay C.O.D., no problem",
         "office me hoon, shaam ko aao",  # at the office: a time, not a new place
+        "deliver to me at 5 pm",
+        "please deliver to me in the evening",
+        "send it to me in 2 days",
+        "send it to me at home",
+        "send it to me at the earliest",
         "mujhe pata nahi, post kab aayega",
     ],
 )
@@ -501,6 +506,8 @@ def test_other_messages_are_not_about_an_address(text: str) -> None:
         "send it to " * 20_000 + "me",
         "c / " * 20_000,
         "office pe " * 20_000,
+        "send it to me at " * 20_000,
+        "send it to my home, " * 20_000,
     ],
 )
 def test_the_address_talk_check_stays_linear_on_a_flood(text: str) -> None:

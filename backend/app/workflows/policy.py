@@ -325,12 +325,14 @@ def _insists_on_the_return(
 ) -> bool:
     """R-14 (kickoff): "If they insist, we mark RTO. Don't fight." The refusal, said
     again in answer to our return read-back, is that insistence. Only the rules'
-    reading counts (the LLM never decides a write), and only a message sent after
-    the read-back reached the customer."""
+    reading counts (the LLM never decides a write), only a firm one (no question,
+    hedge or "but": the gates of a yes), and only a message sent after the read-back
+    reached the customer."""
     return (
         state.stage is Stage.CONFIRMING
         and state.draft.action is TmsActionType.RTO
         and understanding.source is Source.RULES
+        and understanding.firm_refusal
         and _answers_the_read_back(state.draft, message_id)
     )
 

@@ -323,6 +323,62 @@ _FIRST_PERSON = frozenset(
 )
 
 
+# A hedge or a "but": the customer is not sure yet ("…but let me check with my brother").
+# Such a refusal is no insistence (R-14): it never stands for the yes at the RTO read-back.
+# Generous on purpose: a firm refusal missed here only means one more read-back.
+_HEDGE_PHRASES = _normalized(
+    "but ",
+    "maybe",
+    "perhaps",
+    "might ",
+    "not sure",
+    "let me",
+    "check",
+    "wait",
+    "hold on",
+    "ask my",
+    "later",
+    "dont know",
+    "lekin",
+    "par ",
+    "magar",
+    "shayad",
+    "pata nahi",
+    "puch",
+    "pooch",
+    "ruko",
+    "rukiye",
+    "baad me",
+    "dekh",
+    "लेकिन",
+    "पर ",
+    "मगर",
+    "शायद",
+    "पता नहीं",
+    "पूछ",
+    "रुको",
+    "रुकिए",
+    "बाद में",
+    "देख",
+    "ஆனால்",
+    "ஆனா ",
+    "ஒருவேளை",
+    "தெரியல",
+    "தெரியவில்லை",
+    "கேட்டு",
+    "இருங்க",
+    "அப்புறம்",
+    "பிறகு",
+    "பார்த்து",
+)
+# A trailing space survives _normalized(): "but " must end a word ("button" is no hedge).
+_HEDGES = re.compile("(?<!\\S)(?:" + "|".join(re.escape(p) for p in _HEDGE_PHRASES) + ")")
+
+
+def is_hedged(text: str) -> bool:
+    return _HEDGES.search(normalize(text) + " ") is not None
+
+
 def local_request(text: str, *, brand: str | None = None) -> Request | None:
     """`brand`: the case's brand, whose name is never an insult (a pilot brand is
     called Bewakoof, "fool")."""

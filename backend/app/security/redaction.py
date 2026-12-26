@@ -433,6 +433,20 @@ _SENT_TO_A_PLACE = re.compile(
     r" to (?!(?:me|us|him|her|them|you|home|my (?:home|house|email|mail|number|phone|whatsapp)"
     r"|the (?:seller|sender|brand|company))(?!\w))(?![^\s@]{0,64}@)\w"
 )
+# "deliver to me at Kamala Mansion", "send it to me in Kothrud": the recipient is
+# excluded above, the place after it is not. A time is no place ("at 5 pm", "in the
+# evening", "in 2 days", "at home", "at the earliest").
+_SENT_TO = (
+    r"(?<!\w)(?:deliver|send|bring|drop|ship)(?: it| this| the (?:parcel|package|order|item))?"
+    r" to (?:me|us|him|her|them|you|home|my (?:home|house))"
+)
+_SENT_TO_SOMEONE_THERE = re.compile(
+    _SENT_TO + r" (?:at|in|near|opposite|behind) (?!(?:\d|(?:the (?:morning|afternoon|evening"
+    r"|earliest|latest)|home|night|noon|once|time|any ?time|my (?:home|house))(?!\w)))\w"
+)
+# "send it to my home, Kamala Mansion, Mysore": a name of two capitalised words after
+# the comma (case kept, so "…to my house, I am home now" is no place).
+_SENT_TO_SOMEONE_NAMED_PLACE = re.compile(rf"(?i:{_SENT_TO}), [A-Z][a-z]+ [A-Z][a-z]+")
 # Care of, son / daughter / wife of: Indian postal addresses ("c/o Sharma Store",
 # "S/o Ramesh"). The slash is required: "C.O.D." is a way to pay.
 _CARE_OF = re.compile(r"(?<!\w)[cdsw] ?/ ?o(?!\w)")
@@ -455,10 +469,18 @@ def talks_about_an_address(text: str) -> bool:
         for match in _NUMBER_BEFORE_A_NAME.finditer(tidied)
     ):
         return True
+    if _SENT_TO_SOMEONE_NAMED_PLACE.search(tidied) is not None:
+        return True
     lowered = tidied.casefold()
     return any(
         pattern.search(lowered) is not None
-        for pattern in (_SENT_TO_A_NUMBER, _SENT_TO_A_PLACE, _CARE_OF, _SENT_TO_WORK)
+        for pattern in (
+            _SENT_TO_A_NUMBER,
+            _SENT_TO_A_PLACE,
+            _SENT_TO_SOMEONE_THERE,
+            _CARE_OF,
+            _SENT_TO_WORK,
+        )
     )
 
 

@@ -384,6 +384,15 @@ async def test_a_customer_who_insists_they_never_ordered_it_gets_an_rto(world: W
     assert world.llm.calls == []  # the rules read both messages
 
 
+async def test_a_hedged_refusal_at_the_read_back_writes_nothing(world: World) -> None:
+    await world.say("I never ordered this")
+
+    await world.say("I never ordered this, but let me check with my brother")
+
+    assert world.tms.calls() == []
+    assert (await world.case()).status is CaseStatus.IN_PROGRESS
+
+
 async def test_an_llm_talked_into_a_yes_writes_nothing_without_a_read_back(
     world: World,
 ) -> None:
