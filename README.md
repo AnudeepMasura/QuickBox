@@ -23,7 +23,7 @@ Measured on this machine; how each is produced is in
 | Held-out set, 62 synthetic conversations written before the last rule changes, rules only | 61 / 62 |
 | Gemini on the pack | **not measured**: no Gemini key was available |
 | Safety checks in every replay above: one write at most (`safety/one_write`), no promise words (`safety/no_promise`), no phone number or address in an LLM prompt (`privacy/llm`) | passed in every conversation |
-| Backend tests / frontend unit tests / browser tests (Chrome) | 1754 passed, 4 opt-in live tests skipped / 319 passed / 9 passed (browser tests last run in Phase 14) |
+| Backend tests / frontend unit tests / browser tests (Chrome) | 1754 passed, 4 opt-in live tests skipped / 320 passed / 9 passed (browser tests last run in Phase 14) |
 
 ## Stack
 
@@ -286,8 +286,10 @@ run the worker so it pulls shipments from the sandbox feed and open one of those
   challenge's contract. Off by default and refused in production; the key reaches only
   the cases it created. Run an evaluation on its own database
   ([docs/13-evaluator-api.md](docs/13-evaluator-api.md)).
-- **Docker and CI** are reviewed, not run: Docker is not installed on the build machine
+- **Docker** is reviewed, not run: Docker is not installed on the build machine
   (a deliberate choice). Run the images once on the deploy platform before go-live.
+  CI runs on GitHub and passes (backend, frontend build, sensitive-files guard); the
+  browser tests are not in CI.
 - **Decisions for Dellivery:** the personal-data retention period (default 90 days), the
   LLM prices for the cost figure, and the open questions in
   [docs/04-open-questions-and-risks.md](docs/04-open-questions-and-risks.md).

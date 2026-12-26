@@ -273,8 +273,11 @@ bash scripts/check-sensitive-files.sh
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
 - Cache Components is on: uncached/request-time data must sit under `<Suspense>`;
-  call `await connection()` before reading runtime env vars. `export const dynamic`
-  is not available.
+  call `await connection()` (or a request API such as `cookies()`) before reading runtime
+  env vars, on its own line: `f(opsClient(), await sessionToken())` reads the config
+  first, at build time (`src/lib/ops/server.test.ts`). `export const dynamic` is not
+  available. `npm run typecheck` runs `next typegen` first: a clean checkout has no
+  `.next/types`.
 - Server-only config via `src/lib/config.ts`. Only `NEXT_PUBLIC_*` reaches the
   browser, so never prefix a secret with it.
 - All backend calls go through `src/lib/api/client.ts`; validate response shapes

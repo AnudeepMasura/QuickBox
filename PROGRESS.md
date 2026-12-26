@@ -2055,11 +2055,11 @@ Found:
 
 ### Open items
 
-- **Docker and CI never run.** Decision (user, 2026-12-25): Docker will not be installed
+- **Docker never run.** Decision (user, 2026-12-25): Docker will not be installed
   on the build machine, so the images and compose file stay checked by reading only here.
   Run them once on the deploy platform before go-live (docs/12, section 9): build, start,
-  sign in, send a chat message through the containers. CI runs only after a push (with
-  approval). A CI job for the browser tests was not added, because it could not be checked here.
+  sign in, send a chat message through the containers. **CI now runs** (see "First push and
+  CI" below). A CI job for the browser tests was not added, because it could not be checked here.
 - Base images are not pinned by digest or scanned for CVEs (needs Docker, so on the deploy platform).
 - **Decisions for Dellivery:** `PERSONAL_DATA_RETENTION_DAYS` (90 is our default), the LLM
   prices for the cost figure, a Gemini key (the LLM path has never run live), Q1 to Q5.
@@ -2067,3 +2067,43 @@ Found:
   proposal, see Phase 10.)
 - Earlier open items stand: native Hindi and Tamil review of the replies, MFA, per-IP
   limits (documented as the reverse proxy's job in docs/12), no `server-only` guard.
+
+---
+
+## First push and CI (2026-12-26)
+
+Pushed with the user's approval to `github.com/AnudeepMasura/QuickBox` (public; the user
+added write access). GitHub's one-line "Initial commit" README was merged in, not
+overwritten. Before the push, a scan of the **whole history** (all commits, not one diff):
+no `.env`, ZIP, dump, log, raw data or `node_modules` ever committed; none of the 6,416 pack
+names, phones, AWBs or address lines; no secret from `.env` (the 9 matches are the defaults
+already in `.env.example`). One common street name quoted in an old note (Phase 5) was
+removed from the current file; it stays in that old commit.
+
+**The first CI run found two real problems, both invisible on this machine:**
+
+1. **Typecheck from a clean checkout.** `PageProps` and `LayoutProps` are global types that
+   Next.js generates into `.next/types`; a fresh checkout has none (`next-env.d.ts` is
+   git-ignored), so `tsc` failed. Locally they existed from earlier builds. Fix:
+   `"typecheck": "next typegen && tsc --noEmit"` (the documented step).
+2. **The build read `BACKEND_URL` at build time.** `getMe(opsClient(), await
+   sessionToken())` evaluates `opsClient()` first, so prerendering read the setting before
+   `cookies()` (where it stops). Without the variable (CI) the build failed on `/metrics`;
+   with it (here, from `.env.local`) the build read it at build time, against our rule.
+   Fix: cookies first, in `currentUser` and the metrics page. Test first:
+   `src/lib/ops/server.test.ts` failed with `ConfigError`, then passed.
+
+Recognition rule: `f(readsConfig(), await requestApi())` runs the config read first:
+arguments are evaluated left to right. Await the request API on its own line. And a check
+that passes only on the developer's machine is not a check: run it from a clean clone.
+
+| Check (observed 2026-12-26) | Result |
+|---|---|
+| First CI run (`51937876103`) | ❌ frontend typecheck (8 errors, reproduced locally with the generated types left out); backend and the sensitive-files guard ✅ |
+| Clean clone (no `.next`, no `.env.local`, no `BACKEND_URL`): `npm ci`, lint, typecheck, 320 unit tests, build | ✅ all pass after both fixes; before the second, the build failed exactly like CI would have |
+| CI after the fixes (`51939288341`) | ✅ backend (lint + 1754 tests), frontend (lint + typecheck + tests + build), sensitive-files guard |
+| Browser tests, Docker | ❌ not run (not in CI; no Docker here) |
+
+GitHub warns that `actions/checkout@v4`, `actions/setup-node@v4` and `astral-sh/setup-uv@v6`
+target Node.js 20, now forced onto Node.js 24. Not an error yet; bump them when newer majors
+are confirmed.
