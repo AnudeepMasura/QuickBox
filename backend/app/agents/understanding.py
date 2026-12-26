@@ -36,7 +36,7 @@ from app.nlu.confirmation import Confirmation, asks_a_question, confirmation
 from app.nlu.language import detect_language
 from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
-from app.nlu.requests import Request, is_hedged, local_request
+from app.nlu.requests import Request, is_hedged, is_plain_refusal, local_request
 from app.nlu.schedule import day_offset, slot, weekday
 from app.nlu.text import PHONE_NUMBER, clauses, tidy, words
 from app.security.promises import reads_as_a_promise
@@ -443,12 +443,14 @@ def _settled_request(signals: _Signals, message: str) -> Understanding | None:
 
 def _is_firm_refusal(message: str, signals: _Signals) -> bool:
     """The same gates as a yes (R-15): the whole message, never cut, and no question.
-    Also short, with no hedge or "but" ("…but let me check with my brother")."""
+    Also short, with no hedge or "but" ("…but let me check with my brother"), and
+    nothing but a refusal: "no, I never asked you to return it" is none."""
     return (
         len(message) <= MESSAGE_MAX_CHARS
         and not signals.asks_a_question
         and len(words(message)) <= FIRM_REFUSAL_MAX_WORDS
         and not is_hedged(message)
+        and is_plain_refusal(message)
     )
 
 

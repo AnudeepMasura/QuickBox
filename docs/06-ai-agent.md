@@ -159,8 +159,10 @@ Everything the LLM sees has been through `redact()`, in this order:
 withholds the message too. Phase 18 widened it to postal words of village addresses
 (vill, gram, post office, zila, distt, tehsil, taluk and their Hindi and Tamil forms),
 `c/o` / `s/o` (a slash is required: "C.O.D." is a way to pay), "deliver / send it to
-<place>" (not "to me", "to my house", a handle or "my email"; but "to me at / in <place>"
-and "to my home, <Two Words>" count, a time after "at" or "in" does not), "my office / my shop" and
+<place>" (not "to me", "to my house", a handle or "my email"; but whatever follows "to me" /
+"to my home", in any case and after any separator or none, counts unless it is known to name
+no place: a courtesy, a day or a time, a reason such as "because I..."; a bare number after
+"at" or "in" may be a house number and counts), "my office / my shop" and
 "office pe bhej do", and moving house or "I live in" in Hindi and Tamil ("घर बदल लिया",
 "रहता हूँ", "வீடு மாறி", "வசிக்கிறேன்"). Street words after a name now include park, garden,
 heights, towers, complex, plaza, estate and bazaar ("Lotus Park", "Sadar Bazaar"). The

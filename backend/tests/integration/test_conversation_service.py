@@ -384,6 +384,16 @@ async def test_a_customer_who_insists_they_never_ordered_it_gets_an_rto(world: W
     assert world.llm.calls == []  # the rules read both messages
 
 
+async def test_turning_the_return_down_at_the_read_back_writes_nothing(world: World) -> None:
+    # Security review: a return phrase inside a "no" is no insistence on the return.
+    await world.say("I never ordered this")
+
+    await world.say("No, I never asked you to return it")
+
+    assert world.tms.calls() == []
+    assert (await world.case()).status is CaseStatus.IN_PROGRESS
+
+
 async def test_a_hedged_refusal_at_the_read_back_writes_nothing(world: World) -> None:
     await world.say("I never ordered this")
 

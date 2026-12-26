@@ -655,6 +655,14 @@ async def test_without_an_address_in_play_the_llm_is_still_asked() -> None:
         "deliver to me at Kamala Mansion, Mysore",
         "send it to my home, Kamala Mansion, Mysore",
         "send it to me in Kothrud",
+        # Security review of the fix: a house number after "at", any case, any separator.
+        "deliver to me at 14 kamala mansion",
+        "send it to my home, kamala mansion, mysore",
+        "SEND IT TO MY HOME, KAMALA MANSION, MYSORE",
+        "send it to me - kamala mansion mysore",
+        "send it to me: kamala mansion",
+        "send it to my home\nKamala Mansion",
+        "send it to me kamala mansion",
     ],
 )
 async def test_an_address_in_an_unfamiliar_format_never_reaches_the_llm(message: str) -> None:
@@ -699,6 +707,9 @@ async def test_ordinary_messages_still_reach_the_llm(message: str) -> None:
         "मुझे नहीं चाहिए, वापस भेज दो",
         "எனக்கு வேண்டாம்",
         "mujhe nahi chahiye",
+        "maine order nahi kiya, wapas bhej do",
+        "Please send it back",
+        "நான் ஆர்டர் பண்ணவே இல்லை",
     ],
 )
 async def test_a_plain_refusal_is_firm(message: str) -> None:
@@ -722,6 +733,30 @@ async def test_a_plain_refusal_is_firm(message: str) -> None:
     ],
 )
 async def test_a_hedged_or_questioning_refusal_is_not_firm(message: str) -> None:
+    understanding = await UnderstandingAgent(FakeLlm({"intent": "return_order"})).understand(
+        message
+    )
+
+    assert not understanding.firm_refusal
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Security review of the Phase 18 fix: these hold a return phrase but say no
+        # to the return itself. Only a whole plain refusal stands for a yes.
+        "I don't want the return",
+        "I dont want it sent back",
+        "I don't want it returned",
+        "I don't want it cancelled",
+        "no, I don't want it",
+        "No, I never asked you to return it",
+        "mujhe return nahi chahiye",
+        "मुझे वापसी नहीं चाहिए",
+        "எனக்கு ரிட்டர்ன் வேண்டாம்",
+    ],
+)
+async def test_a_refusal_that_turns_the_return_down_is_not_firm(message: str) -> None:
     understanding = await UnderstandingAgent(FakeLlm({"intent": "return_order"})).understand(
         message
     )

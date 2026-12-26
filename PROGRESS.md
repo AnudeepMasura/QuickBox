@@ -2428,10 +2428,43 @@ are confirmed.
    Mysore" and "send it to my home, Kamala Mansion, Mysore" reached the LLM (as they did
    before Phase 18). Now a place after the recipient counts ("at / in / near <place>", or a
    comma and two capitalised words); a time does not ("at 5 pm", "in the evening", "in 2
-   days", "at home"). Tests failed first; a lower-case place name after a comma is still
-   the known limit.
+   days", "at home"). Tests failed first; a lower-case place name after a comma was still
+   a gap (closed by the second review below).
 
 Replays unchanged after both: pack 300/300, held-out 62/62, oracle 35 calls.
+
+### Second review of the fix (automated security review, three findings, all fixed)
+
+1. **A "no" to the return still counted as insisting on it.** "I don't want the return",
+   "I don't want it sent back / returned / cancelled", "no, I don't want it" and "No, I never
+   asked you to return it" hold a return phrase, so the rules read them as a return, and
+   they passed every gate of `firm_refusal` (all 8 probed messages did). At the RTO
+   read-back they would have marked the RTO. A firm refusal is now a positive check as
+   well (`is_plain_refusal` in `app/nlu/requests.py`): the whole message must be made of
+   refusal phrases ("I never ordered this", "mujhe nahi chahiye", "वापस भेज दो", "எனக்கு
+   வேண்டாம்") and courtesy words ("please", "I told you", "bhai", "சார்"), with at least one
+   refusal. One linear pass over the words. Agent and service tests failed first
+   (8 agent cases; the Tamil one was already caught by `_NOT_RETURN`). A message that
+   misses the list gets the read-back again, so a missed insistence costs a turn, never a
+   write.
+2. **A house number after "to me at" was taken for a time.** "deliver to me at 14 kamala
+   mansion" reached the LLM: any digit after "at" / "in" was let through. Now only a time is
+   ("at 5 pm", "at 5:30", "in 2-3 days"); a bare number after "at" or "in" is withheld (as
+   "deliver at 5" already was).
+3. **The named-place check needed capitals and a comma.** Lower case, upper case, a dash, a
+   colon, a newline or no separator at all let "send it to my home, kamala mansion, mysore"
+   through. The two "to me" patterns are now one fail-closed pattern
+   (`_SENT_TO_SOMEONE_ELSEWHERE`, run on case-folded text): whatever follows the recipient
+   is withheld unless it is known to name no place (a courtesy, a day or a time, a reason
+   such as "because I..."). 7 agent cases failed first; 10 new "to me" negatives ("send it to
+   me tomorrow morning please", "deliver to me before 6", "send it to me kal subah") and 3
+   new floods guard the other side. Residual: a continuation on the safe list can still
+   lead into a place ("send it to me, I'm at <place>"), as "I'm at <place>" alone can.
+
+After the second review: `evals.rules` unchanged (redaction no leak 121/121, untouched
+378/378, close politely 20/20, rules' intent 244/244); replays unchanged (pack 300/300,
+writes 224/224; oracle 35 calls, so no pack message newly withheld; held-out 62/62, oracle 8
+calls).
 
 ### Verification
 

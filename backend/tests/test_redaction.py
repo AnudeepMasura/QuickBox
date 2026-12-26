@@ -491,6 +491,17 @@ def test_a_message_about_an_address_is_recognised(text: str) -> None:
         "send it to me at home",
         "send it to me at the earliest",
         "mujhe pata nahi, post kab aayega",
+        # Security review: what may follow "to me" without naming a place.
+        "send it to me tomorrow morning please",
+        "deliver to me before 6",
+        "send it to me, thanks",
+        "send it to me only",
+        "deliver it to me by Friday",
+        "send it to me because I am at work",
+        "send it to me at 5:30",
+        "send it to me in 2-3 days",
+        "send it to me kal subah",
+        "Send it to me.",
     ],
 )
 def test_other_messages_are_not_about_an_address(text: str) -> None:
@@ -508,6 +519,9 @@ def test_other_messages_are_not_about_an_address(text: str) -> None:
         "office pe " * 20_000,
         "send it to me at " * 20_000,
         "send it to my home, " * 20_000,
+        "send it to me - " * 20_000,
+        "send it to me\n" * 20_000,
+        "deliver to me at 1 " * 20_000,
     ],
 )
 def test_the_address_talk_check_stays_linear_on_a_flood(text: str) -> None:

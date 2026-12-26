@@ -379,6 +379,166 @@ def is_hedged(text: str) -> bool:
     return _HEDGES.search(normalize(text) + " ") is not None
 
 
+def _word_runs(*phrases: str) -> frozenset[tuple[str, ...]]:
+    return frozenset(tuple(normalize(phrase).split(" ")) for phrase in phrases)
+
+
+_THE_PARCEL = ("this", "it", "this parcel", "the parcel", "this order", "the order")
+_THE_PARCEL += ("this package", "the package", "this item", "the item")
+# R-14: what a refusal of the parcel says, whole. A list of what counts, never of
+# exceptions: "I don't want the return" holds "dont want" and refuses the return.
+_PLAIN_REFUSALS = _word_runs(
+    # English
+    *(
+        f"{refusal} {thing}".strip()
+        for refusal in ("never ordered", "didnt order", "did not order", "dont want", "do not want")
+        for thing in ("", *_THE_PARCEL)
+    ),
+    *(
+        f"{verb} {thing}"
+        for verb in ("never asked for", "return", "cancel")
+        for thing in _THE_PARCEL
+    ),
+    *(f"send {thing} back" for thing in _THE_PARCEL),
+    "send back",
+    "return to sender",
+    "cancel my order",
+    "not interested",
+    # Hinglish
+    "nahi chahiye",
+    "nai chahiye",
+    "nahin chahiye",
+    "nahi lena",
+    "nahi leni",
+    "order nahi kiya",
+    "wapas bhej do",
+    "vapas bhej do",
+    "wapas bhejo",
+    "vapas bhejo",
+    "wapas bhej dijiye",
+    "vapas bhej dijiye",
+    "wapas kar do",
+    "vapas kar do",
+    "return kar do",
+    "return karo",
+    "cancel kar do",
+    "cancel karo",
+    # Hindi
+    "नहीं चाहिए",
+    "नहीं लेना",
+    "ऑर्डर नहीं किया",
+    "आर्डर नहीं किया",
+    "वापस भेज दो",
+    "वापस भेज दीजिए",
+    "वापस भेजो",
+    "वापस कर दो",
+    "लौटा दो",
+    "लौटा दीजिए",
+    "कैंसल कर दो",
+    "कैंसिल कर दो",
+    "रद्द कर दो",
+    "रद्द कीजिए",
+    # Tamil
+    "வேண்டாம்",
+    "பார்சல் வேண்டாம்",
+    "ஆர்டர் வேண்டாம்",
+    "ஆர்டர் பண்ணவே இல்லை",
+    "ஆர்டர் செய்யவில்லை",
+    "ஆர்டர் பண்ணல",
+    "திருப்பி அனுப்புங்க",
+    "திருப்பி அனுப்புங்கள்",
+    "திருப்பி அனுப்பவும்",
+    "கேன்சல் பண்ணுங்க",
+    "கேன்சல் செய்யுங்கள்",
+)
+# Words around a refusal that change nothing: who says it, courtesy, "I told you".
+_AROUND_A_REFUSAL = _word_runs(
+    # English
+    "i",
+    "im",
+    "am",
+    "please",
+    "pls",
+    "plz",
+    "sir",
+    "madam",
+    "maam",
+    "sorry",
+    "just",
+    "really",
+    "at all",
+    "again",
+    "already",
+    "told you",
+    "said",
+    "bro",
+    "boss",
+    # Hinglish
+    "mujhe",
+    "muje",
+    "mujhko",
+    "maine",
+    "ye",
+    "yeh",
+    "bhai",
+    "bhaiya",
+    "ji",
+    "bas",
+    "bola na",
+    "kaha na",
+    # Hindi
+    "मुझे",
+    "मैंने",
+    "यह",
+    "ये",
+    "जी",
+    "भाई",
+    "भैया",
+    "बस",
+    "प्लीज़",
+    "प्लीज",
+    "कहा ना",
+    "बोला ना",
+    # Tamil
+    "எனக்கு",
+    "நான்",
+    "இது",
+    "சார்",
+    "மேடம்",
+    "ப்ளீஸ்",
+    "தயவுசெய்து",
+    "அண்ணா",
+    "சொன்னேன்",
+    "ஏற்கனவே",
+)
+_LONGEST_RUN = max(len(run) for run in _PLAIN_REFUSALS | _AROUND_A_REFUSAL)
+
+
+def is_plain_refusal(text: str) -> bool:
+    """The whole message refuses the parcel (R-14, "if they insist"): refusals and the
+    words around one only, at least one refusal. Anything else ("no, I never asked you
+    to return it", "I don't want it sent back") is no insistence on a return.
+
+    Linear: one pass over the words, trying runs of at most `_LONGEST_RUN` words.
+    """
+    tokens = tuple(normalize(text).split())
+    # covered[i]: None while tokens[:i] cannot be read this way, else whether a refusal
+    # is among the runs that cover it.
+    covered: list[bool | None] = [None] * (len(tokens) + 1)
+    covered[0] = False
+    for start in range(len(tokens)):
+        so_far = covered[start]  # read live: earlier runs have just reached it
+        if so_far is None:
+            continue
+        for end in range(start + 1, min(start + _LONGEST_RUN, len(tokens)) + 1):
+            run = tokens[start:end]
+            if run in _PLAIN_REFUSALS:
+                covered[end] = True
+            elif run in _AROUND_A_REFUSAL:
+                covered[end] = covered[end] is True or so_far
+    return covered[-1] is True
+
+
 def local_request(text: str, *, brand: str | None = None) -> Request | None:
     """`brand`: the case's brand, whose name is never an insult (a pilot brand is
     called Bewakoof, "fool")."""

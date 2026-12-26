@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from app.nlu.requests import Request, is_hedged, local_request
+from app.nlu.requests import Request, is_hedged, is_plain_refusal, local_request
 
 
 @pytest.mark.parametrize(
@@ -143,6 +143,16 @@ def test_hostile_input_stays_fast(text: str) -> None:
 def test_the_hedge_check_stays_fast(text: str) -> None:
     started = time.perf_counter()
     is_hedged(text)
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["i " * 5000 + "dont want it", "dont want it " * 5000 + "x", "never " * 5000, "a" * 20000],
+)
+def test_the_plain_refusal_check_stays_fast(text: str) -> None:
+    started = time.perf_counter()
+    is_plain_refusal(text)
     assert time.perf_counter() - started < 1.0
 
 
