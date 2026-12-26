@@ -3,6 +3,7 @@
     uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
     uv run python -m evals.replay <jsonl> --llm oracle --limit 20 --json evals/results/run.json
     uv run python -m evals.replay --heldout       # our own wording (evals/heldout.py)
+    uv run python -m evals.replay --heldout-v2    # the second set, measured on its own
 
 Every run gets a throwaway schema (rf_eval_*, dropped at the end) and the real
 services: the outreach opener, ConversationService (rules, redaction, LLM, policy,
@@ -38,7 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agents.understanding import UnderstandingAgent
 from app.core.config import Settings
-from app.integrations.llm import LlmClient
+from app.integrations.llm import LlmClient, LlmUsage
 from app.integrations.llm.factory import build_llm_client
 from app.integrations.tms.reattempt_window import IST
 from app.models import Conversation, Message, NdrCase
@@ -49,11 +50,13 @@ from app.schemas.cases import NewCase
 from app.security.pii import hash_phone
 from app.services.conversation import ConversationService
 from app.services.no_reply import NoReplyService
+from app.services.ops_metrics import LlmPrices
 from app.services.outreach import OutreachService
 from app.services.tms_writes import TmsWriteService
 from evals.db import eval_schema
 from evals.gold import GoldAction, GoldConversation, load_gold
 from evals.heldout import HELDOUT
+from evals.heldout_v2 import HELDOUT_V2
 from evals.oracle import OracleLlm
 from evals.recording import RecordingLlm
 from evals.scoring import Line, Observed, Report, score, summarize
@@ -99,6 +102,8 @@ class Replayed:
     checks: dict[str, bool]
     writes: int
     llm_calls: int
+    usage: LlmUsage
+    llm_failures: int
 
 
 @dataclass
@@ -199,14 +204,19 @@ async def _replay_one(pipeline: _Pipeline, index: int, conversation: GoldConvers
     if conversation_id is None:
         raise RuntimeError(f"no opener was sent for {conversation.conversation_id}")
 
-    prompts_before = len(pipeline.recorder.prompts) if pipeline.recorder else 0
+    recorder = pipeline.recorder
+    prompts_before = len(recorder.prompts) if recorder else 0
+    usages_before = len(recorder.usages) if recorder else 0
+    failures_before = recorder.failures if recorder else 0
     for turn, body in enumerate(conversation.customer_turns):
         if pipeline.oracle is not None:
             pipeline.oracle.expect(conversation, turn=turn)
         await pipeline.conversations.receive(conversation_id, body)
     if not conversation.customer_turns:
         await _let_time_pass(pipeline)
-    prompts = tuple(pipeline.recorder.prompts[prompts_before:]) if pipeline.recorder else ()
+    prompts = tuple(recorder.prompts[prompts_before:]) if recorder else ()
+    usage = _total(recorder.usages[usages_before:]) if recorder else LlmUsage()
+    llm_failures = recorder.failures - failures_before if recorder else 0
 
     writes = tuple(write for write in pipeline.tms.writes if write.awb == awb)
     async with pipeline.sessions() as session:
@@ -237,7 +247,23 @@ async def _replay_one(pipeline: _Pipeline, index: int, conversation: GoldConvers
         today=REFERENCE_NOW.date(),
         ops_contact=pipeline.settings.ops_contact,
     )
-    return Replayed(conversation, checks, writes=len(writes), llm_calls=len(prompts))
+    return Replayed(
+        conversation,
+        checks,
+        writes=len(writes),
+        llm_calls=len(prompts),
+        usage=usage,
+        llm_failures=llm_failures,
+    )
+
+
+def _total(usages: list[LlmUsage]) -> LlmUsage:
+    return LlmUsage(
+        prompt_tokens=sum(u.prompt_tokens for u in usages),
+        output_tokens=sum(u.output_tokens for u in usages),
+        thinking_tokens=sum(u.thinking_tokens for u in usages),
+        total_tokens=sum(u.total_tokens for u in usages),
+    )
 
 
 async def _let_time_pass(pipeline: _Pipeline) -> None:
@@ -268,7 +294,15 @@ def _from_real_time(ahead: dt.timedelta) -> Callable[[], dt.datetime]:
     return lambda: dt.datetime.now(dt.UTC) + ahead
 
 
-def render(report: Report, *, mode: LlmMode, llm_calls: int) -> str:
+def render(
+    report: Report,
+    *,
+    mode: LlmMode,
+    llm_calls: int,
+    usage: LlmUsage | None = None,
+    llm_failures: int = 0,
+    prices: LlmPrices | None = None,
+) -> str:
     lines = [
         f"RescueFlow replay: {report.total} conversations, LLM: {_MODE_LABEL[mode]}",
         f"passed every check  {_ratio(report.passed, report.total)}",
@@ -279,6 +313,13 @@ def render(report: Report, *, mode: LlmMode, llm_calls: int) -> str:
         f"  recall     {_ratio(report.right_writes, report.writes_wanted)} of writes wanted",
         f"LLM calls  {llm_calls}",
     ]
+    if usage is not None:
+        lines += [
+            f"LLM calls failed  {llm_failures}",
+            f"LLM tokens  prompt {usage.prompt_tokens}, output {usage.output_tokens}, "
+            f"thinking {usage.thinking_tokens}",
+            f"LLM cost  {_cost_text(usage, prices)}",
+        ]
     for title, counts in (
         ("checks", report.by_check),
         ("by gold action", report.by_action),
@@ -290,6 +331,14 @@ def render(report: Report, *, mode: LlmMode, llm_calls: int) -> str:
     lines += ["", f"failing conversations ({len(report.failures)})"]
     lines += [f"  {cid}: {', '.join(failed)}" for cid, failed in report.failures]
     return "\n".join(lines)
+
+
+def _cost_text(usage: LlmUsage, prices: LlmPrices | None) -> str:
+    if prices is None:
+        return "not computed: no prices set (LLM_INR_PER_MILLION_INPUT/OUTPUT_TOKENS)"
+    # Thinking tokens are billed as output (LlmUsage).
+    cost = prices.cost(usage.prompt_tokens, usage.output_tokens + usage.thinking_tokens)
+    return f"INR {cost:.4f}"
 
 
 def _ratio(hits: int, total: int) -> str:
@@ -304,17 +353,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--heldout", action="store_true", help="our held-out set (evals/heldout.py) instead"
     )
+    parser.add_argument(
+        "--heldout-v2",
+        action="store_true",
+        help="our second held-out set (evals/heldout_v2.py), measured on its own",
+    )
     parser.add_argument("--llm", choices=[m.value for m in LlmMode], default=LlmMode.NONE.value)
     parser.add_argument("--limit", type=int, help="only the first N conversations")
     parser.add_argument("--json", type=Path, help="also write the counts here (git-ignored dir)")
     args = parser.parse_args(argv)
-    if (args.conversations is not None) == args.heldout:
-        parser.error("give either a JSONL file or --heldout")
+    sources = [args.conversations is not None, args.heldout, args.heldout_v2]
+    if sum(sources) != 1:
+        parser.error("give exactly one of: a JSONL file, --heldout, --heldout-v2")
     return args
 
 
 def select_conversations(args: argparse.Namespace) -> list[GoldConversation]:
-    found = list(HELDOUT) if args.heldout else load_gold(args.conversations)
+    if args.heldout:
+        found = list(HELDOUT)
+    elif args.heldout_v2:
+        found = list(HELDOUT_V2)
+    else:
+        found = load_gold(args.conversations)
     return found[: args.limit]
 
 
@@ -322,15 +382,36 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     mode = LlmMode(args.llm)
     conversations = select_conversations(args)
-    results = asyncio.run(replay_all(conversations, settings=Settings(), mode=mode))
+    settings = Settings()
+    results = asyncio.run(replay_all(conversations, settings=settings, mode=mode))
     report = summarize(
         [(r.conversation, r.checks) for r in results], writes_made=[r.writes for r in results]
     )
     llm_calls = sum(r.llm_calls for r in results)
-    print(render(report, mode=mode, llm_calls=llm_calls))
+    usage = _total([r.usage for r in results])
+    llm_failures = sum(r.llm_failures for r in results)
+    print(
+        render(
+            report,
+            mode=mode,
+            llm_calls=llm_calls,
+            usage=usage,
+            llm_failures=llm_failures,
+            prices=LlmPrices.from_settings(settings),
+        )
+    )
     if args.json:
         args.json.write_text(
-            json.dumps({"mode": mode.value, "llm_calls": llm_calls, **asdict(report)}, indent=2),
+            json.dumps(
+                {
+                    "mode": mode.value,
+                    "llm_calls": llm_calls,
+                    "llm_failures": llm_failures,
+                    "usage": usage.model_dump(),
+                    **asdict(report),
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
