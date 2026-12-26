@@ -258,8 +258,11 @@ bash scripts/check-sensitive-files.sh
   depend on `require_eval_key` at the router level (`EVAL` in `tests/test_route_guards.py`).
   Settings refuse the switch in production, or without `EVAL_API_KEY` (32+ chars, not
   another secret) and `TMS_API_KEY`. **The key reaches only cases the evaluator created**
-  (`NdrCase.is_evaluation`): an NDR id or AWB of a feed case is refused (409) before
-  anything is stored, and any other case is a 404; a new evaluator path filters on it too.
+  (`NdrCase.is_evaluation`), and they share no identifier with the feed: NDR ids are stored
+  as `EVALUATION_NDR_PREFIX` + id, phones are hashed in `EVALUATION_PHONE_DOMAIN` (their own
+  opt-out list). An AWB with a feed case is refused (409) at submit and before every
+  message; any other case is a 404. A new evaluator path filters on `is_evaluation` and
+  rechecks the AWB; a new identifier it stores gets its own namespace.
   `EvaluatorService` only composes the real services (ingestion, outreach,
   `CustomerChatService.send`, `ConversationService.drain`): never a copy of their logic,
   never a way past the rate limit, the opt-out list or a write rule. Answers leave out the

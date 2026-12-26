@@ -4,8 +4,8 @@ import pytest
 
 from app.integrations.tms.schemas import TmsNdr
 from app.models.enums import Language, ReasonCode
-from app.security.pii import hash_phone
-from app.services.ndr_ingestion import new_case_from_ndr
+from app.security.pii import EVALUATION_PHONE_DOMAIN, hash_phone
+from app.services.ndr_ingestion import EVALUATION_NDR_PREFIX, new_case_from_ndr
 from tests import tms_payloads as fake
 from tests.factories import TEST_PII_KEY
 
@@ -48,6 +48,25 @@ def test_keeps_only_a_keyed_hash_of_the_phone_and_nothing_of_the_address() -> No
     stored = repr(case.model_dump())
     for private in (fake.SYNTHETIC_PHONE, fake.SYNTHETIC_LINE1, fake.SYNTHETIC_PINCODE):
         assert private not in stored
+
+
+def test_a_feed_case_is_not_an_evaluation_case() -> None:
+    case = new_case_from_ndr(parse(), pii_hash_key=TEST_PII_KEY)
+
+    assert case.is_evaluation is False
+    assert case.tms_ndr_id == fake.SYNTHETIC_NDR_ID
+    assert case.customer_phone_hash == hash_phone(fake.SYNTHETIC_PHONE, TEST_PII_KEY)
+
+
+def test_an_evaluation_case_shares_no_identifier_with_the_feed() -> None:
+    # Phase 10: its NDR id and phone hash can never match a real customer's.
+    case = new_case_from_ndr(parse(), pii_hash_key=TEST_PII_KEY, is_evaluation=True)
+
+    assert case.is_evaluation is True
+    assert case.tms_ndr_id == f"{EVALUATION_NDR_PREFIX}{fake.SYNTHETIC_NDR_ID}"
+    assert case.customer_phone_hash == hash_phone(
+        fake.SYNTHETIC_PHONE, TEST_PII_KEY, domain=EVALUATION_PHONE_DOMAIN
+    )
 
 
 def test_an_unusable_phone_is_refused_without_echoing_it() -> None:

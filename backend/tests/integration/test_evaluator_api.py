@@ -10,8 +10,8 @@ services from app.state, set here as the lifespan would.
 import logging
 import secrets
 import uuid
-from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, datetime, timedelta
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -32,13 +32,10 @@ from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.schemas.chat import MAX_CHAT_MESSAGE_CHARS
 from app.schemas.ops import OpsMetrics
-from app.security.chat_links import ChatLinkSigner
-from app.security.pii import hash_phone
+from app.security.pii import EVALUATION_PHONE_DOMAIN, hash_phone
 from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
-from app.services.customer_chat import CustomerChatService
-from app.services.evaluator import EvaluatorService, NdrNotAvailableError
-from app.services.ndr_ingestion import IngestResult, NdrIngestionService
+from app.services.ndr_ingestion import NdrIngestionService
 from app.services.ops_metrics import LlmPrices, OpsMetricsService
 from app.services.outreach import OutreachService
 from app.services.tms_writes import TmsWriteService
@@ -137,9 +134,11 @@ class Evaluator:
     async def read(self, case_id: str) -> httpx.Response:
         return await self.http.get(f"/api/v1/eval/cases/{case_id}")
 
-    async def suppress(self, phone: str) -> None:
+    async def suppress(self, phone: str, *, domain: bytes = EVALUATION_PHONE_DOMAIN) -> None:
+        """An opt-out entry: by default an evaluation customer's, else a real customer's."""
+        key = self.settings.pii_hash_key
         async with self.sessions.begin() as session:
-            await SuppressionRepository(session).add(hash_phone(phone, self.settings.pii_hash_key))
+            await SuppressionRepository(session).add(hash_phone(phone, key, domain=domain))
 
     async def from_the_feed(self, **ndr: Any) -> uuid.UUID:
         """A case the TMS feed brought in, contacted by outreach: not the evaluator's."""
@@ -236,6 +235,28 @@ async def test_a_customer_on_the_opt_out_list_is_never_contacted(evaluator: Eval
     assert (body["conversation_id"], body["messages"]) == (None, [])
 
 
+async def test_a_real_customers_opt_out_is_neither_shown_nor_used(evaluator: Evaluator) -> None:
+    # Otherwise the key would tell whether a phone number belongs to an opted-out customer.
+    await evaluator.suppress(fake.SYNTHETIC_PHONE, domain=b"")
+
+    response = await evaluator.submit()
+
+    body = response.json()
+    assert (response.status_code, body["case_status"]) == (201, "in_progress")
+    assert body["customer_opted_out"] is False
+    assert len(body["messages"]) == 1  # contacted
+
+
+async def test_an_evaluator_stop_never_opts_out_a_real_customer(evaluator: Evaluator) -> None:
+    case_id = await evaluator.started()
+    evaluator.tms.script.append(ok(fake.shipment_state(opted_out=True)))
+    assert (await evaluator.say(case_id, "STOP")).json()["outcome"] == "opted_out"
+
+    feed = await evaluator.from_the_feed(ndr_id="TSN0A0000002", awb=fake.OTHER_AWB)  # same phone
+
+    assert (await evaluator.case_row(feed)).status.value == "in_progress"  # still contacted
+
+
 async def test_an_ndr_that_cannot_become_a_case_is_refused(evaluator: Evaluator) -> None:
     phone = "12345"  # not a 10-digit Indian number
 
@@ -273,16 +294,38 @@ async def test_the_evaluators_cases_are_marked_and_the_feeds_are_not(
     assert (await evaluator.case_row(feed)).is_evaluation is False
 
 
-async def test_an_ndr_id_the_feed_brought_in_is_refused(evaluator: Evaluator) -> None:
+async def test_an_ndr_id_the_feed_brought_in_stays_the_feeds(evaluator: Evaluator) -> None:
     feed = await evaluator.from_the_feed()
 
     response = await evaluator.submit(awb=fake.OTHER_AWB)  # same NDR id, another AWB
 
+    assert response.status_code == 201  # a case of the evaluator's own
+    body = response.json()
+    assert body["case_id"] != str(feed)
+    assert body["ndr_id"] == fake.SYNTHETIC_NDR_ID  # shown as sent
+    assert await evaluator.message_count(feed) == 1  # the feed's opener only
+
+
+async def test_an_evaluator_ndr_id_never_blocks_the_feed(evaluator: Evaluator) -> None:
+    # Claiming an NDR id before the feed delivers it must not make the real one "known".
+    await evaluator.started(awb=fake.OTHER_AWB)
+
+    feed = await evaluator.from_the_feed()  # the same NDR id, from the TMS
+
+    case = await evaluator.case_row(feed)
+    assert (case.is_evaluation, case.status.value) == (False, "in_progress")  # contacted
+
+
+async def test_a_feed_ndr_id_that_looks_like_an_evaluators_is_refused(
+    evaluator: Evaluator,
+) -> None:
+    # The namespace prefix is ours, but the feed could in theory send such an id.
+    await evaluator.from_the_feed(ndr_id="eval:TSN0A0000009", awb=fake.OTHER_AWB)
+
+    response = await evaluator.submit(ndr_id="TSN0A0000009")
+
     assert response.status_code == 409
     assert error_code(response) == "ndr_not_available"
-    assert fake.SYNTHETIC_NAME not in response.text
-    assert str(feed) not in response.text
-    assert await evaluator.message_count(feed) == 1  # the feed's opener only
 
 
 async def test_a_shipment_with_a_case_from_the_feed_is_refused(evaluator: Evaluator) -> None:
@@ -294,41 +337,26 @@ async def test_a_shipment_with_a_case_from_the_feed_is_refused(evaluator: Evalua
     assert error_code(response) == "ndr_not_available"
     async with evaluator.sessions() as session:
         stored = await session.scalar(
-            select(NdrCase.id).where(NdrCase.tms_ndr_id == "TSN0A0000002")
+            select(NdrCase.id).where(
+                NdrCase.awb == fake.SYNTHETIC_AWB, NdrCase.is_evaluation.is_(True)
+            )
         )
     assert stored is None  # refused before anything is stored
 
 
-async def test_an_ndr_the_feed_stores_meanwhile_is_refused(evaluator: Evaluator) -> None:
-    # The worker's poll can store the same NDR between the check and the evaluator's ingest.
-    class FeedWinsTheRace(NdrIngestionService):
-        async def ingest(
-            self, ndrs: Sequence[TmsNdr], *, is_evaluation: bool = False
-        ) -> IngestResult:
-            await super().ingest(ndrs)  # the poll, first
-            return await super().ingest(ndrs, is_evaluation=is_evaluation)
+async def test_a_shipment_the_feed_brings_in_later_is_no_longer_the_evaluators(
+    evaluator: Evaluator,
+) -> None:
+    # The feed may bring a case for the same AWB after the submit (or while it runs).
+    case_id = await evaluator.started()
+    await evaluator.from_the_feed(ndr_id="TSN0A0000002")  # same AWB
 
-    settings = evaluator.settings
-    service = EvaluatorService(
-        evaluator.sessions,
-        ingestion=FeedWinsTheRace(evaluator.sessions, pii_hash_key=settings.pii_hash_key),
-        outreach=OutreachService(evaluator.sessions),
-        chat=CustomerChatService(
-            evaluator.sessions,
-            links=ChatLinkSigner(settings.secret_key),
-            link_ttl=timedelta(days=settings.chat_link_ttl_days),
-            rate_limit=ChatRateLimit(evaluator.redis, max_messages=1),
-        ),
-        conversations=evaluator.app.state.conversations,
-    )
+    response = await evaluator.say(case_id, "Please come on Monday evening")
 
-    with pytest.raises(NdrNotAvailableError):
-        await service.submit(TmsNdr.model_validate(fake.ndr()))
-
-    async with evaluator.sessions() as session:
-        query = select(NdrCase).where(NdrCase.tms_ndr_id == fake.SYNTHETIC_NDR_ID)
-        case = (await session.scalars(query)).one()
-    assert (case.is_evaluation, case.status.value) == (False, "pending")  # never contacted
+    assert response.status_code == 409
+    assert error_code(response) == "ndr_not_available"
+    assert await evaluator.message_count(uuid.UUID(case_id)) == 1  # nothing stored
+    assert evaluator.tms.calls() == []
 
 
 async def test_a_case_from_the_feed_cannot_be_read(evaluator: Evaluator) -> None:

@@ -5,12 +5,14 @@ number MUST hash identically, or an opted-out customer gets messaged again.
 All numbers below are synthetic.
 """
 
+import hashlib
+import hmac
 import re
 
 import pytest
 from pydantic import SecretStr
 
-from app.security.pii import hash_phone, normalize_phone
+from app.security.pii import EVALUATION_PHONE_DOMAIN, hash_phone, normalize_phone
 
 KEY = SecretStr("unit-test-pii-hash-key-0123456789abcdef")
 OTHER_KEY = SecretStr("another-unit-test-key-0123456789abcdef")
@@ -57,6 +59,23 @@ def test_hash_phone_depends_on_the_key() -> None:
     # Keyed (HMAC), not a bare SHA-256: 10-digit numbers are trivially brute-forced
     # from an unkeyed hash, so a leaked table must be useless without the key.
     assert hash_phone(PHONE, OTHER_KEY) != hash_phone(PHONE, KEY)
+
+
+def test_feed_hashes_stay_the_plain_hmac_of_the_number() -> None:
+    # Pinned: every stored opt-out entry is this value. A change here orphans them all,
+    # and opted-out customers would be messaged again.
+    expected = hmac.new(KEY.get_secret_value().encode(), PHONE.encode(), hashlib.sha256)
+
+    assert hash_phone(PHONE, KEY) == expected.hexdigest()
+
+
+def test_evaluation_hashes_never_match_feed_hashes() -> None:
+    # Phase 10: an evaluator's STOP must never land on a real customer's opt-out entry.
+    evaluation = hash_phone(PHONE, KEY, domain=EVALUATION_PHONE_DOMAIN)
+
+    assert re.fullmatch(r"[0-9a-f]{64}", evaluation)
+    assert evaluation != hash_phone(PHONE, KEY)
+    assert evaluation == hash_phone("+91 98765 43210", KEY, domain=EVALUATION_PHONE_DOMAIN)
 
 
 def test_hash_phone_error_message_does_not_echo_the_number() -> None:

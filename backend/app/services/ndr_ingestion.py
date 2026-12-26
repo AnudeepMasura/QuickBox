@@ -12,7 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.integrations.tms.schemas import TmsNdr
 from app.repositories.cases import CaseRepository
 from app.schemas.cases import NewCase
-from app.security.pii import hash_phone
+from app.security.pii import EVALUATION_PHONE_DOMAIN, hash_phone
+
+# Phase 10: the evaluator's NDR ids live in their own namespace, so one can never claim
+# an id before the feed delivers it (the real NDR would then look known and be dropped).
+EVALUATION_NDR_PREFIX = "eval:"
 
 
 def new_case_from_ndr(
@@ -22,9 +26,12 @@ def new_case_from_ndr(
 
     Raises ValueError (pydantic's ValidationError is one) if the NDR cannot be
     a case; the message never contains the offending value.
+
+    `is_evaluation`: the evaluator API's NDR (Phase 10). Its NDR id and phone hash go in
+    namespaces of their own, apart from every real customer's.
     """
     return NewCase(
-        tms_ndr_id=ndr.ndr_id,
+        tms_ndr_id=f"{EVALUATION_NDR_PREFIX}{ndr.ndr_id}" if is_evaluation else ndr.ndr_id,
         awb=ndr.awb,
         brand=ndr.brand,
         reason_code=ndr.reason_code,
@@ -36,7 +43,11 @@ def new_case_from_ndr(
         city=ndr.address.city,
         preferred_language=ndr.customer.preferred_language,
         customer_name=ndr.customer.name,
-        customer_phone_hash=hash_phone(ndr.customer.phone, pii_hash_key),
+        customer_phone_hash=hash_phone(
+            ndr.customer.phone,
+            pii_hash_key,
+            domain=EVALUATION_PHONE_DOMAIN if is_evaluation else b"",
+        ),
         is_evaluation=is_evaluation,
     )
 

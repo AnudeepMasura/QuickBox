@@ -71,11 +71,7 @@ async def submit_ndr(
             "This NDR cannot become a case: the customer's phone must be a 10-digit Indian number",
         ) from None
     except NdrNotAvailableError:
-        raise CodedHTTPException(
-            status.HTTP_409_CONFLICT,
-            "ndr_not_available",
-            "This NDR id or AWB belongs to a case from the TMS feed: use test shipments only",
-        ) from None
+        raise _not_available() from None
     if not submitted.created:
         response.status_code = status.HTTP_200_OK
     return submitted.case
@@ -116,9 +112,19 @@ def _evaluator_errors() -> Iterator[None]:
             "no_conversation",
             "This customer was never contacted: they are on the opt-out list",
         ) from None
+    except NdrNotAvailableError:
+        raise _not_available() from None
     except ChatRateLimitedError as limited:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many messages: wait a moment",
             headers={"Retry-After": str(limited.retry_after)},
         ) from None
+
+
+def _not_available() -> CodedHTTPException:
+    return CodedHTTPException(
+        status.HTTP_409_CONFLICT,
+        "ndr_not_available",
+        "This shipment has a case from the TMS feed: the evaluator uses test shipments only",
+    )

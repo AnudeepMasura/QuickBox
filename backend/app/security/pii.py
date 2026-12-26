@@ -20,6 +20,10 @@ _ASCII_DIGITS = re.compile(r"[0-9]+")
 
 # Deliberately generic: callers may log this, and it must never contain the number.
 _INVALID_PHONE = "phone number must be a 10-digit Indian number"
+# Phase 10: evaluator cases hash their phones apart from the feed's, so an evaluator's
+# STOP never lands on a real customer's opt-out entry, and a real customer's entry never
+# answers for an evaluator (docs/13-evaluator-api.md).
+EVALUATION_PHONE_DOMAIN = b"evaluation:"
 
 
 def normalize_phone(raw: str) -> str:
@@ -42,9 +46,12 @@ def normalize_phone(raw: str) -> str:
     return compact
 
 
-def hash_phone(raw: str, key: SecretStr) -> str:
-    """Stable, keyed identifier for a customer's phone (64 lowercase hex chars)."""
+def hash_phone(raw: str, key: SecretStr, *, domain: bytes = b"") -> str:
+    """Stable, keyed identifier for a customer's phone (64 lowercase hex chars).
+
+    `domain` empty for every real customer: stored opt-out entries depend on it.
+    """
     normalized = normalize_phone(raw)
     return hmac.new(
-        key.get_secret_value().encode(), normalized.encode(), hashlib.sha256
+        key.get_secret_value().encode(), domain + normalized.encode(), hashlib.sha256
     ).hexdigest()

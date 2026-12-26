@@ -42,16 +42,27 @@ schema. Turn the switch off when the run ends, and replace the key before the ne
 
 ## Only the evaluator's own cases
 
-A case created through `POST /ndr-events` is marked (`ndr_cases.is_evaluation`). The key
-reaches only marked cases:
+A case created through `POST /ndr-events` is marked (`ndr_cases.is_evaluation`) and
+shares no identifier with the feed's customers:
 
-- an NDR whose NDR id **or AWB** already belongs to a case from the TMS feed is refused
-  (`409 ndr_not_available`) before anything is stored or sent;
+- **its own NDR ids:** the case is stored under `eval:` + the NDR id, so an evaluator NDR
+  id never takes, or blocks, the id of an NDR the feed brings in. Answers show the NDR id
+  as it was sent;
+- **its own opt-out list:** phones are hashed in a separate domain, so a real customer's
+  STOP neither shows in, nor applies to, an evaluator case, and an evaluator STOP never
+  opts out a real customer;
+- **no real shipment:** an NDR whose AWB has a case from the TMS feed is refused (`409
+  ndr_not_available`) before anything is stored or sent, and every message checks it again
+  (the feed may bring that shipment in later);
 - reading or writing to any other case answers `404 case_not_found`, as if it did not exist.
 
-So the key can never read a real customer's conversation or confirm a write on a real
-shipment, even when an NDR id is guessed. The metrics still count every case in the
-database, and evaluator cases appear on the ops desk: give an evaluation its own database.
+So the key can never read a real customer's conversation, confirm a write on a shipment the
+feed knows, or touch a real customer's opt-out. **One thing RescueFlow cannot check:** that
+the TMS tenant behind `TMS_API_KEY` holds only test shipments. A real shipment the feed has
+not brought in yet looks like any other AWB. Run evaluations against a test tenant.
+
+The metrics still count every case in the database, and evaluator cases appear on the ops
+desk: give an evaluation its own database.
 
 ## Authentication
 
@@ -98,11 +109,13 @@ The body is one item of the TMS feed (`GET /v1/ndrs`), with the fields in
 - **New NDR id:** the case is stored, and the customer gets the opener at once. `201`.
 - **Known NDR id:** the same case comes back, with no second opener. `200`. A second post
   with other contents changes nothing: the first one stands.
-- **Customer on the opt-out list:** `201`, but the case is closed `suppressed` and never
-  contacted. `conversation_id` is `null`.
+- **Customer on the evaluation's opt-out list** (an earlier evaluator case with this phone
+  said STOP): `201`, but the case is closed `suppressed` and never contacted.
+  `conversation_id` is `null`.
 - **The NDR cannot become a case** (the phone must be a 10-digit Indian number): `422
   ndr_not_accepted`. A malformed body: `422 validation_error`. Neither quotes the input.
-- **The NDR id or AWB belongs to a case from the TMS feed:** `409 ndr_not_available`.
+- **The AWB has a case from the TMS feed:** `409 ndr_not_available`. An NDR id the feed
+  also uses is not a conflict: the evaluator's case is a separate one.
 
 **Writes need a shipment in the TMS tenant** behind `TMS_API_KEY`. Otherwise the TMS
 answers `NOT_FOUND`, the write is recorded as failed, and the case goes to the ops desk
@@ -126,7 +139,9 @@ It is stored as the customer's message and answered before the response returns.
   Past it: `429` with `Retry-After` (seconds).
 - After the desk takes a conversation over, the bot stays silent and honours only STOP.
 - `404 case_not_found`: no case of the evaluator's has this id. `409 no_conversation`: the
-  case was never contacted (opt-out list), so there is nothing to write to.
+  case was never contacted (opt-out list), so there is nothing to write to. `409
+  ndr_not_available`: the feed has since brought in a case for this shipment, so the
+  evaluator may no longer talk on it; nothing is stored.
 
 The bot's clock is real: "tomorrow" means tomorrow in IST, and Sundays are refused.
 
@@ -174,7 +189,10 @@ curl -s "$API/metrics" -H "Authorization: Bearer $KEY"
 
 - **What the key can do:** create cases for shipments that have no case from the feed,
   talk as their customer, cause TMS writes for them (if they are in the tenant), and read
-  them. Nothing else: no other case, never in production. Treat it like `TMS_API_KEY`.
+  them. Nothing else: no other case, no feed NDR id, no real customer's opt-out, never in
+  production. Treat it like `TMS_API_KEY`.
+- **What it relies on:** a TMS tenant with test shipments only. RescueFlow refuses every
+  shipment the feed has brought in, but cannot know about one it has not.
 - **Logs:** the routes log nothing of their own. The services log counts and ids only,
   and the access log records method, path, status and duration. The smoke test's server
   log held no name, phone, address, typed text, AWB or key.
@@ -188,7 +206,7 @@ curl -s "$API/metrics" -H "Authorization: Bearer $KEY"
 | The switch, the key rules, refused in production, the key never in a repr or an error | `backend/tests/test_config.py` |
 | Routes exist only when switched on; 401 without the key, with a wrong, truncated or non-bearer key, or with `SECRET_KEY`; every other route still needs a sign-in | `backend/tests/test_route_guards.py` |
 | Submit, resubmit, opt-out list, refused NDRs, answers before the response, a booked re-attempt, STOP, 404/409/422/429, a failed answer left waiting, no desk notes, metrics, no customer text in the logs | `backend/tests/integration/test_evaluator_api.py` (real Postgres and Redis, fake TMS and LLM) |
-| Only the evaluator's own cases: marked; a feed NDR id or AWB refused before storing (also when the poll stores it meanwhile); a feed case neither read nor written to | same file |
+| Only the evaluator's own cases: marked; its NDR ids never take or block the feed's; a feed AWB refused before storing and before every message; a feed case neither read nor written to; a real customer's opt-out neither shown nor used, and never set by an evaluator STOP | same file, plus `test_ndr_ingestion.py` and `test_pii.py` |
 | The whole path against the real TMS sandbox | Phase 10 smoke test, results in [PROGRESS.md](../PROGRESS.md) |
 
 ## Limits

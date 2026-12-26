@@ -6,9 +6,11 @@ the same services as a real one, never a copy of their logic.
 - A message is stored by CustomerChatService (its rate limit included) and answered
   by ConversationService before the call returns.
 
-The key reaches only cases created here (`NdrCase.is_evaluation`). An NDR whose id or AWB
-belongs to a case from the TMS feed is refused before anything is stored: otherwise the
-evaluator could read a real customer's conversation or confirm writes on a real shipment.
+The key reaches only cases created here (`NdrCase.is_evaluation`), and those never share
+an identifier with a real customer: their NDR ids carry EVALUATION_NDR_PREFIX and their
+phones are hashed in EVALUATION_PHONE_DOMAIN (own opt-out entries). A shipment that has a
+case from the TMS feed is refused, at the submit and again before every message: otherwise
+the evaluator could confirm writes on a real shipment.
 
 Nothing here logs: the services below log counts and ids only.
 """
@@ -16,7 +18,7 @@ Nothing here logs: the services below log counts and ids only.
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.integrations.tms.schemas import TmsNdr
@@ -32,7 +34,7 @@ from app.services.customer_chat import (
     OpenChat,
     answer_in_background,
 )
-from app.services.ndr_ingestion import NdrIngestionService
+from app.services.ndr_ingestion import EVALUATION_NDR_PREFIX, NdrIngestionService
 from app.services.outreach import OutreachService
 
 
@@ -45,7 +47,7 @@ class NdrNotAcceptedError(Exception):
 
 
 class NdrNotAvailableError(Exception):
-    """The NDR id or the AWB belongs to a case the evaluator did not create."""
+    """The shipment (or a namespaced NDR id) belongs to a case from the TMS feed."""
 
 
 class NoConversationError(Exception):
@@ -78,22 +80,17 @@ class EvaluatorService:
 
     async def submit(self, ndr: TmsNdr) -> SubmittedNdr:
         async with self._sessions() as session:
-            # Before ingesting: a known NDR id would come back as that case.
-            not_ours = exists().where(
-                or_(NdrCase.tms_ndr_id == ndr.ndr_id, NdrCase.awb == ndr.awb),
-                NdrCase.is_evaluation.is_(False),
-            )
-            if await session.scalar(select(not_ours)):
+            if await _shipment_has_a_feed_case(session, ndr.awb):
                 raise NdrNotAvailableError
         ingested = await self._ingestion.ingest([ndr], is_evaluation=True)
         if ingested.skipped:
             raise NdrNotAcceptedError
         async with self._sessions() as session:
             query = select(NdrCase.id, NdrCase.is_evaluation).where(
-                NdrCase.tms_ndr_id == ndr.ndr_id
+                NdrCase.tms_ndr_id == f"{EVALUATION_NDR_PREFIX}{ndr.ndr_id}"
             )
             case_id, is_evaluation = (await session.execute(query)).one()  # stored or found
-        if not is_evaluation:  # the feed brought the same NDR in a moment ago
+        if not is_evaluation:  # a feed NDR id that happens to carry our prefix
             raise NdrNotAvailableError
         # A no-op unless the case is still pending: a known NDR keeps its conversation.
         await self._outreach.open_for([case_id])
@@ -108,14 +105,17 @@ class EvaluatorService:
         """
         async with self._sessions() as session:
             query = (
-                select(Conversation.id)
+                select(Conversation.id, NdrCase.awb)
                 .select_from(NdrCase)
                 .outerjoin(Conversation, Conversation.case_id == NdrCase.id)
                 .where(NdrCase.id == case_id, NdrCase.is_evaluation.is_(True))
             )
             found = (await session.execute(query)).one_or_none()
-        if found is None:
-            raise EvalCaseNotFoundError
+            if found is None:
+                raise EvalCaseNotFoundError
+            # The feed may have brought this shipment in since the submit.
+            if await _shipment_has_a_feed_case(session, found.awb):
+                raise NdrNotAvailableError
         conversation_id = found.id
         if conversation_id is None:
             raise NoConversationError
@@ -150,7 +150,7 @@ class EvaluatorService:
             ).all()
         return EvalCaseOut(
             case_id=case.id,
-            ndr_id=case.tms_ndr_id,
+            ndr_id=case.tms_ndr_id.removeprefix(EVALUATION_NDR_PREFIX),  # as sent
             awb=case.awb,
             case_status=case.status,
             outcome=case.outcome,
@@ -177,3 +177,8 @@ class EvaluatorService:
                 for w in writes
             ],
         )
+
+
+async def _shipment_has_a_feed_case(session: AsyncSession, awb: str) -> bool:
+    has_one = exists().where(NdrCase.awb == awb, NdrCase.is_evaluation.is_(False))
+    return bool(await session.scalar(select(has_one)))
