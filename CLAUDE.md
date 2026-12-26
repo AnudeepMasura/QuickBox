@@ -198,7 +198,8 @@ bash scripts/check-sensitive-files.sh
   While an address is in play (`MessageContext.expecting_address`), nothing unsettled
   goes to the LLM either. Clear requests (`app/nlu/requests.py`) settle only **after** both
   address checks, in `_classify` and `read_locally`; a new fast path goes after them too.
-  A rule that ends a conversation without a read-back (abuse) takes only unmistakable words.
+  A rule that ends a conversation without a read-back (abuse) takes only unmistakable words,
+  aimed at us, never the case's own brand name (`MessageContext.brand`).
   Every regex runs on `tidy()` text with bounded quantifiers (linear time, tested). The LLM picks
   from a schema (intent, day, slot); it never decides a write, and its `confirm` counts
   only on a whole message with no question mark (rules: a question is never a yes). Prompts are versioned
@@ -333,9 +334,13 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
   Re-attempt and RTO close the NDR; address, prepaid and opt-out do not.
   Only use fields marked DOC or OBS in `docs/03-tms-api.md`; observe UNVERIFIED ones first.
 - **Re-attempts:** today to +3 days in **IST**, never Sunday, slots `morning|afternoon|evening`.
-- **Confirm before any TMS write**: read the change back, wait for an explicit yes.
+- **Confirm before any TMS write**: read the change back, wait for an explicit yes. One
+  exception (R-14, kickoff "if they insist, we mark RTO"): a refusal said again in answer to
+  the RTO read-back marks the RTO, read by the rules only, after the read-back.
 - **Prepaid switch only for a COD order** (`GUARD_NOT_COD`): a second switch makes the
   TMS send the customer another payment link.
+- **Address:** house number (line1 needs a digit), landmark and pincode, all three before the
+  pincode check (`awaits_landmark`: a short plain reply then is the landmark).
 - **Pincode:** check `GET /v1/pincodes/{pin}` (`valid` and `serviceable`) before an address write.
 - **STOP / opt-out:** TMS opt-out call + our own per-customer suppression; never message again.
 - **Never promise** refunds, discounts or free delivery. Abuse → end politely, no write-back.

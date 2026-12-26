@@ -54,6 +54,16 @@ def test_no_reply_promises_money_back_a_discount_or_free_delivery(
     assert not reads_as_a_promise(say(language, reply))
 
 
+@pytest.mark.parametrize("language", list(Language))
+@pytest.mark.parametrize("reply", list(Reply))
+def test_no_reply_carries_a_link_of_its_own(reply: Reply, language: Language) -> None:
+    # Phase 18 (R-13): the payment link is the TMS's; it sends it after the prepaid
+    # switch (docs/03). The bot never makes or passes on a link.
+    text = say(language, reply).casefold()
+
+    assert not any(sign in text for sign in ("http", "://", "www."))
+
+
 @pytest.mark.parametrize("reply", list(Reply))
 def test_each_language_is_written_in_its_own_script(reply: Reply) -> None:
     assert DEVANAGARI.search(say(Language.HI, reply))

@@ -22,7 +22,7 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Any, TypeVar
 
-from app.agents.understanding import Intent, Understanding
+from app.agents.understanding import Intent, Source, Understanding
 from app.integrations.tms.reattempt_window import is_bookable, ist_today
 from app.integrations.tms.schemas import (
     AddressRequest,
@@ -187,6 +187,8 @@ def decide(
     if intent is Intent.PAY_ONLINE:
         return _read_back(state, Draft(action=TmsActionType.PAYMENT_MODE))
     if intent is Intent.RETURN_ORDER:
+        if _insists_on_the_return(state, understanding, message_id):
+            return _submit(state, now=now, message_id=message_id)
         return _read_back(state, Draft(action=TmsActionType.RTO))
     if intent is Intent.ADDRESS_CHANGE:
         return _address(state, understanding.address, previous=unclear_count)
@@ -214,6 +216,18 @@ def opt_out(state: ConversationState, *, now: datetime, message_id: int) -> Deci
         write=OptOutRequest(),
         close=CaseOutcome.OPTED_OUT,
         suppress=True,
+    )
+
+
+def awaits_landmark(state: ConversationState) -> bool:
+    """True when the landmark is the one part of the new address still missing."""
+    draft = state.draft
+    return (
+        state.stage is Stage.COLLECTING_ADDRESS
+        and draft.action is TmsActionType.ADDRESS_UPDATE
+        and draft.line1 is not None
+        and draft.pincode is not None
+        and draft.landmark is None
     )
 
 
@@ -304,6 +318,21 @@ def _after_opt_out(
 
 def _answers_the_read_back(draft: Draft, message_id: int) -> bool:
     return draft.read_back_id is not None and message_id > draft.read_back_id
+
+
+def _insists_on_the_return(
+    state: ConversationState, understanding: Understanding, message_id: int
+) -> bool:
+    """R-14 (kickoff): "If they insist, we mark RTO. Don't fight." The refusal, said
+    again in answer to our return read-back, is that insistence. Only the rules'
+    reading counts (the LLM never decides a write), and only a message sent after
+    the read-back reached the customer."""
+    return (
+        state.stage is Stage.CONFIRMING
+        and state.draft.action is TmsActionType.RTO
+        and understanding.source is Source.RULES
+        and _answers_the_read_back(state.draft, message_id)
+    )
 
 
 def _submit(state: ConversationState, *, now: datetime, message_id: int) -> Decision:
@@ -403,6 +432,10 @@ def _address(state: ConversationState, parse: AddressParse | None, *, previous: 
         return Decision(collecting, replies=(Reply.ASK_ADDRESS,))
     if draft.pincode is None:
         return Decision(collecting, replies=(Reply.ASK_PINCODE,))
+    if draft.landmark is None:
+        # R-12: house number, landmark and pincode. Asked before the check, so a
+        # check is spent only on an address the TMS can take whole.
+        return Decision(collecting, replies=(Reply.ASK_LANDMARK,))
     if state.pincode_checks >= MAX_PINCODE_CHECKS:
         return _hand_off(state, NOTE_PINCODE_CHECKS_USED, EscalationReason.PINCODE_CHECKS_USED)
     # Counted before the TMS is asked: every check spends the budget, whatever it answers.
@@ -429,7 +462,9 @@ def _pending_question(state: ConversationState) -> tuple[Reply, ...]:
             return (Reply.ASK_SCHEDULE,)
         return (Reply.ASK_DAY,) if draft.date is None else (Reply.ASK_SLOT,)
     if state.stage is Stage.COLLECTING_ADDRESS:
-        return (Reply.ASK_PINCODE,) if draft.line1 is not None else (Reply.ASK_ADDRESS,)
+        if draft.line1 is None:
+            return (Reply.ASK_ADDRESS,)
+        return (Reply.ASK_LANDMARK,) if awaits_landmark(state) else (Reply.ASK_PINCODE,)
     return (Reply.ASK_NEXT,)
 
 

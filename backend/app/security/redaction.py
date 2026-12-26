@@ -131,7 +131,12 @@ _LOCALITY_SUFFIXES = (
 )
 # A street word right after a name is a street: "Church Street", "Shanti Marg".
 # After these words it is ordinary speech: "on the road", "main road pe".
-_STREET_WORDS = frozenset({"road", "rd", "street", "marg", "lane", "avenue", "रोड", "मार्ग"})
+_STREET_WORDS = frozenset(
+    {"road", "rd", "street", "marg", "lane", "avenue", "रोड", "मार्ग"}
+    # "Lotus Park", "Sadar Bazaar": a place name, though not a street (Phase 18).
+    | {"park", "garden", "gardens", "heights", "towers", "complex", "plaza", "estate"}
+    | {"bazaar", "bazar"}
+)
 _NOT_A_NAME = frozenset(
     {"the", "a", "an", "on", "this", "that", "my", "your", "our", "main", "same", "wrong"}
     | {"of", "at", "to", "in", "ki", "ka", "ke", "pe", "par", "की", "का", "के", "पर"}
@@ -191,8 +196,50 @@ def redact(text: str, *, names: Iterable[str] = (), identifiers: Iterable[str] =
     # Handles before names: a handle may hold the name ("rk.sharma@okaxis").
     text = _HANDLE.sub(_handle_placeholder, text)
     text = _replace_whole(text, name_variants, NAME)
+    text = _redact_given_names(text)
     text = _LONG_NUMBER.sub(NUMBER, text)
     return _SPLIT_PHONE_NUMBER.sub(PHONE, text)
+
+
+# A name the customer gives, spelt in a way the TMS does not know: another script
+# ("सुनीता" for "Sunita"), or a relative's ("My name is Tanvika, it's my husband's").
+# One word of a name: no space, bracket (a placeholder is never one) or punctuation.
+_NAME_WORD = r"[^\s\[\](),.!?;:\u0964]{1,40}"
+# "my name is X", "mera naam X hai": the one or two words after the cue.
+_NAME_AFTER = re.compile(
+    rf"(?<!\w)(?:my name is|my names|my name's|mera naam|mera nam|मेरा नाम|என் பெயர்|என் பேரு)"
+    rf" ({_NAME_WORD})(?: ({_NAME_WORD}))?",
+    re.IGNORECASE,
+)
+# "main X bol rahi hoon", "this is X here", "நான் X பேசுகிறேன்": a name between them.
+_NAME_BETWEEN = re.compile(
+    rf"(?<!\w)(?:main|मैं|this is|நான்) ({_NAME_WORD})(?: ({_NAME_WORD}))?"
+    r"(?= (?:bol rah|बोल रह|here|speaking|பேசு))",
+    re.IGNORECASE,
+)
+# Words that follow a cue without being a name: "my name is wrong", "main kal bol dunga".
+_NOT_A_GIVEN_NAME = frozenset(
+    {"wrong", "correct", "right", "not", "on", "in", "also", "the", "a", "my", "same"}
+    | {"spelt", "spelled", "missing", "different", "written", "there", "and"}
+    | {"galat", "sahi", "kal", "aaj", "abhi", "ab", "hai", "bhi", "ka", "ki", "ke"}
+    | {"गलत", "सही", "कल", "आज", "अभी", "अब", "है", "भी", "का", "की", "के"}
+    | {"தவறு", "சரி", "இப்போது", "நாளை"}
+)
+
+
+def _redact_given_names(text: str) -> str:
+    return _NAME_BETWEEN.sub(_given_name, _NAME_AFTER.sub(_given_name, text))
+
+
+def _given_name(match: re.Match[str]) -> str:
+    first, second = match.group(1), match.group(2)
+    if first.casefold() in _NOT_A_GIVEN_NAME:
+        return match.group()
+    cue = match.group()[: match.start(1) - match.start()]
+    if second is None or second.casefold() in _NOT_A_GIVEN_NAME:
+        rest = match.group()[match.end(1) - match.start() :]
+        return f"{cue}{NAME}{rest}"
+    return f"{cue}{NAME}"
 
 
 def _round_bracket(match: re.Match[str]) -> str:
@@ -252,6 +299,31 @@ _ADDRESS_TALK = (
     "i have moved",
     "we have moved",
     "moved house",
+    "i live ",
+    "we live ",
+    "i stay in",
+    "i stay at",
+    "we stay in",
+    "we stay at",
+    "my office",
+    "my shop",
+    "my workplace",
+    "care of",
+    # Postal words of a village address ("Vill Kheri, P.O. Kheri Kalan, Distt Agra").
+    # Not "post" alone: "post kab aayega" asks about the mail.
+    "vill ",
+    "village",
+    "gram ",
+    "post office",
+    "p o ",
+    "zila ",
+    "zilla ",
+    "jila ",
+    "distt",
+    "district",
+    "tehsil",
+    "tahsil",
+    "taluk",
     # Hinglish
     "naya pata",
     "mera pata",
@@ -265,6 +337,20 @@ _ADDRESS_TALK = (
     "shift ho gay",
     "shift kar liya",
     "ghar badal",
+    # Where the customer lives or works: the place is probably named next (Phase 18).
+    "rehta ho",
+    "rehti ho",
+    "rehte ha",
+    "rahta ho",
+    "rahti ho",
+    "rahte ha",
+    "reh raha",
+    "reh rahi",
+    "reh rahe",
+    "mere office",
+    "meri dukaan",
+    "meri dukan",
+    "meri shop",
     # Hindi
     "एड्रेस",
     "नया पता",
@@ -277,9 +363,45 @@ _ADDRESS_TALK = (
     "शिफ्ट हो गए",
     "शिफ्ट हो गया",
     "शिफ्ट कर लिया",
+    "घर बदल",
+    "मकान बदल",
+    "घर शिफ्ट",
+    "रहता ह",
+    "रहती ह",
+    "रहते ह",
+    "रह रहा",
+    "रह रही",
+    "रह रहे",
+    "मेरे ऑफिस",
+    "मेरे दफ्तर",
+    "मेरी दुकान",
+    # Postal words of a village address: village, post office, district, tehsil.
+    "ग्राम ",
+    "पोस्ट ऑफिस",
+    "डाकघर",
+    "जिला",
+    "ज़िला",
+    "तहसील",
     # Tamil ("address", and the English word in Tamil script)
     "முகவரி",
     "அட்ரஸ்",
+    # Moved house, I live (in), my office, my shop; village, post office, district, taluk.
+    "வீடு மாறி",
+    "வீடு மாற்றி",
+    "வீட்டை மாற்றி",
+    "குடிபெயர்",
+    "குடி பெயர்",
+    "வசிக்கி",
+    "என் ஆபீஸ்",
+    "என் அலுவலக",
+    "என் கடை",
+    "ஆபீஸுக்கு",
+    "அலுவலகத்துக்கு",
+    "அலுவலகத்திற்கு",
+    "கிராமம்",
+    "அஞ்சலகம்",
+    "மாவட்டம்",
+    "தாலுகா",
 )
 # A house number before a name of two capitalised words: "14 Lotus Park", "3, Rose
 # Garden". Not a date, a time or a count ("24 December", "5 Evening", "2 Days").
@@ -299,13 +421,33 @@ _SENT_TO_A_NUMBER = re.compile(
     r"(?<!\w)(?:deliver|send|bring|drop)(?: it)? (?:to|at) (?:# ?)?\d{1,4}"
     r"(?![\d:.]| ?(?:am|pm|baje|bje|o ?clock|days?|hours?|hrs|mins?|minutes)\b)"
 )
+# One pass over the message, not one per phrase: a long flood stays fast.
+_ADDRESS_TALK_PATTERN = re.compile(
+    r"(?<!\S)(?:" + "|".join(re.escape(phrase) for phrase in _ADDRESS_TALK) + ")"
+)
+# "deliver to Lotus Park": a place follows, whatever it is called. Not the customer
+# ("send it to me"), their home (the address we have), the seller (a return), or a
+# handle or channel for a payment link ("send it to ravi@okaxis", "to my email").
+_SENT_TO_A_PLACE = re.compile(
+    r"(?<!\w)(?:deliver|send|bring|drop|ship)(?: it| this| the (?:parcel|package|order|item))?"
+    r" to (?!(?:me|us|him|her|them|you|home|my (?:home|house|email|mail|number|phone|whatsapp)"
+    r"|the (?:seller|sender|brand|company))(?!\w))(?![^\s@]{0,64}@)\w"
+)
+# Care of, son / daughter / wife of: Indian postal addresses ("c/o Sharma Store",
+# "S/o Ramesh"). The slash is required: "C.O.D." is a way to pay.
+_CARE_OF = re.compile(r"(?<!\w)[cdsw] ?/ ?o(?!\w)")
+# "office pe bhej do", "दुकान पर भेज दीजिए": send it to where I work.
+_SENT_TO_WORK = re.compile(
+    r"(?<!\w)(?:office|shop|dukaan|dukan|ऑफिस|दफ्तर|दुकान)"
+    r"(?: (?:pe|par|mein|me|पे|पर|में))? (?:bhej|deliver|pahuncha|de do|dedo|भेज|पहुं|पहुँ|दे दो|दे दीजिए)"
+)
 
 
 def talks_about_an_address(text: str) -> bool:
     """Whether the customer talks about where to deliver. The whole message then
     stays away from the LLM: it may hold an address none of our patterns know."""
     padded = normalize(text) + " "  # lets a phrase that ends a word also end the text
-    if any(has_phrase(padded, phrase) for phrase in _ADDRESS_TALK):
+    if _ADDRESS_TALK_PATTERN.search(padded) is not None:
         return True
     tidied = tidy(text)
     if any(
@@ -313,7 +455,11 @@ def talks_about_an_address(text: str) -> bool:
         for match in _NUMBER_BEFORE_A_NAME.finditer(tidied)
     ):
         return True
-    return _SENT_TO_A_NUMBER.search(tidied.casefold()) is not None
+    lowered = tidied.casefold()
+    return any(
+        pattern.search(lowered) is not None
+        for pattern in (_SENT_TO_A_NUMBER, _SENT_TO_A_PLACE, _CARE_OF, _SENT_TO_WORK)
+    )
 
 
 def looks_like_address(clause: str) -> bool:

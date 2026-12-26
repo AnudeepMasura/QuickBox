@@ -37,6 +37,7 @@ from app.workflows.policy import (
     abandon_write,
     after_pincode_check,
     after_write,
+    awaits_landmark,
     decide,
     read_back_sent,
 )
@@ -361,6 +362,51 @@ def test_an_address_without_a_pincode_asks_for_it() -> None:
     assert decision.replies == (Reply.ASK_PINCODE,)
 
 
+def test_an_address_without_a_landmark_asks_for_one_before_any_check() -> None:
+    # R-12 (kickoff): house number, landmark and pincode. No check is spent until all three.
+    address = AddressParse(line1=LINE1, pincode=PINCODE)
+
+    decision = step(at(), understood(Intent.ADDRESS_CHANGE, address=address))
+
+    assert decision.check_pincode is None
+    assert decision.state.pincode_checks == 0
+    assert decision.state.stage is Stage.COLLECTING_ADDRESS
+    assert decision.replies == (Reply.ASK_LANDMARK,)
+    assert awaits_landmark(decision.state)
+
+
+def test_the_landmark_completes_the_address_and_the_pincode_is_then_checked() -> None:
+    collecting = at(
+        Stage.COLLECTING_ADDRESS, action=TmsActionType.ADDRESS_UPDATE, line1=LINE1, pincode=PINCODE
+    )
+
+    decision = step(
+        collecting, understood(Intent.ADDRESS_CHANGE, address=AddressParse(landmark=LANDMARK))
+    )
+
+    assert decision.check_pincode == PINCODE
+    assert decision.state.draft == Draft(**ADDRESS_DRAFT)
+    assert not awaits_landmark(decision.state)
+
+
+def test_an_unclear_reply_to_the_landmark_question_asks_for_it_again() -> None:
+    collecting = at(
+        Stage.COLLECTING_ADDRESS, action=TmsActionType.ADDRESS_UPDATE, line1=LINE1, pincode=PINCODE
+    )
+
+    decision = step(collecting, understood(Intent.UNCLEAR))
+
+    assert decision.replies == (Reply.CLARIFY, Reply.ASK_LANDMARK)
+
+
+def test_the_landmark_is_asked_for_only_once_line1_and_the_pincode_are_in() -> None:
+    assert not awaits_landmark(at(Stage.COLLECTING_ADDRESS, action=TmsActionType.ADDRESS_UPDATE))
+    assert not awaits_landmark(
+        at(Stage.COLLECTING_ADDRESS, action=TmsActionType.ADDRESS_UPDATE, line1=LINE1)
+    )
+    assert not awaits_landmark(at(Stage.CONFIRMING, **ADDRESS_DRAFT))
+
+
 def test_no_to_a_read_back_address_asks_for_it_again() -> None:
     decision = step(at(Stage.CONFIRMING, **ADDRESS_DRAFT), understood(Intent.DENY))
 
@@ -426,6 +472,91 @@ def test_prepaid_and_return_are_read_back_then_written_on_yes(
 
     assert written.write == request_
     assert written.state.stage is Stage.SUBMITTING
+
+
+def _return_read_back_sent() -> ConversationState:
+    asked = step(at(), understood(Intent.RETURN_ORDER))
+    return read_back_sent(asked.state, message_id=READ_BACK_ID)
+
+
+def test_a_refusal_repeated_after_the_return_read_back_marks_rto() -> None:
+    # R-14 (kickoff): "If they insist, we mark RTO. Don't fight." Phase 18: a
+    # persistent denial leads to RTO, without a fight over the word "yes".
+    decision = step(_return_read_back_sent(), understood(Intent.RETURN_ORDER))
+
+    assert decision.write == RtoRequest(reason=RTO_REASON)
+    assert decision.state.stage is Stage.SUBMITTING
+    assert decision.state.draft.intent_id == INTENT_ID
+
+
+def test_a_refusal_sent_before_the_read_back_reached_them_is_not_insisting() -> None:
+    state = _return_read_back_sent()
+
+    decision = decide(state, understood(Intent.RETURN_ORDER), now=NOW, message_id=READ_BACK_ID - 1)
+
+    assert decision.write is None
+    assert decision.replies == (Reply.CONFIRM_RTO,)
+
+
+def test_the_llm_s_reading_of_a_refusal_never_marks_rto() -> None:
+    # The LLM never decides a write: its "return" is read back again, never written.
+    decision = step(_return_read_back_sent(), understood(Intent.RETURN_ORDER, source=Source.LLM))
+
+    assert decision.write is None
+    assert decision.state.stage is Stage.CONFIRMING
+    assert decision.replies == (Reply.CONFIRM_RTO,)
+
+
+def test_a_refusal_at_another_read_back_is_read_back_as_a_return_first() -> None:
+    read_back = at(Stage.CONFIRMING, **REATTEMPT_DRAFT, read_back_id=READ_BACK_ID)
+
+    decision = step(read_back, understood(Intent.RETURN_ORDER))
+
+    assert decision.write is None
+    assert decision.state.draft == Draft(action=TmsActionType.RTO)
+    assert decision.replies == (Reply.CONFIRM_RTO,)
+
+
+# ---------- change of mind (Phase 18) ----------
+
+
+def test_a_new_request_at_a_read_back_replaces_it_and_writes_nothing() -> None:
+    read_back = at(Stage.CONFIRMING, **REATTEMPT_DRAFT, read_back_id=READ_BACK_ID)
+    address = AddressParse(line1=LINE1, landmark=LANDMARK, pincode=PINCODE)
+
+    decision = step(read_back, understood(Intent.ADDRESS_CHANGE, address=address))
+
+    assert decision.write is None
+    assert decision.state.draft == Draft(**ADDRESS_DRAFT)
+    assert decision.check_pincode == PINCODE
+
+
+def test_a_yes_after_a_change_of_mind_confirms_only_the_new_read_back() -> None:
+    # Return read back, then "no wait, come tomorrow evening": the old read-back is gone.
+    changed = step(
+        _return_read_back_sent(), understood(Intent.RESCHEDULE, day_offset=1, slot=Slot.EVENING)
+    )
+    assert changed.write is None
+    assert changed.replies == (Reply.CONFIRM_REATTEMPT,)
+    assert changed.state.draft.read_back_id is None  # the new read-back is not sent yet
+
+    early_yes = step(changed.state, understood(Intent.CONFIRM))
+    assert early_yes.write is None
+
+    new_read_back = read_back_sent(changed.state, message_id=READ_BACK_ID)
+    written = step(new_read_back, understood(Intent.CONFIRM))
+    assert isinstance(written.write, ReattemptRequest)
+
+
+def test_a_change_of_mind_after_the_write_is_not_written_again() -> None:
+    # Re-attempt and RTO close the NDR (docs/03): a new request after it is never written.
+    decision = step(at(Stage.DONE), understood(Intent.RESCHEDULE, day_offset=2, slot=Slot.MORNING))
+
+    assert decision.write is None
+    assert decision.check_pincode is None
+    # Not even read back: a "yes" to it would book a second re-attempt.
+    assert decision.state.stage is Stage.DONE
+    assert decision.replies == ()
 
 
 @pytest.mark.parametrize("intent", [Intent.PAY_ONLINE, Intent.RETURN_ORDER])

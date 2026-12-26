@@ -84,10 +84,10 @@ def test_opt_out_and_its_false_alarms() -> None:
 
     assert report["opt_out/recall"] == Tally(hits=1, total=1)
     assert report["opt_out/no_false_alarm"] == Tally(hits=1, total=1)
-    # STOP is settled by the rules, correctly; the abuse goes to the LLM.
+    # STOP is settled by the rules, correctly; since Phase 18 so is an insult aimed at us.
     assert report["fast_path/opt_out"] == Tally(hits=1, total=1)
-    assert report["fast_path/close_politely"] == Tally(hits=0, total=1)
-    assert report["fast_path/right_intent"] == Tally(hits=1, total=1)
+    assert report["fast_path/close_politely"] == Tally(hits=1, total=1)
+    assert report["fast_path/right_intent"] == Tally(hits=2, total=2)
 
 
 def test_a_conversation_without_turns_counts_for_nothing() -> None:

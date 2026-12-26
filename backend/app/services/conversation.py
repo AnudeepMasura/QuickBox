@@ -73,6 +73,7 @@ from app.workflows.policy import (
     abandon_write,
     after_pincode_check,
     after_write,
+    awaits_landmark,
     decide,
     opt_out,
     read_back_sent,
@@ -377,7 +378,9 @@ class ConversationService:
                     identifiers=(case.awb, case.tms_ndr_id),
                     # Collecting an address, reading it back or sending it (R-24).
                     expecting_address=state.draft.action is TmsActionType.ADDRESS_UPDATE,
+                    expecting_landmark=awaits_landmark(state),
                     llm_allowed=conversation.llm_calls < self._llm_call_limit,
+                    brand=case.brand,
                 ),
                 is_evaluation=case.is_evaluation,
                 eval_tenant_id=case.eval_tenant_id,

@@ -21,7 +21,7 @@ from enum import StrEnum
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.agents.prompts import (
     UNDERSTANDING_INSTRUCTIONS,
@@ -29,7 +29,7 @@ from app.agents.prompts import (
     understanding_prompt,
 )
 from app.integrations.llm import LlmClient, LlmError, LlmUsage
-from app.integrations.tms.schemas import Slot
+from app.integrations.tms.schemas import FREE_TEXT_MAX_LENGTH, Slot
 from app.models.enums import Language
 from app.nlu.address import AddressParse, parse_address
 from app.nlu.confirmation import Confirmation, asks_a_question, confirmation
@@ -38,7 +38,7 @@ from app.nlu.negation import has_negation
 from app.nlu.opt_out import is_opt_out
 from app.nlu.requests import Request, local_request
 from app.nlu.schedule import day_offset, slot, weekday
-from app.nlu.text import clauses, words
+from app.nlu.text import PHONE_NUMBER, clauses, tidy, words
 from app.security.promises import reads_as_a_promise
 from app.security.redaction import ADDRESS, LANDMARK, PINCODE, redact, talks_about_an_address
 
@@ -56,6 +56,11 @@ MAX_DAY_OFFSET = 3
 # "Sorry, it is 411038": a pincode with at most this many other words is the
 # answer to our pincode question, not a sentence that happens to hold a number.
 PINCODE_REPLY_MAX_OTHER_WORDS = 3
+# "Krishna Sweets", "the temple behind the bus stand": a landmark is a name, not a
+# sentence. A longer answer to our landmark question may say something else.
+LANDMARK_MAX_WORDS = 6
+# Dropped from the end of a landmark answer ("Canara Bank ATM."): never part of the place.
+_TRAILING_MARKS = ".,;:!\u0964"
 
 
 class Intent(StrEnum):
@@ -94,11 +99,23 @@ class MessageContext(BaseModel):
     # AWB, NDR id: anything that ties the message to a shipment.
     identifiers: tuple[str, ...] = Field(default=(), repr=False)
     # We asked for an address or read one back: the reply may be an address with
-    # no sign the rules know ("Lotus Park, Mysore"), so it never goes to the LLM.
+    # no sign the rules know ("Kamala Mansion, Mysore"), so it never goes to the LLM.
     expecting_address: bool = False
+    # The landmark is the one part of the new address still missing (R-12): a short
+    # plain reply ("Canara Bank ATM") is the landmark, though it carries no "near" cue.
+    expecting_landmark: bool = False
     # False once the conversation used its share of LLM calls (K8): the rules
     # still decide, everything else is unclear, so an endless chat ends at the desk.
     llm_allowed: bool = True
+    # The case's brand: its name is never an insult (a pilot brand is called Bewakoof).
+    brand: str | None = None
+
+    @model_validator(mode="after")
+    def _landmark_is_part_of_an_address(self) -> "MessageContext":
+        # Fail closed: a reply that is not the landmark still never reaches the LLM.
+        if self.expecting_landmark and not self.expecting_address:
+            raise ValueError("expecting_landmark needs expecting_address")
+        return self
 
 
 class Understanding(BaseModel):
@@ -207,8 +224,12 @@ class UnderstandingAgent:
         return understanding
 
     async def _rules(self, state: _State) -> _State:
-        signals = _read_signals(state["message"])
-        return {"signals": signals, "understanding": _decide(signals)}
+        context = state["context"]
+        signals = _read_signals(state["message"], brand=context.brand)
+        understanding = _decide(signals)
+        if understanding is None and context.expecting_landmark:
+            understanding = _landmark_answer(state["message"], signals)
+        return {"signals": signals, "understanding": understanding}
 
     async def _redact(self, state: _State) -> _State:
         context = state["context"]
@@ -293,7 +314,7 @@ def bounded_message(message: str) -> str:
     return head[:cut] if cut > 0 else head
 
 
-def _read_signals(full_message: str) -> _Signals:
+def _read_signals(full_message: str, *, brand: str | None = None) -> _Signals:
     message = bounded_message(full_message)
     address = parse_address(message)
     negated = _negates_a_day_or_slot(message)
@@ -308,7 +329,7 @@ def _read_signals(full_message: str) -> _Signals:
         day_offset=None if negated else day_offset(message),
         weekday=None if negated else weekday(message),
         slot=None if negated else slot(message),
-        request=local_request(message),
+        request=local_request(message, brand=brand),
         asks_for_money=reads_as_a_promise(message),
         mentions_a_time=any(read(message) is not None for read in (day_offset, weekday, slot)),
         asks_a_question=asks_a_question(full_message),
@@ -369,13 +390,43 @@ def _decide(signals: _Signals) -> Understanding | None:
     return None
 
 
+def _landmark_answer(message: str, signals: _Signals) -> Understanding | None:
+    """A short, plain reply to our landmark question: the place itself, nothing else.
+
+    Anything that could mean something more (a day, a request, a question, a "no",
+    a phone number, a long sentence) is not taken as the landmark; the read-back
+    then shows the customer what we will write before anything is sent.
+    """
+    landmark = tidy(message).strip().rstrip(_TRAILING_MARKS).strip()
+    if (
+        not landmark
+        or len(landmark) > FREE_TEXT_MAX_LENGTH
+        or len(words(landmark)) > LANDMARK_MAX_WORDS
+        or not any(character.isalpha() for character in landmark)
+        or signals.request is not None
+        or signals.asks_for_money
+        or signals.mentions_a_time
+        or signals.asks_a_question
+        or has_negation(landmark)
+        or PHONE_NUMBER.search(landmark) is not None
+    ):
+        return None
+    return Understanding(
+        intent=Intent.ADDRESS_CHANGE,
+        source=Source.RULES,
+        language=signals.language,
+        address=AddressParse(landmark=landmark),
+    )
+
+
 def _settled_request(signals: _Signals) -> Understanding | None:
     """A clear request, once no address sign and no address question are in play."""
     request = signals.request
     if request is None or signals.asks_for_money:
         return None
-    # "I don't want it today" is more likely a reschedule than a return.
-    if request is Request.RETURN and signals.mentions_a_time:
+    # "I don't want it today" is more likely a reschedule than a return, and an insult
+    # beside a time still asks for a delivery: never end that conversation here.
+    if request in (Request.RETURN, Request.ABUSE) and signals.mentions_a_time:
         return None
     return Understanding(
         intent=_REQUEST_INTENT[request], source=Source.RULES, language=signals.language

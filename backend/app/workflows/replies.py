@@ -29,6 +29,7 @@ class Reply(StrEnum):
     CONFIRM_REATTEMPT = "confirm_reattempt"
     ASK_ADDRESS = "ask_address"
     ASK_PINCODE = "ask_pincode"
+    ASK_LANDMARK = "ask_landmark"
     PINCODE_INVALID = "pincode_invalid"
     PINCODE_NOT_SERVICEABLE = "pincode_not_serviceable"
     PINCODE_CHECK_FAILED = "pincode_check_failed"
@@ -70,6 +71,10 @@ _EN: dict[Reply, str] = {
         "a landmark nearby, and the 6-digit pincode."
     ),
     Reply.ASK_PINCODE: "Please send the 6-digit pincode of the delivery address.",
+    Reply.ASK_LANDMARK: (
+        "Please send a landmark near the delivery address, such as a shop, temple or school, "
+        "so the delivery partner can find it."
+    ),
     Reply.PINCODE_INVALID: (
         "That pincode does not look right. Please send the 6-digit pincode of the delivery address."
     ),
@@ -139,6 +144,10 @@ _HI: dict[Reply, str] = {
         "पास का कोई लैंडमार्क, और 6 अंकों का पिनकोड।"
     ),
     Reply.ASK_PINCODE: "कृपया डिलीवरी के पते का 6 अंकों का पिनकोड भेजें।",
+    Reply.ASK_LANDMARK: (
+        "कृपया डिलीवरी के पते के पास का कोई लैंडमार्क भेजें, जैसे कोई दुकान, मंदिर या स्कूल, "
+        "ताकि डिलीवरी पार्टनर पता ढूंढ सके।"
+    ),
     Reply.PINCODE_INVALID: ("यह पिनकोड सही नहीं लग रहा। कृपया डिलीवरी के पते का 6 अंकों का पिनकोड भेजें।"),
     Reply.PINCODE_NOT_SERVICEABLE: (
         "माफ़ कीजिए, हम उस पिनकोड पर डिलीवरी नहीं करते। कृपया जाँचकर सही 6 अंकों का पिनकोड भेजें।"
@@ -207,6 +216,10 @@ _HINGLISH: dict[Reply, str] = {
         "paas ka koi landmark, aur 6 digit ka pincode."
     ),
     Reply.ASK_PINCODE: "Please delivery address ka 6 digit ka pincode bhejein.",
+    Reply.ASK_LANDMARK: (
+        "Please delivery address ke paas ka koi landmark bhejein, jaise koi dukaan, mandir ya "
+        "school, taaki delivery partner address dhoondh sake."
+    ),
     Reply.PINCODE_INVALID: (
         "Yeh pincode sahi nahi lag raha. Please delivery address ka 6 digit ka pincode bhejein."
     ),
@@ -284,6 +297,10 @@ _TA: dict[Reply, str] = {
         "அருகிலுள்ள அடையாளம், மற்றும் 6 இலக்க பின்கோடு."
     ),
     Reply.ASK_PINCODE: "டெலிவரி முகவரியின் 6 இலக்க பின்கோடை அனுப்புங்கள்.",
+    Reply.ASK_LANDMARK: (
+        "டெலிவரி முகவரிக்கு அருகிலுள்ள ஒரு அடையாளத்தை (லேண்ட்மார்க்) அனுப்புங்கள், "
+        "உதாரணமாக ஒரு கடை, கோயில் அல்லது பள்ளி. டெலிவரி பார்ட்னர் முகவரியைக் கண்டுபிடிக்க இது உதவும்."
+    ),
     Reply.PINCODE_INVALID: (
         "இந்த பின்கோடு சரியாகத் தெரியவில்லை. டெலிவரி முகவரியின் 6 இலக்க பின்கோடை அனுப்புங்கள்."
     ),

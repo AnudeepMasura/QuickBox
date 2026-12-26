@@ -3,11 +3,15 @@
 Precision first, as for every rule here. Paying online and a return are read back
 and need an explicit yes before any write (R-15), so a false hit costs one turn.
 Abuse ends the conversation (R-22) with no read-back, so only unmistakable insults
-count: borderline words ("pagal", "useless", "bakwas", "லூசு"), words said of things
+count: borderline words ("pagal", "useless", "bekaar", "லூசு") alone, words said of things
 ("stupid phone") and complaints go to the LLM, and so does an insult in a clause about
-the speaker ("I'm such an idiot"). Two requests in one message are never settled here.
+the speaker ("I'm such an idiot") or a negated one. A borderline word aimed at the person
+we are ("you people are useless", "tum log bekaar ho", "pagal ho kya") is an insult
+(Phase 18), and so is a curse ("go to hell"). Two requests in one message are never
+settled here.
 """
 
+import re
 from enum import StrEnum
 
 from app.nlu.negation import has_negation
@@ -196,6 +200,88 @@ _ABUSE = _normalized(
     "முட்டாள்",
     "அறிவில்லா",
     "மடைய",
+    "பயனற்றவர்",  # a useless person; பயனற்ற alone is said of things
+    "உதவாக்கரை",  # good-for-nothing
+    # Curses (Phase 18)
+    "go to hell",
+    "to hell with you",
+    "bhaad mein jao",
+    "bhaad me jao",
+    "bhad mein jao",
+    "bhad me jao",
+    "भाड़ में जाओ",
+    "भाड़ में जाइए",
+    "நாசமா போ",
+    "நாசமாப் போ",
+)
+
+
+# Borderline words that insult only when aimed at the person we are (Phase 18): "you
+# sent a useless product" and "packaging bekaar thi" are complaints, for the LLM.
+def _one_of(*words: str) -> str:
+    return "(?:" + "|".join(re.escape(normalize(word)) for word in words) + ")"
+
+
+_YOU = _one_of(
+    "you",
+    "you all",
+    "you guys",
+    "you people",
+    "youre",
+    "u",
+    "tum",
+    "tum log",
+    "tum sab",
+    "aap",
+    "aap log",
+    "aap sab",
+    "तुम",
+    "तुम लोग",
+    "तुम सब",
+    "आप",
+    "आप लोग",
+    "आप सब",
+)
+# Between "you" and the word: a verb of being and an intensifier, at most.
+_LINK = "(?: (?:are|r)(?: (?:so|totally|really))?| bilkul| ekdum)?"
+_DISPARAGING = _one_of(
+    "useless",
+    "worthless",
+    "pathetic",
+    "bekaar",
+    "bekar",
+    "nikamme",
+    "nikamma",
+    "faltu",
+    "बेकार",
+    "निकम्मे",
+    "निकम्मा",
+    "फालतू",
+)
+# One compiled pattern, on normalize()d text: fixed words, so linear time.
+_AIMED_AT_YOU = re.compile(rf"(?<!\S){_YOU}{_LINK} {_DISPARAGING}")
+# "Are you mad?": "ho" is the second person ("hai kya" may be about someone else).
+_ARE_YOU_MAD = _normalized(
+    "pagal ho kya",
+    "paagal ho kya",
+    "pagal ho gaye ho kya",
+    "paagal ho gaye ho kya",
+    "pagal ho gaye kya",
+    "paagal ho gaye kya",
+    "पागल हो क्या",
+    "पागल हो गए हो क्या",
+    "पागल हो गए क्या",
+)
+# "bekaar mein" / "faltu mein": for nothing ("you worry for nothing").
+_FOR_NOTHING = _normalized(
+    "bekaar mein",
+    "bekaar me ",
+    "bekar mein",
+    "bekar me ",
+    "faltu mein",
+    "faltu me ",
+    "बेकार में",
+    "फालतू में",
 )
 # I / me / my: an insult in the same clause may be aimed at the speaker.
 _FIRST_PERSON = frozenset(
@@ -237,13 +323,15 @@ _FIRST_PERSON = frozenset(
 )
 
 
-def local_request(text: str) -> Request | None:
+def local_request(text: str, *, brand: str | None = None) -> Request | None:
+    """`brand`: the case's brand, whose name is never an insult (a pilot brand is
+    called Bewakoof, "fool")."""
     found = {
         request
         for request, present in (
             (Request.PAY_ONLINE, _asks_to_pay_online(text)),
             (Request.RETURN, _asks_for_a_return(text)),
-            (Request.ABUSE, _insults_someone(text)),
+            (Request.ABUSE, _insults_someone(text, brand)),
         )
         if present
     }
@@ -262,13 +350,26 @@ def _asks_for_a_return(text: str) -> bool:
     return _any(padded, _RETURN) and not _any(padded, _NOT_RETURN)
 
 
-def _insults_someone(text: str) -> bool:
-    """An insult, in a clause that is not about the speaker."""
+def _insults_someone(text: str, brand: str | None) -> bool:
+    """An insult, in a clause that is not about the speaker and does not say no to it."""
+    name = normalize(brand) if brand else ""
     for clause in clauses(text):
         padded = _padded(clause)
-        if _any(padded, _ABUSE) and _FIRST_PERSON.isdisjoint(padded.split()):
+        if name:
+            padded = _without(padded, name)
+        if not _FIRST_PERSON.isdisjoint(padded.split()):
+            continue
+        if _any(padded, _ABUSE):
+            return True
+        aimed = _AIMED_AT_YOU.search(padded) is not None or _any(padded, _ARE_YOU_MAD)
+        if aimed and not _any(padded, _FOR_NOTHING) and not has_negation(clause):
             return True
     return False
+
+
+def _without(padded: str, name: str) -> str:
+    """`padded` with every whole-word occurrence of `name` blanked out."""
+    return re.sub(rf"(?<!\S){re.escape(name)}(?!\S)", " ", padded)
 
 
 def _padded(text: str) -> str:

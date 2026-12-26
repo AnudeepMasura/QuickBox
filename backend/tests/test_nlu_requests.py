@@ -90,7 +90,6 @@ def test_unmistakable_abuse(text: str) -> None:
         # Complaints are not abuse; borderline words go to the LLM.
         "your service is really bad",
         "the delivery guy was rude",
-        "Pagal ho kya, baar baar message kyun",
         "stupid people, can't do one job",  # "stupid" is said of things too often
         "Is this a foolproof process?",
         "Can you deliver to Gadhada tomorrow?",  # a town, not "gadha"
@@ -138,3 +137,83 @@ def test_hostile_input_stays_fast(text: str) -> None:
     started = time.perf_counter()
     local_request(text)
     assert time.perf_counter() - started < 1.0
+
+
+# ---------- Phase 18: insults aimed at "you" ----------
+# A borderline word ("useless", "bekaar", "pagal", "பயனற்ற") alone stays with the LLM;
+# aimed at the person we are ("you people are ...", "tum log ... ho"), it is abuse.
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # English
+        "you people are useless, leave me alone",
+        "You guys are totally useless",
+        "you're worthless",
+        "you are pathetic, all of you",
+        "go to hell with your messages",
+        "To hell with you",
+        # Hinglish
+        "tum log bekaar ho",
+        "aap log bilkul bekar ho, pareshan mat karo",
+        "tum sab nikamme ho",
+        "pagal ho kya? kitni baar bologe",
+        "paagal ho gaye ho kya",
+        "bhaad mein jao",
+        # Hindi
+        "आप लोग बेकार हो",
+        "तुम सब निकम्मे हो, बार बार फोन मत करो",
+        "पागल हो क्या",
+        "भाड़ में जाओ",
+        # Tamil
+        "நீங்க எல்லாம் பயனற்றவர்கள்",  # you all are useless people
+        "உதவாக்கரை கம்பெனி",  # good-for-nothing company
+        "நாசமா போங்க",  # go to ruin
+    ],
+)
+def test_an_insult_aimed_at_us_is_abuse(text: str) -> None:
+    assert local_request(text) is Request.ABUSE
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Said of a thing or a service: a complaint, for the LLM.
+        "this app is useless",
+        "you sent me a useless product",
+        "your service is useless",
+        "packaging bekaar thi",
+        "aapka system bekar hai",
+        "யூஸ்லெஸ் ஆப்",
+        "இந்த ஆப் பயனற்றது",  # this app is useless
+        "நீங்கள் பயனற்ற பொருள் அனுப்பினீர்கள்",  # you sent a useless item
+        # "bekaar mein" / "faltu mein": for nothing.
+        "aap bekaar mein pareshan ho rahe ho",
+        "तुम बेकार में परेशान हो रहे हो",
+        "tum faltu mein tension le rahe ho",
+        # Said of oneself or turned down.
+        "main pagal ho gaya hoon is order se",
+        "I'm useless with apps",
+        "you are not useless, just slow",
+        "aap log bekaar nahi ho",
+        # "pagal" alone, or of someone else.
+        "pagal traffic hai aaj",
+        "delivery boy pagal hai kya",
+        "worst company ever",
+        # "go to" without the curse.
+        "go to the hell gate road branch",
+    ],
+)
+def test_borderline_words_not_aimed_at_us_stay_with_the_llm(text: str) -> None:
+    assert local_request(text) is None
+
+
+def test_the_brand_s_own_name_is_not_an_insult() -> None:
+    # A pilot brand is called Bewakoof ("fool"): the customer may name it.
+    assert local_request("Bewakoof order kab aayega", brand="Bewakoof") is None
+    assert local_request("bewakoof ka parcel", brand="Bewakoof") is None
+    # The name removed, an insult elsewhere still counts.
+    assert local_request("idiots, where is my Bewakoof parcel", brand="Bewakoof") is Request.ABUSE
+    # Without the brand to compare, the word is an insult as before.
+    assert local_request("Bewakoof order kab aayega") is Request.ABUSE

@@ -5,7 +5,13 @@ import time
 
 import pytest
 
-from app.security.redaction import PINCODE, looks_like_address, redact, talks_about_an_address
+from app.security.redaction import (
+    ADDRESS,
+    PINCODE,
+    looks_like_address,
+    redact,
+    talks_about_an_address,
+)
 
 # (message, the private values that must not survive)
 ADDRESS_MESSAGES = [
@@ -63,6 +69,9 @@ def test_the_lead_in_survives_so_the_intent_is_still_clear() -> None:
         "Call me on +91 98765 43210",
         "Number: 98765-43210",
         "मेरा नंबर ९८७६५४३२१० है",
+        # Phase 18: Tamil, with ASCII digits and with Tamil digits.
+        "என் நம்பர் 98765 43210, அழைக்கவும்",
+        "என் நம்பர் \u0bef\u0bee\u0bed\u0bec\u0beb\u0bea\u0be9\u0be8\u0be7\u0be6",
     ],
 )
 def test_phone_numbers(text: str) -> None:
@@ -164,6 +173,55 @@ def test_upi_ids_and_emails(text: str, expected: str) -> None:
     assert redact(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Phase 18: a name the TMS spells another way (another script, or a relative's).
+        ("मैं सुनीता शर्मा बोल रही हूँ", "मैं [NAME] बोल रही हूँ"),
+        ("main Sunita bol rahi hoon", "main [NAME] bol rahi hoon"),
+        (
+            "My name is Tanvika, the order is for my husband",
+            "My name is [NAME], the order is for my husband",
+        ),
+        (
+            "my name is Tanvika Rao and I want it tomorrow",
+            "my name is [NAME] and I want it tomorrow",
+        ),
+        ("mera naam Tanvika hai, Ravi ki wife", "mera naam [NAME] hai, [NAME] ki wife"),
+        ("मेरा नाम तन्विका है", "मेरा नाम [NAME] है"),
+        ("என் பெயர் தன்விகா", "என் பெயர் [NAME]"),
+        ("நான் முருகன் பேசுகிறேன்", "நான் [NAME] பேசுகிறேன்"),
+        ("this is Tanvika here, the sister", "this is [NAME] here, the sister"),
+    ],
+)
+def test_a_name_the_customer_gives_is_redacted_in_any_script(text: str, expected: str) -> None:
+    assert redact(text, names=["Ravi Kumar"]) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "my name is wrong on the parcel",
+        "mera naam galat likha hai",
+        "मेरा नाम गलत लिखा है",
+        "என் பெயர் தவறு",
+        "this is wrong",
+        "main kal bol dunga",
+        "main abhi bol raha hoon, kal aao",
+    ],
+)
+def test_talk_about_a_name_without_one_is_left_alone(text: str) -> None:
+    assert redact(text) == text
+
+
+# The size of the hostile inputs above: a quadratic pattern would still blow up here.
+@pytest.mark.parametrize("text", ["my name is " * 5_000, "main x " * 5_000, "this is " * 5_000])
+def test_the_name_cues_stay_linear_on_a_flood(text: str) -> None:
+    started = time.perf_counter()
+    redact(text)
+    assert time.perf_counter() - started < 1.0
+
+
 def test_names_match_whatever_unicode_form_they_were_typed_in() -> None:
     # U+095B (ज़, precomposed) becomes ज + nukta under NFC. The message is
     # normalised, so the known name must be too.
@@ -220,7 +278,7 @@ def test_hostile_input_stays_fast(text: str) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "Lotus Park Nashik-799038",
+        "Lotus Nashik-799038",
         "Pin-799038",
         "pincode799038",
         # A mistyped pincode (5 or 7 digits) is still a sign of an address.
@@ -321,7 +379,17 @@ def test_the_customers_own_name_is_not_an_address_sign() -> None:
 
 def test_a_pincode_inside_a_handle_survives_as_a_pincode() -> None:
     # Address signs become placeholders before any handle is replaced.
-    assert "[PINCODE]" in redact("Lotus Park ravi@okaxis.799038")
+    assert "[PINCODE]" in redact("Lotus ravi@okaxis.799038")
+
+
+@pytest.mark.parametrize("text", ["Lotus Park Nashik-799038", "Lotus Park ravi@okaxis.799038"])
+def test_a_place_name_with_a_glued_pincode_is_withheld_whole(text: str) -> None:
+    # Phase 18: "Park" after a name is a place, so the whole clause is an address.
+    redacted = redact(text)
+
+    assert ADDRESS in redacted
+    assert not any(character.isdigit() for character in redacted)
+    assert "ravi" not in redacted
 
 
 def test_the_handle_backstop_never_swallows_a_placeholder() -> None:
@@ -410,6 +478,14 @@ def test_a_message_about_an_address_is_recognised(text: str) -> None:
         "Can it be moved to Friday?",
         "Yes, correct",
         "",
+        # Phase 18: the wider net still lets these through.
+        "send it to me as soon as possible",
+        "please deliver to me on Friday",
+        "bring it to my house, I am home now",
+        "postpone it to friday",
+        "I will pay C.O.D., no problem",
+        "office me hoon, shaam ko aao",  # at the office: a time, not a new place
+        "mujhe pata nahi, post kab aayega",
     ],
 )
 def test_other_messages_are_not_about_an_address(text: str) -> None:
@@ -418,7 +494,14 @@ def test_other_messages_are_not_about_an_address(text: str) -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["address " * 20_000, "14 Lotus " * 20_000, "deliver to " * 20_000 + "5 pm"],
+    [
+        "address " * 20_000,
+        "14 Lotus " * 20_000,
+        "deliver to " * 20_000 + "5 pm",
+        "send it to " * 20_000 + "me",
+        "c / " * 20_000,
+        "office pe " * 20_000,
+    ],
 )
 def test_the_address_talk_check_stays_linear_on_a_flood(text: str) -> None:
     started = time.perf_counter()
