@@ -434,12 +434,14 @@ _SENT_TO_A_PLACE = re.compile(
     r"|the (?:seller|sender|brand|company))(?!\w))(?![^\s@]{0,64}@)\w"
 )
 # "deliver to me at Kamala Mansion", "send it to my home, kamala mansion": the
-# recipient is excluded above, a place after it is not. Fail closed: whatever follows
-# the recipient, in any case and after any separator (or none), is withheld unless it
-# is known to name no place: a courtesy, a day or a time, a reason ("because I...").
-_SENT_TO = (
+# recipient is excluded above, a place after it is not. Fail closed: everything after
+# the recipient, in any case and after any separator (or none), must be words known to
+# name no place (a courtesy, a day or a time, "I am home"); one other word anywhere in
+# the rest of the message ("…please, kamala mansion", "…because I am at work") and the
+# message is withheld.
+_SENT_TO = re.compile(
     r"(?<!\w)(?:deliver|send|bring|drop|ship)(?: it| this| the (?:parcel|package|order|item))?"
-    r" to (?:me|us|him|her|them|you|home|my (?:home|house))"
+    r" to (?:me|us|him|her|them|you|home|my (?:home|house))(?!\w)"
 )
 # A time is no place ("at 5 pm", "in 2-3 days", "at 5:30"); a bare number after "at"
 # or "in" may be a house number ("at 14 kamala mansion").
@@ -465,7 +467,7 @@ _AFTER_A_PREPOSITION = (
 _NAMES_NO_PLACE = (
     r"(?:(?:please|pls|plz|thanks|thank you|thankyou|ok|okay|sir|madam|maam|ji|bhai|bhaiya"
     r"|na|yaar|only|itself|directly|instead|again|as soon as possible|and|or|but|so|because"
-    r"|coz|cause|since|as|if|when|i|im|we|it|its)(?!\w)"
+    r"|coz|cause|since|as|if|when|i|im|we|it|its|am|will be|available|free|home|here)(?!\w)"
     r"|"
     + _A_DAY
     + r"|"
@@ -474,7 +476,9 @@ _NAMES_NO_PLACE = (
     + _AFTER_A_PREPOSITION
     + r"|(?:by|before|after|around|till|until|between|from) \d)"
 )
-_SENT_TO_SOMEONE_ELSEWHERE = re.compile(_SENT_TO + r"\W{1,6}(?!" + _NAMES_NO_PLACE + r")\w")
+# One known phrase, after any separators. Possessive: a long run of commas is read once.
+_NO_PLACE_STEP = re.compile(r"\W*+(?:" + _NAMES_NO_PLACE + r")")
+_A_WORD = re.compile(r"\w")
 # Care of, son / daughter / wife of: Indian postal addresses ("c/o Sharma Store",
 # "S/o Ramesh"). The slash is required: "C.O.D." is a way to pay.
 _CARE_OF = re.compile(r"(?<!\w)[cdsw] ?/ ?o(?!\w)")
@@ -498,16 +502,30 @@ def talks_about_an_address(text: str) -> bool:
     ):
         return True
     lowered = tidied.casefold()
+    if _names_a_place_after_the_recipient(lowered):
+        return True
     return any(
         pattern.search(lowered) is not None
         for pattern in (
             _SENT_TO_A_NUMBER,
             _SENT_TO_A_PLACE,
-            _SENT_TO_SOMEONE_ELSEWHERE,
             _CARE_OF,
             _SENT_TO_WORK,
         )
     )
+
+
+def _names_a_place_after_the_recipient(lowered: str) -> bool:
+    """After "send it to me", skip every phrase known to name no place; any word left
+    may be (part of) a place. Linear: the first recipient decides, since no later one
+    can follow only known phrases ("send" is none of them)."""
+    found = _SENT_TO.search(lowered)
+    if found is None:
+        return False
+    position = found.end()
+    while (step := _NO_PLACE_STEP.match(lowered, position)) is not None and step.end() > position:
+        position = step.end()
+    return _A_WORD.search(lowered, position) is not None
 
 
 def looks_like_address(clause: str) -> bool:

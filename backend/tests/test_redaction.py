@@ -497,7 +497,6 @@ def test_a_message_about_an_address_is_recognised(text: str) -> None:
         "send it to me, thanks",
         "send it to me only",
         "deliver it to me by Friday",
-        "send it to me because I am at work",
         "send it to me at 5:30",
         "send it to me in 2-3 days",
         "send it to me kal subah",
@@ -522,6 +521,9 @@ def test_other_messages_are_not_about_an_address(text: str) -> None:
         "send it to me - " * 20_000,
         "send it to me\n" * 20_000,
         "deliver to me at 1 " * 20_000,
+        "send it to me please " * 20_000,
+        "send it to me" + "," * 100_000,
+        "send it to me" + " please" * 20_000,
     ],
 )
 def test_the_address_talk_check_stays_linear_on_a_flood(text: str) -> None:

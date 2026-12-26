@@ -150,6 +150,14 @@ _NOT_RETURN = _normalized(
     "do not return",
     "dont cancel",
     "do not cancel",
+    "dont want to return",
+    "dont want to cancel",
+    "dont want to send",
+    "do not want to return",
+    "do not want to cancel",
+    "do not want to send",
+    "dont want return",
+    "dont want cancel",
     "wapas mat",
     "vapas mat",
     "return mat",
@@ -159,6 +167,7 @@ _NOT_RETURN = _normalized(
     "कैंसल मत",
     "रद्द मत",
     "அனுப்ப வேண்டாம்",
+    "அனுப்பவும் வேண்டாம்",
     "கேன்சல் செய்ய வேண்டாம்",
     "கேன்சல் பண்ண வேண்டாம்",
     "ரிட்டர்ன் வேண்டாம்",
@@ -519,24 +528,39 @@ def is_plain_refusal(text: str) -> bool:
     words around one only, at least one refusal. Anything else ("no, I never asked you
     to return it", "I don't want it sent back") is no insistence on a return.
 
-    Linear: one pass over the words, trying runs of at most `_LONGEST_RUN` words.
+    At most one refusal per clause: "dont want" beside "send it back" may negate it
+    ("don't want [to] send it back", "திருப்பி அனுப்பவும் வேண்டாம்"); a comma or a full
+    stop between two ("मुझे नहीं चाहिए, वापस भेज दो") says each on its own.
     """
-    tokens = tuple(normalize(text).split())
-    # covered[i]: None while tokens[:i] cannot be read this way, else whether a refusal
-    # is among the runs that cover it.
-    covered: list[bool | None] = [None] * (len(tokens) + 1)
-    covered[0] = False
+    refusals = [_refusals_in(clause) for clause in clauses(text)]
+    return (
+        all(count is not None and count <= 1 for count in refusals)
+        and sum(count or 0 for count in refusals) >= 1
+    )
+
+
+def _refusals_in(clause: str) -> int | None:
+    """The fewest refusals that, with the words around one, make up the whole clause;
+    None if it cannot be read that way. Linear: one pass over the words, trying runs of
+    at most `_LONGEST_RUN` words."""
+    tokens = tuple(normalize(clause).split())
+    fewest: list[int | None] = [None] * (len(tokens) + 1)
+    fewest[0] = 0
     for start in range(len(tokens)):
-        so_far = covered[start]  # read live: earlier runs have just reached it
+        so_far = fewest[start]  # read live: earlier runs have just reached it
         if so_far is None:
             continue
         for end in range(start + 1, min(start + _LONGEST_RUN, len(tokens)) + 1):
             run = tokens[start:end]
             if run in _PLAIN_REFUSALS:
-                covered[end] = True
+                count = so_far + 1
             elif run in _AROUND_A_REFUSAL:
-                covered[end] = covered[end] is True or so_far
-    return covered[-1] is True
+                count = so_far
+            else:
+                continue
+            known = fewest[end]
+            fewest[end] = count if known is None else min(known, count)
+    return fewest[-1]
 
 
 def local_request(text: str, *, brand: str | None = None) -> Request | None:

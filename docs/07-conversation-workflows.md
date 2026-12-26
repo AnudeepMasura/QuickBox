@@ -59,8 +59,9 @@ and a second unclear message end the bot's part from any stage.
    never decides a write), only a **firm** refusal (`firm_refusal`: the whole message, no
    question mark, at most 12 words, no hedge or "but" such as "let me check", "shayad",
    "लेकिन", "ஆனால்"; the gates of a yes; and nothing but a refusal, `is_plain_refusal`:
-   refusal phrases and courtesy words only, so "no, I never asked you to return it" or "I
-   don't want it sent back" is none), and only a message sent after the read-back
+   refusal phrases and courtesy words only, at most one refusal per clause, so "no, I never
+   asked you to return it", "I don't want it sent back" or "dont want send it back" is
+   none), and only a message sent after the read-back
    (`read_back_id`). Anything else gets the read-back again.
 9. **Address** → merge the parts into the draft. Then: invalid pincode (5 or 7 digits)
    → ask again, without asking the TMS. Missing house/street → ask for the full address.

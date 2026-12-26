@@ -2466,6 +2466,31 @@ After the second review: `evals.rules` unchanged (redaction no leak 121/121, unt
 writes 224/224; oracle 35 calls, so no pack message newly withheld; held-out 62/62, oracle 8
 calls).
 
+### Third review (automated security review of the second fix, two findings, both fixed)
+
+1. **Two refusal runs side by side could negate each other.** "I don't want cancel it",
+   "dont want send it back" and "திருப்பி அனுப்பவும் வேண்டாம்" (don't send it back either)
+   were each covered by a bare "don't want" plus an action, so they counted as firm. Now each
+   clause (`clauses()`: commas and sentence ends) may hold at most one refusal, and the message
+   at least one; "मुझे नहीं चाहिए, वापस भेज दो" still counts. "Don't want to return / cancel /
+   send" and "அனுப்பவும் வேண்டாம்" are now a return turned down (`_NOT_RETURN`), so they never
+   start a return read-back either. 3 agent and 4 request cases failed first.
+2. **Only the first word after "to me" was checked.** "send it to me please, kamala mansion",
+   "...tomorrow, kamala mansion", "...because i am at kamala mansion" and a separator longer
+   than 6 characters got through. Now a loop skips every known no-place phrase after the
+   recipient (possessive separators, so a run of commas is read once) and withholds the
+   message if any other word is left anywhere after it. Fail closed: "send it to me because I
+   am at work" is now withheld too (it was a negative in the second fix's tests; moved).
+   4 agent cases failed first; 3 new floods stay under 0.5 s.
+
+After the third review: `evals.rules` unchanged (no leak 121/121, untouched 378/378); replays
+unchanged (pack 300/300, oracle 35 calls; held-out 62/62, oracle 8 calls); backend suite
+**2185 passed, 4 skipped, 0 failed**. One earlier full run had 1 failure,
+`test_evaluator_api.py::test_two_evaluators_at_once_each_use_only_their_own_tenant` (two
+evaluators at once; the rules settle both of its messages before any changed code): it passed
+5 solo reruns and the next full run. Its failure text was not captured, so it is recorded as an
+unexplained one-off under load, not as fixed.
+
 ### Verification
 
 | Check | Result |

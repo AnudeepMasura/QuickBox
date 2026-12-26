@@ -663,6 +663,11 @@ async def test_without_an_address_in_play_the_llm_is_still_asked() -> None:
         "send it to me: kamala mansion",
         "send it to my home\nKamala Mansion",
         "send it to me kamala mansion",
+        # Second review: words known to name no place, then a place.
+        "send it to me please, kamala mansion mysore",
+        "send it to me tomorrow, kamala mansion",
+        "deliver to me because i am at kamala mansion",
+        "send it to me ,,,,,,,,, kamala mansion",
     ],
 )
 async def test_an_address_in_an_unfamiliar_format_never_reaches_the_llm(message: str) -> None:
@@ -754,6 +759,10 @@ async def test_a_hedged_or_questioning_refusal_is_not_firm(message: str) -> None
         "mujhe return nahi chahiye",
         "मुझे वापसी नहीं चाहिए",
         "எனக்கு ரிட்டர்ன் வேண்டாம்",
+        # Second review: a "don't want" beside an action may negate the action.
+        "I don't want cancel it",
+        "dont want send it back",
+        "nahi chahiye wapas bhej do",
     ],
 )
 async def test_a_refusal_that_turns_the_return_down_is_not_firm(message: str) -> None:

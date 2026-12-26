@@ -87,6 +87,11 @@ def test_unmistakable_abuse(text: str) -> None:
         "wapas mat bhejna",
         "please don't return it",
         "திருப்பி அனுப்ப வேண்டாம்",  # don't send it back
+        "I don't want to return it",
+        "I dont want to cancel it",
+        "dont want return",
+        "I don't want to send it back",
+        "திருப்பி அனுப்பவும் வேண்டாம்",  # don't send it back either
         # Complaints are not abuse; borderline words go to the LLM.
         "your service is really bad",
         "the delivery guy was rude",
