@@ -570,7 +570,7 @@ Design and scores: [`docs/06-ai-agent.md`](docs/06-ai-agent.md).
 | Request sent by the real SDK (mock transport) | ✅ `systemInstruction`, `responseMimeType: application/json`, `responseJsonSchema` = our schema; key in `x-goog-api-key`, not the URL |
 | Leftovers | ✅ 0 `rf_test_*` schemas, 0 advisory locks, 0 `rf:*` Redis keys |
 | Secrets | ✅ guard script OK; no `.env`, ZIP or pilot data staged; no API-key patterns |
-| Pilot values in the commit | ✅ none. The staged diff was compared against all 6,416 name / phone / address / pincode / AWB values in the pilot pack. The first scan found that 4 made-up test pincodes and one made-up street ("12, MG Road") also occur in the pack (real area pincodes, a common street name). They were swapped for values that do not; the only remaining matches are hash substrings in `uv.lock` |
+| Pilot values in the commit | ✅ none. The staged diff was compared against all 6,416 name / phone / address / pincode / AWB values in the pilot pack. The first scan found that 4 made-up test pincodes and one made-up street name also occur in the pack (real area pincodes, a common street name). They were swapped for values that do not; the only remaining matches are hash substrings in `uv.lock` |
 | Frontend regression | ✅ 25 tests, typecheck 0, lint 0 (frontend unchanged) |
 
 Bugs found by the tests:
