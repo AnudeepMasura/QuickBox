@@ -236,7 +236,9 @@ tests (`test_borderline_words_not_aimed_at_us_stay_with_the_llm`) are the false-
   last asked (a bare "evening" answers our slot question, a bare pincode completes the
   address) and whether an address is in play.
 - The LLM reads a weekday as a guess at a day offset (it does not know today's date), so
-  when the rules read a weekday, the LLM's day is dropped.
+  when the rules read a weekday, the LLM's day is dropped. A message that names a relative
+  day and a day's name ("nobody was home today, come on Friday") keeps no day at all, the
+  rules' or the LLM's: which one is asked for is a guess, so the policy asks (Phase 19).
 - Without an LLM key, off-topic, refund / discount and borderline-abuse messages, and
   requests in words no rule knows ("koi aur tareeka hai?"), are `unclear`: the bot asks
   again, and a second miss goes to the desk.

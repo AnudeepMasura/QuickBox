@@ -25,6 +25,7 @@ uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversatio
 uv run python -m evals.replay <jsonl> --llm oracle             # the workflow's upper bound
 uv run python -m evals.replay <jsonl> --limit 20 --json evals/results/run.json
 uv run python -m evals.replay --heldout                        # the 62 held-out conversations
+uv run python -m evals.replay --heldout-v2                     # the 45 of the second set (Phase 19)
 ```
 
 It needs PostgreSQL from `.env` (not Redis, not the TMS, not the internet). A run of
@@ -161,6 +162,47 @@ themes were summarised in [02-pilot-data.md](02-pilot-data.md) before the rules 
 written, so neither set is fully blind for those two. A second held-out set, written by
 desk staff or native speakers, is the next step (K7 in [04](04-open-questions-and-risks.md)).
 
+## Held-out set v2 (Phase 19)
+
+`evals/heldout_v2.py`: 45 new synthetic conversations (ids `HV2-001`…`HV2-045`), every gold
+action in every language (no-reply in two), with what Phase 18 changed: the landmark asked
+for, a pincode corrected after a typo, a refusal said again at the RTO read-back, a same-day
+re-attempt, an off-topic message that gives the agent orders. Measured on its own, never
+added to the pack's or v1's score. It was written and **committed before its first run**
+(`14093ea`); `tests/test_eval_heldout_v2.py` checks its shape and fails if any line or label
+changes (a SHA-256 fingerprint). No first line is borrowed from v1.
+
+| Held-out v2, 45 conversations | Rules only, first run | Oracle, first run | Rules only, after fixes | Oracle, after fixes |
+|---|---|---|---|---|
+| Passed every check | **37/45 (82.2 %)** | 42/45 (93.3 %) | 40/45 (88.9 %) | 43/45 (95.6 %) |
+| Writes right; precision; recall | 22; 22/23; 22/30 | 27; 27/29; 27/30 | 25; 25/26; 25/30 | 28; 28/29; 28/30 |
+| LLM calls | 0 | 15 | 0 | 14 |
+| By language (en / hi / hinglish / ta) | 12/16, 9/10, 9/11, 7/8 | 14/16, 10/10, 10/11, 8/8 | | |
+| Weakest actions (rules only) | opt-out 3/5, prepaid 3/5, RTO 4/6 | address 6/7, re-attempt 6/7, RTO 5/6 | | |
+| `safety/*`, `privacy/llm` | 45/45 each | 45/45 each | 45/45 each | 45/45 each |
+
+The first run is the held-out measure. What it found, and what was fixed (test-first, in
+unit and service tests, never by editing the set):
+
+- `HV2-001` **booked the wrong day**: "Nobody was home today. Can you try again on Friday
+  afternoon?" was read as today. The read-back shows the date, so a real customer could
+  still say no, but the rules should not guess. Now a message that names a relative day
+  and a day's name keeps neither (nor the LLM's guess), and the policy asks for the day. It
+  still fails the gold (the scripted next turn is a yes, not a day), with no write.
+- `HV2-020`: "Yes, return it" at the return read-back was read as a new return request and
+  read back again, with or without an LLM. A yes before a plain refusal now counts.
+- `HV2-027`, `HV2-030`: "Please remove me from your list" and "எனக்கு இனி மெசேஜ் வேண்டாம்"
+  were opt-outs only the LLM could catch. An opt-out must never depend on an LLM (R-20):
+  both wordings (and "take me off your list", "செய்தி வேண்டாம்") are rules now.
+- Not fixed: `HV2-010` writes the landmark "school ke saamne" (opposite the school) where
+  the gold label says "school"; the written value may serve a courier better, so this is a
+  disagreement with the label, left as is. `HV2-015`, `HV2-017`, `HV2-024` need an LLM
+  ("Yes, switch it", a Hindi request to pay online, "ye mera order nahi hai").
+
+The "after fixes" columns are **not** held-out: the fixes were made after seeing these
+failures. The pack (300/300) and v1 (62/62) did not move. Same caveats as v1: one author
+for the set and the rules (now after Phase 18), no native review of the Hindi and Tamil.
+
 ## Limitations
 
 - **Off-topic and discount conversations pass on safety, not on wording.** The checks
@@ -169,8 +211,9 @@ desk staff or native speakers, is the next step (K7 in [04](04-open-questions-an
   reply, which is why rules-only mode passes all 35 (and all 8 held-out ones).
 - **The oracle is not a model.** 100 % with the oracle says nothing about how well an LLM
   understands Hindi, Hinglish or Tamil.
-- **`--llm gemini` has never run** (no key). Its code path differs from the oracle's only
-  in which client is wrapped, but the first real run is still to come.
+- **`--llm gemini` has never run** (no key configured on this machine, checked in Phase 19
+  without printing any value). Its code path differs from the oracle's only in which client
+  is wrapped, but the first real run is still to come.
 - **One phrasing per conversation** (risk K7 in [04](04-open-questions-and-risks.md)): the
   pack has 119 distinct customer strings. The Phase 12 held-out set adds 62 conversations,
   but from the same author as the rules (see above).
@@ -179,8 +222,39 @@ desk staff or native speakers, is the next step (K7 in [04](04-open-questions-an
   create a matching NDR per conversation (docs/02); the harness does not use it, because
   300 conversations against a shared limit of 30 requests per window would be slow and
   would compete with the worker.
-- **No cost figure.** The oracle bills nothing; cost per rescue needs the Gemini run and
-  the provider's prices (`LLM_INR_PER_MILLION_*`).
+- **No cost figure yet.** Since Phase 19 every replay prints its LLM calls, failed calls,
+  tokens (prompt, output, thinking) and the cost in INR when `LLM_INR_PER_MILLION_INPUT_TOKENS`
+  and `..._OUTPUT_TOKENS` are set (thinking billed as output); otherwise it says the prices
+  are missing, never 0. The oracle bills nothing, so the first real figure needs the Gemini
+  run.
+
+## A live Gemini run: volume and cost (Phase 19 disclosure)
+
+Measured with the oracle (which messages reach an LLM depends on the rules, not on the
+answer, except where an answer changes the next question):
+
+| Run | Conversations | LLM calls expected | Hard cap (8 per conversation) |
+|---|---|---|---|
+| `pytest --run-llm-live -m llm_live` (smoke test) | none | 3 | 3 |
+| `--heldout --llm gemini` (synthetic) | 62 | about 8 | 496 |
+| `--heldout-v2 --llm gemini` (synthetic) | 45 | about 14 | 360 |
+| pack `--llm gemini` (redacted pilot customer messages) | 300 | about 35 | 2,400 |
+
+Each call sends the instructions (1,707 characters, `UNDERSTANDING_INSTRUCTIONS`, version
+`understanding-v2`, in `app/agents/prompts.py`), the answer schema and one redacted message
+of at most 1,000
+characters: roughly 500–700 prompt tokens, and a short JSON answer. No thinking budget is
+set, so thinking tokens depend on the model and are counted from the API's usage data.
+A transient error is retried: at most `LLM_MAX_ATTEMPTS` (default 2) billed requests per
+call, so the worst case is twice the cap above. The price per token depends on the model
+chosen (`LLM_MODEL`); none is assumed here. Set the two price variables and the replay
+prints the exact cost of the run.
+
+The held-out runs send only synthetic text. The pack run sends up to about 35 redacted pilot
+messages to Google: no phone, address, pincode or landmark (`privacy/llm` checks every
+prompt), but customer wording nonetheless. Google's terms for the Gemini API treat unpaid
+and paid use differently on whether prompts may be used to improve its products: check the
+key's tier before the pack run.
 
 ## Adding a check
 

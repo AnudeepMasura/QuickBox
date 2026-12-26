@@ -715,6 +715,8 @@ async def test_ordinary_messages_still_reach_the_llm(message: str) -> None:
         "maine order nahi kiya, wapas bhej do",
         "Please send it back",
         "நான் ஆர்டர் பண்ணவே இல்லை",
+        "Yes, return it",  # Phase 19 (held-out v2): a yes that repeats the return
+        "हाँ, वापस भेज दो",
     ],
 )
 async def test_a_plain_refusal_is_firm(message: str) -> None:
@@ -771,6 +773,26 @@ async def test_a_refusal_that_turns_the_return_down_is_not_firm(message: str) ->
     )
 
     assert not understanding.firm_refusal
+
+
+# ---------- two days in one message (Phase 19, held-out v2) ----------
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Nobody was home today. Can you try again on Friday afternoon?",
+        "kal nahi aaye, ab Saturday evening aana",
+    ],
+)
+async def test_two_days_in_one_message_are_never_guessed(message: str) -> None:
+    # Which day is the request? The rules cannot tell, and the LLM does not know
+    # today's date: no day at all, so the policy asks instead of booking a wrong one.
+    llm = FakeLlm({"intent": "reschedule", "day_offset": 0, "slot": "afternoon"})
+
+    understanding = await UnderstandingAgent(llm).understand(message)
+
+    assert (understanding.day_offset, understanding.weekday) == (None, None)
 
 
 # ---------- prompt injection (Phase 18) ----------

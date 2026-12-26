@@ -384,6 +384,17 @@ async def test_a_customer_who_insists_they_never_ordered_it_gets_an_rto(world: W
     assert world.llm.calls == []  # the rules read both messages
 
 
+async def test_a_yes_that_repeats_the_return_marks_it(world: World) -> None:
+    # Phase 19 (held-out v2): "Yes, return it" answers the read-back; it is no new request.
+    await world.say("Please return it, I don't need it any more")
+    world.answers(ok(fake.shipment()), ok(fake.shipment_state(status="RTO_CONFIRMED")))
+
+    await world.say("Yes, return it")
+
+    assert world.tms.calls() == [GET_SHIPMENT, f"POST {SHIPMENT}/rto"]
+    assert (await world.case()).outcome is CaseOutcome.RTO_REQUESTED
+
+
 async def test_turning_the_return_down_at_the_read_back_writes_nothing(world: World) -> None:
     # Security review: a return phrase inside a "no" is no insistence on the return.
     await world.say("I never ordered this")

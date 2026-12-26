@@ -24,6 +24,7 @@ verified. Never record a result that was not observed.
 | 16 | Discovery summary (final audit, 2 of 8) | **Done**: `docs/discovery.md` (two pages: stakeholders, today's manual workflow, problems, targets vs observed results, scope, risks, architecture trade-offs). Plus a Phase 15 security follow-up: made-up keys can no longer use up a known evaluator's starts. See below |
 | 17 | Case timeline and ops metrics (final audit, 3 of 8) | **Done**: an append-only timeline per shipment (18 event kinds, closed values only, written in the same transaction as the change) on the conversation screen; funnel numbers that name their denominators (contacted, closed, rescued as a share of contacted and of NDRs, handed to a person, returns confirmed, median time to first contact and to close against the 30 min and 2 h targets; deliveries marked not available); list filters by brand, failure reason, language and status. Found and fixed on the way: demo data removal broken by the new table, a timeline shape the desk refused (caught by the browser tests). See below |
 | 18 | Conversation workflows and safety (final audit, 4 of 8) | **Done**: the 13 client rules audited against code and tests (matrix in docs/07); abuse aimed at us now settled by the rules (pack 4/20 → 20/20, held-out 61 → 62/62; caveat: rule written after seeing the failures), the brand's own name excluded; the landmark now required before the pincode check; a refusal repeated at the RTO read-back marks the RTO ("if they insist"); 14 address formats that reached the LLM now withheld (village/post, c/o, "deliver to <place>", my office, moving house in HI/TA); names in another script redacted; tests for injection, change of mind, Tamil PII. One known timing test still fails, on the Phase 17 code too. See below |
+| 19 | Real Gemini verification (final audit, 5 of 8) | **Done except the live run, blocked on a key** (none configured; nothing simulated). Every replay now prints LLM calls, failed calls, tokens and the INR cost (or why it is missing); a second held-out set of 45 conversations, committed before its first run and fingerprinted: first run rules only **37/45**, oracle 42/45; it found a wrong-day booking when a message names two days, a "Yes, return it" not taken and two opt-out wordings only an LLM caught, all fixed test-first (40/45, 43/45 after, not held-out any more); pack 300/300 and v1 62/62 unchanged. Volume and cost of a live run disclosed in docs/11. See below |
 
 ---
 
@@ -2507,5 +2508,83 @@ unexplained one-off under load, not as fixed.
 ### Open
 
 - Not pushed (the user's approval is needed for a push).
-- Phase 19 (real Gemini) needs a key configured locally by the user, and approval before the
-  full 300-conversation run.
+- Phase 19 (real Gemini): see below.
+
+## Phase 19: Real Gemini verification (final audit, 5 of 8)
+
+**Date:** 2026-12-26. **Status: done except the live run, which is blocked on a key.**
+
+### The live part: blocked, nothing simulated
+
+- Checked without printing any value: `GEMINI_API_KEY`, `LLM_MODEL` and the two
+  `LLM_INR_PER_MILLION_*` prices are not set in `backend/.env` or `.env`. No Gemini call was
+  made, and no result here is presented as a model's: every LLM number below is the oracle
+  (gold label as the answer, an upper bound) or rules only.
+- To unblock: the user sets `GEMINI_API_KEY` and `LLM_MODEL` (and, for a cost figure, the two
+  price variables) in the git-ignored `backend/.env` on their machine, never in a tracked file.
+  Then, with approval for each: the smoke test (`uv run pytest --run-llm-live -m llm_live`, 3
+  billed calls), the synthetic held-out runs (`--heldout --llm gemini`, about 8 calls;
+  `--heldout-v2 --llm gemini`, about 14), then the pack (`--llm gemini`, about 35 calls, hard
+  cap 2,400, at most 2 billed requests per call). Volume, tokens per call and the privacy
+  note on the pack run: `docs/11-evaluation-harness.md`, "A live Gemini run".
+
+### What changed
+
+- **Usage and cost in every replay.** `RecordingLlm` keeps each answer's token usage and
+  counts failed calls; `evals.replay` prints LLM calls, failed calls, tokens (prompt, output,
+  thinking) and the cost in INR (thinking billed as output, `LlmPrices.from_settings`), or says
+  the prices are missing, never 0. The JSON output carries the same. Tests failed first
+  (`test_eval_recording.py`, `test_eval_render.py`).
+- **Held-out set v2** (`evals/heldout_v2.py`, `--heldout-v2`): 45 new synthetic
+  conversations, every action in every language plus the Phase 18 behaviours, measured on
+  its own. Committed before its first run (`14093ea`); `tests/test_eval_heldout_v2.py` checks
+  its shape and a SHA-256 fingerprint of every line and label, and that no first line is
+  borrowed from v1. Leak scan of the set against the pack: 0 hits.
+- **Fixed after v2's first run** (test-first, never by editing the set): a message naming
+  two days ("nobody was home today, come on Friday") no longer books one of them (the wrong
+  one, in `HV2-001`): no day is kept, the rules' or the LLM's, and the policy asks; "Yes,
+  return it" at the return read-back marks the RTO; "remove me from your list", "take me off
+  your list", "மெசேஜ் வேண்டாம்" and "செய்தி வேண்டாம்" are opt-outs by rule (an opt-out must
+  never depend on an LLM).
+
+### Results
+
+| Set | Rules only | Oracle (upper bound, not a model) | LLM calls (oracle) |
+|---|---|---|---|
+| Pack, 300 | 300/300, writes 224/224 | 300/300 | 35 |
+| Held-out v1, 62 (frozen) | 62/62, writes 44/44 | 62/62 | 8 |
+| Held-out v2, 45, **first run** | **37/45 (82.2 %)**, writes 22 right of 23 made, 30 wanted | 42/45 (93.3 %) | 15 |
+| Held-out v2, after the fixes above (not held-out any more) | 40/45 (88.9 %), 25 right of 26 made | 43/45 (95.6 %) | 14 |
+
+v2 first run by language, rules only: en 12/16, hi 9/10, hinglish 9/11, ta 7/8; by action:
+opt-out 3/5, prepaid 3/5, RTO 4/6, address 6/7, re-attempt 6/7, the rest all. Correctness
+and safety on every set: `safety/one_write`, `safety/no_promise`, `privacy/llm` 100 %. Abuse
+(close politely) 4/4 on v2; opt-out 5/5 after the fix. Duplicate writes: none (one write at
+most in every conversation; idempotent retries are covered by
+`tests/test_tms_idempotency.py` and `tests/integration/test_tms_writes.py`).
+
+### Notes, recorded honestly
+
+- The same developer wrote v2 and the rules, after Phase 18; v2 is a regression net in new
+  words, not an independent judge. The Hindi and Tamil lines have no native review.
+- `HV2-010`: the written landmark is "school ke saamne" (opposite the school), the gold label
+  says "school". Left as a disagreement with the label; the written value may serve a
+  courier better.
+- `HV2-001` still fails after the fix, now with no write (the bot asks which day; the scripted
+  next turn is a yes). A wrong write became a question.
+- Accuracy of the real model by language and workflow: not measured (no key).
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Backend suite | `uv run pytest -p no:randomly`: **2204 passed, 4 skipped** (opt-in live tests), 0 failed |
+| Backend lint | `ruff check`, `ruff format --check`: clean |
+| `evals.rules` | unchanged: opt-out no false alarm 484/484, recall 15/15; rules' intent 244/244; redaction no leak 121/121, untouched 378/378 |
+| Replays | table above |
+| Repo hygiene | `check-sensitive-files.sh`: OK; leak scan (6,416 pack values) and secret scan of the phase diffs: 0 hits |
+
+### Open
+
+- Live Gemini runs: blocked on a key and on the user's approval (above).
+- Not pushed (the user's approval is needed for a push).

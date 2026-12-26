@@ -69,6 +69,10 @@ def test_a_message_without_letters_has_no_language(text: str) -> None:
         "Pls unsubscribe my number",
         "never message me again",
         "remove my number from your list",
+        # Phase 19: missed by the rules on the held-out v2 set.
+        "Please remove me from your list",
+        "take me off your list",
+        "எனக்கு இனி மெசேஜ் வேண்டாம்",  # I don't want messages any more
         "Dobara msg mat karna",
         "aage se contact mat karna",
         "आगे से मेसेज मत भेजना",  # the other common spelling of "message"

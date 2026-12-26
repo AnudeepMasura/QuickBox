@@ -165,6 +165,9 @@ class _Signals:
     # None when a clause negates them: "not tomorrow" names a day it does not want.
     day_offset: int | None
     weekday: int | None
+    # A relative day and a day's name together ("nobody was home today, come on Friday"):
+    # which one is asked for is a guess, so neither the rules' day nor the LLM's counts.
+    two_days: bool
     slot: Slot | None
     request: Request | None
     # Refund, discount or free delivery: the LLM names that (ASKS_DISCOUNT_OR_REFUND).
@@ -294,6 +297,8 @@ class UnderstandingAgent:
 
 
 def _day_offset(signals: _Signals, llm_day: int | None) -> int | None:
+    if signals.two_days:
+        return None
     if signals.day_offset is not None:
         return signals.day_offset
     # The LLM does not know today's date: when the rules read a day's name, its
@@ -323,6 +328,8 @@ def _read_signals(full_message: str, *, brand: str | None = None) -> _Signals:
     message = bounded_message(full_message)
     address = parse_address(message)
     negated = _negates_a_day_or_slot(message)
+    relative_day, day_name = day_offset(message), weekday(message)
+    two_days = relative_day is not None and day_name is not None
     return _Signals(
         language=detect_language(message),
         # The whole message: linear-time rules, and the legal one.
@@ -331,8 +338,9 @@ def _read_signals(full_message: str, *, brand: str | None = None) -> _Signals:
         answer=confirmation(full_message),
         address=address,
         pincode_reply=address is not None and _is_pincode_reply(message, address),
-        day_offset=None if negated else day_offset(message),
-        weekday=None if negated else weekday(message),
+        day_offset=None if negated or two_days else relative_day,
+        weekday=None if negated or two_days else day_name,
+        two_days=two_days,
         slot=None if negated else slot(message),
         request=local_request(message, brand=brand),
         asks_for_money=reads_as_a_promise(message),

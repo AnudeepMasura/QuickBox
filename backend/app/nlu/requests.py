@@ -482,6 +482,10 @@ _AROUND_A_REFUSAL = _word_runs(
     "said",
     "bro",
     "boss",
+    # A yes before the refusal answers the return read-back: "Yes, return it".
+    "yes",
+    "yeah",
+    "yep",
     # Hinglish
     "mujhe",
     "muje",
@@ -495,6 +499,8 @@ _AROUND_A_REFUSAL = _word_runs(
     "bas",
     "bola na",
     "kaha na",
+    "haan",
+    "haa",
     # Hindi
     "मुझे",
     "मैंने",
@@ -508,6 +514,8 @@ _AROUND_A_REFUSAL = _word_runs(
     "प्लीज",
     "कहा ना",
     "बोला ना",
+    "हाँ",
+    "हां",
     # Tamil
     "எனக்கு",
     "நான்",
@@ -519,6 +527,8 @@ _AROUND_A_REFUSAL = _word_runs(
     "அண்ணா",
     "சொன்னேன்",
     "ஏற்கனவே",
+    "ஆமாம்",
+    "ஆமா",
 )
 _LONGEST_RUN = max(len(run) for run in _PLAIN_REFUSALS | _AROUND_A_REFUSAL)
 

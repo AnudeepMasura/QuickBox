@@ -63,7 +63,8 @@ rescueflow-ai/
 │   ├── evals/               evaluation: replay.py (gold conversations through the real
 │   │                        pipeline, scoring.py judges), rules.py (the rules alone),
 │   │                        tms_double.py, oracle.py, recording.py, db.py (rf_eval_* schema),
-│   │                        heldout.py (62 synthetic conversations, frozen)
+│   │                        heldout.py (62 synthetic conversations, frozen), heldout_v2.py
+│   │                        (45 more, frozen, measured on its own)
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app: src/app/(ops) internal status page, src/app/(desk)
@@ -122,6 +123,7 @@ uv run pytest --run-llm-live -m llm_live   # real Gemini smoke test (opt-in, 3 b
 uv run python -m evals.rules ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl
 uv run python -m evals.replay ../data/raw/dellivery_pack_v1.1/sample_conversations.jsonl  # --llm none|oracle|gemini
 uv run python -m evals.replay --heldout                   # the frozen held-out set
+uv run python -m evals.replay --heldout-v2                # the second frozen set, on its own
 
 # Frontend (from frontend/), run from PowerShell/cmd on Windows, NOT Git Bash
 npm test                               # Vitest
@@ -263,8 +265,9 @@ bash scripts/check-sensitive-files.sh
   double; the policy and `TmsWriteService` share one fixed clock. It prints counts and
   conversation ids only, never a message or a gold value; prompts stay in memory. The oracle
   score is an upper bound, never reported as the agent's. A new check starts as a failing
-  case in `tests/test_eval_scoring.py`. The held-out set (`evals/heldout.py`) is frozen:
-  never edit it to make a rule pass; new cases go into a new, separately measured set.
+  case in `tests/test_eval_scoring.py`. The held-out sets (`evals/heldout.py`,
+  `evals/heldout_v2.py`, fingerprinted) are frozen: never edit one to make a rule pass; new
+  cases go into a new, separately measured set, committed before its first run.
 - **Evaluator API** (`docs/13-evaluator-api.md`, the challenge's contract: keep paths, fields
   and answer shapes exactly): `POST /api/eval/conversations` and
   `POST /api/eval/conversations/{id}/messages` (`app/api/evaluator.py`), mounted only when

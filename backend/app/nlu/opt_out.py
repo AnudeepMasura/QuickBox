@@ -55,6 +55,10 @@ _PHRASES = (
     "never text me",
     "never contact me",
     "remove my number",
+    "remove me from your list",
+    "remove me from the list",
+    "take me off your list",
+    "take me off the list",
     # Hinglish
     "stop bhejna",
     "bhejna band",
@@ -86,6 +90,9 @@ _PHRASES = (
     "செய்தி அனுப்பாத",
     "மெசேஜ் அனுப்புவதை நிறுத்த",
     "செய்தி அனுப்புவதை நிறுத்த",
+    # "(I) don't want messages"
+    "மெசேஜ் வேண்டாம்",
+    "செய்தி வேண்டாம்",
 )
 
 
