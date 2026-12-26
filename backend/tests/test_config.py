@@ -349,3 +349,74 @@ def test_one_llm_price_without_the_other_is_a_mistake(
     # The cost would silently stay unknown; say so at start-up instead.
     with pytest.raises(ValidationError, match="both"):
         make_settings(**{field: "10"})
+
+
+# ---------- evaluator endpoints (Phase 10) ----------
+
+# Made up, long enough to pass; nothing here is a real key.
+EVAL_KEY = "synthetic-eval-key-for-tests-0123456789"
+EVAL_ON = {"enable_eval_endpoints": True, "eval_api_key": EVAL_KEY, "tms_api_key": "tms-key-abc"}
+
+
+def test_eval_endpoints_are_off_and_keyless_by_default(
+    make_settings: Callable[..., Settings],
+) -> None:
+    settings = make_settings()
+
+    assert settings.enable_eval_endpoints is False
+    assert settings.eval_api_key is None
+
+
+def test_eval_endpoints_start_with_a_strong_key_and_a_tms_key(
+    make_settings: Callable[..., Settings],
+) -> None:
+    settings = make_settings(**EVAL_ON)
+
+    assert settings.enable_eval_endpoints is True
+    assert settings.eval_api_key is not None
+    assert settings.eval_api_key.get_secret_value() == EVAL_KEY
+
+
+@pytest.mark.parametrize(
+    "key", [None, "too-short-0123456789", f"{PLACEHOLDER_MARKER}-but-long-enough-0123456789"]
+)
+def test_eval_endpoints_refuse_a_missing_or_weak_key(
+    make_settings: Callable[..., Settings], key: str | None
+) -> None:
+    with pytest.raises(ValidationError, match="EVAL_API_KEY"):
+        make_settings(**{**EVAL_ON, "eval_api_key": key})
+
+
+@pytest.mark.parametrize("reused", ["secret_key", "pii_hash_key"])
+def test_eval_key_must_not_reuse_another_secret(
+    make_settings: Callable[..., Settings], reused: str
+) -> None:
+    # The key is handed to an outside evaluator: SECRET_KEY would let them sign chat links.
+    with pytest.raises(ValidationError, match="EVAL_API_KEY"):
+        make_settings(**{**EVAL_ON, "eval_api_key": VALID_SETTINGS[reused]})
+
+
+def test_eval_endpoints_need_a_tms_key(make_settings: Callable[..., Settings]) -> None:
+    # The evaluator's messages are answered while it waits: that needs the TMS.
+    with pytest.raises(ValidationError, match="TMS_API_KEY"):
+        make_settings(**{**EVAL_ON, "tms_api_key": None})
+
+
+def test_a_weak_eval_key_is_harmless_while_the_switch_is_off(
+    make_settings: Callable[..., Settings],
+) -> None:
+    settings = make_settings(eval_api_key="short")
+
+    assert settings.enable_eval_endpoints is False
+    assert settings.eval_api_key is not None  # kept for when the switch goes on
+
+
+def test_the_eval_key_never_appears_in_repr_or_errors(
+    make_settings: Callable[..., Settings],
+) -> None:
+    settings = make_settings(**EVAL_ON)
+    with pytest.raises(ValidationError) as caught:
+        make_settings(**{**EVAL_ON, "tms_api_key": None})
+
+    assert EVAL_KEY not in repr(settings) + str(settings.model_dump())
+    assert EVAL_KEY not in str(caught.value)

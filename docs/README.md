@@ -17,6 +17,7 @@ Long-lived project documentation. Phase status and decisions live in
 | [10-ops-dashboard.md](10-ops-dashboard.md) | Ops desk and numbers: the list, takeover/reply/close, abuse review, audit notes, metrics definitions, the API, cookie sessions |
 | [11-evaluation-harness.md](11-evaluation-harness.md) | Evaluation harness: replaying the 300 gold conversations through the real pipeline, the checks, LLM modes, observed results, the frozen held-out set (Phase 12), limitations |
 | [12-deployment.md](12-deployment.md) | Deployment runbook: what runs and what is public, settings, first deploy, reverse proxy, connection budget, backups, operations, checks before going live |
+| [13-evaluator-api.md](13-evaluator-api.md) | Evaluator API (Phase 10, our own proposal): turning it on, the key, submit an NDR, talk as the customer, read a case, metrics, security, limits |
 
 Rule for everything in this folder: **no customer PII** (names, phones, addresses).
 Use aggregates, field shapes, or obviously synthetic examples.

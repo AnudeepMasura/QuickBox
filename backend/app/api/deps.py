@@ -8,7 +8,7 @@ from datetime import timedelta
 from functools import partial
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request, status
 
 from app.core.config import Settings
 from app.core.database import ping_database
@@ -18,10 +18,13 @@ from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
 from app.services.customer_chat import CustomerChatService
 from app.services.desk import DeskService
+from app.services.evaluator import EvaluatorService
 from app.services.health import HealthService
 from app.services.login_throttle import LoginThrottle
+from app.services.ndr_ingestion import NdrIngestionService
 from app.services.ops_auth import OpsAuthService
 from app.services.ops_metrics import LlmPrices, OpsMetricsService
+from app.services.outreach import OutreachService
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -95,3 +98,26 @@ CustomerChatServiceDep = Annotated[CustomerChatService, Depends(get_customer_cha
 ConversationServiceDep = Annotated[ConversationService | None, Depends(get_conversation_service)]
 DeskServiceDep = Annotated[DeskService, Depends(get_desk_service)]
 OpsMetricsServiceDep = Annotated[OpsMetricsService, Depends(get_ops_metrics_service)]
+
+
+def get_evaluator_service(
+    request: Request, chat: CustomerChatServiceDep, conversations: ConversationServiceDep
+) -> EvaluatorService:
+    if conversations is None:
+        # Settings refuse the evaluator routes without TMS_API_KEY: this keeps the type honest.
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Messages cannot be answered: TMS_API_KEY is not set",
+        )
+    state = request.app.state
+    settings: Settings = state.settings
+    return EvaluatorService(
+        state.db_sessions,
+        ingestion=NdrIngestionService(state.db_sessions, pii_hash_key=settings.pii_hash_key),
+        outreach=OutreachService(state.db_sessions),
+        chat=chat,
+        conversations=conversations,
+    )
+
+
+EvaluatorServiceDep = Annotated[EvaluatorService, Depends(get_evaluator_service)]

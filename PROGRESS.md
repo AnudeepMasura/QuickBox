@@ -15,7 +15,7 @@ verified. Never record a result that was not observed.
 | 7 | Business rules and security | **Done**: prepaid guard, LLM share per conversation, one send path (opt-out list + promise check), ops sign-in (argon2id, hashed session tokens, lockout, roles), security headers, threat model. MFA and per-IP limits open |
 | 8 | Customer chat | **Done**: signed chat links, chat API (rate-limited, answered in a background task), Next.js chat page in 4 languages behind route handlers, `chat_link` CLI. Typing and failed-send states not seen in a real browser; CSP and per-IP read limits open |
 | 9 | Operations dashboard | **Done**: desk list, takeover / reply / close under the conversation lock, abuse cases on the queue (R-34), audit notes, ops head's numbers with the ₹10 line, cookie sessions, `manage_ops_user` CLI. Checked end to end in a real browser (54 checks). LLM prices not set (cost shows as unknown); no React component tests |
-| 10 | Evaluator endpoints | Not started: needs the evaluator's contract (Q1) |
+| 10 | Evaluator endpoints | **Done as our own proposal** (the user has no rules: "build phase 10 your way"): off by default, behind `EVAL_API_KEY`; submit an NDR in the TMS feed's format, talk as the customer (answered before the response), read the case, metrics; only the real services underneath. Ran live against the TMS sandbox. **Q1 still open**: a published contract would change the routes |
 | 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
 | 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. A post-commit security review closed a yes-gate bypass (questions, cut messages). Same author for set and rules; Gemini still never run |
 | 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them; a review of the commit then found the pincode cap resettable and pending write bodies kept by retention, both fixed. 26/26 and 10/10 mutants caught. CSP, Playwright, DB pool sizing open (done in Phase 14). **Retention period needs a human decision** |
@@ -1318,6 +1318,94 @@ ruff clean; no schema change.
 
 ---
 
+## Phase 10: Evaluator endpoints
+
+Built 2026-12-26, after the phases 11 to 14. The user does not have the challenge's rules
+and asked for our own design ("i dont have the rules, build phase 10 your way"). **Q1 stays
+open:** this is a proposal, and a published contract would change the routes, not the
+service underneath. Reference: `docs/13-evaluator-api.md`.
+
+### Completed
+
+- **Off by default, behind its own key.** The routes are mounted only when
+  `ENABLE_EVAL_ENDPOINTS` is on (`app/main.py`). Settings then refuse to start without
+  `EVAL_API_KEY` (32+ characters, no placeholder, not `SECRET_KEY` or `PII_HASH_KEY`) and
+  without `TMS_API_KEY`. Every route needs the key as a bearer token, compared in constant
+  time on bytes (`require_eval_key`, a router-level dependency).
+- **Four routes** under `/api/v1/eval` (`app/api/v1/evaluator.py`):
+  - `POST /ndr-events`: one NDR in the TMS feed's format (the existing `TmsNdr` model).
+    `201` new case with its opener, `200` known NDR id, `422 ndr_not_accepted` when it
+    cannot become a case; a customer on the opt-out list is closed `suppressed`, never contacted;
+  - `POST /cases/{case_id}/messages`: stored as the customer's message and answered before
+    the response; `404 case_not_found`, `409 no_conversation`, `429` with `Retry-After`;
+  - `GET /cases/{case_id}`: the case view (status, outcome, opt-out, handler, stage,
+    pending messages, LLM calls, the customer-visible thread, each TMS write's type, status,
+    attempts and error code);
+  - `GET /metrics`: the ops head's numbers.
+- **Only the real services** (`app/services/evaluator.py`): `NdrIngestionService`,
+  `OutreachService.open_for`, `CustomerChatService.send` (message rules, rate limit, row
+  lock) and `ConversationService.drain` through `answer_in_background` (a failure is logged,
+  the message waits for `recover()`). No copy of their logic, no way past a rule.
+- **What it never shows:** the phone hash, the draft, desk notes (SYSTEM), the chat link,
+  TMS payloads. Paths carry case UUIDs, never AWBs (the access log records paths).
+- `OpenChat`'s docstring now names its second maker (the evaluator, after its key check).
+- `.env.example` documents `EVAL_API_KEY`; `tests/conftest.py` clears it in unit tests.
+- **Docs:** new `docs/13-evaluator-api.md`. Updated: `docs/README.md`, `docs/04` (Q1),
+  `docs/08` (asset, two threats, one accepted risk), `docs/12` (settings), README (status,
+  settings, results, limitations), CLAUDE.md (the evaluator rule, structure, security line).
+
+### Verification
+
+| Check (observed 2026-12-26) | Result |
+|---|---|
+| Red step | ✅ seen failing first: settings 9 tests (one more strengthened until it failed), route guards 6, integration 17. Two unknown-case tests passed on the router's own 404, so they now assert `case_not_found` and were seen failing |
+| Backend tests | ✅ **1730 passed**, 4 skipped (opt-in live tests); 37 new |
+| ruff check / format, `alembic check` | ✅ clean (205 files); no new migration |
+| Mutants | ✅ 5/5 caught: no key check on the router, routes mounted when switched off, desk notes shown, a message stored but not answered, the key allowed to equal `SECRET_KEY` |
+| Live smoke test: an eval-mode API on port 8002 (dev DB, Redis, the real TMS sandbox, a random key held in memory) | ✅ no key and a wrong key: 401; with the key: 200. Synthetic NDR `NDRDEMO000009`: 201 `in_progress`, opener from the bot; again: 200, same case, still one message. "Please come on Monday evening": 200 in 0.2 s, read-back names Monday, stage `confirming`. "Yes": 200 in 0.6 s; the sandbox answered one random 500 (retried), then `NOT_FOUND` (the AWB is not in our tenant), so the re-attempt is recorded `failed` / `NOT_FOUND` and the case went to the desk (`handed_off`, handler `desk`). Unknown case: 404 `case_not_found` |
+| The smoke server's log | ✅ 18 lines: no name, phone, address, pincode, typed text, AWB, NDR id or bearer token; the TMS retry is logged with the path template |
+| Clean-up | ✅ only the smoke case removed (1 case, 1 conversation, 6 messages incl. the hand-off note, 1 TMS action). Not `demo_data remove`: it would also have deleted the user's own demo cases 001 to 003, which stay as they were. The port-8002 process tree stopped |
+| Replays | ✅ unchanged: pack rules only 284/300, held-out 61/62 (HELD029); `privacy/llm`, `safety/no_promise`, `safety/one_write` 100 % in both |
+| Frontend | ✅ 319 unit tests pass (no frontend change in this phase). Lint, typecheck and build not rerun (nothing changed) |
+| Browser tests | ❌ **not run** in this phase: their setup runs `demo_data remove` (the user's demo cases) and would reuse the user's API on port 8001. No frontend change |
+| Sensitive-files guard, leak scan, two-way digit check, secret scan of the diff against the real `.env` values | ✅ clean (336 tracked files; the only 4-digit matches are 2026 and 1730; the long digit runs are the synthetic `0000000009` and the made-up test keys' `0123456789`) |
+| Docker, CI | ❌ not run (no Docker here, nothing pushed) |
+
+### Security review (backend-security-checklist, scope: Phase 10 diff)
+
+| Area | Result |
+|---|---|
+| Secrets | PASS: `EVAL_API_KEY` is a `SecretStr`, never in a repr, an error, a log or a response (tests and the smoke log); `.env.example` blank; test keys made up |
+| Input and output | PASS: `TmsNdr` and `ChatMessageIn` validate every body; bodies capped at 16 KiB; validation errors never echo input; response models leave out hash, draft, notes, payloads |
+| Authentication and authorization | PASS: every route behind the key (all four checked without it, with a wrong, truncated, non-bearer key and with `SECRET_KEY`); routes absent when off. Object level: the key reads any case by id (accepted, below) |
+| Abuse | PASS: messages share the chat's per-conversation rate limit; the key (32+ random characters) is not guessable, so no extra limit |
+| Outbound calls | N/A: TMS calls only through the existing client and guards |
+| Logging | PASS: counts and ids only (test with every customer field, and the live log) |
+| Web surface | PASS: bearer token, no cookie, so no CSRF; CORS unchanged |
+| Dependencies and config | PASS: none added; the switch fails closed at startup |
+
+Needs a human decision: whether an evaluation may ever run on the production database.
+We recommend its own deployment and database (the key reads any case by id, and test
+cases would appear on the desk and in the metrics).
+
+### Found on the way
+
+- `demo_data remove` deletes every `NDRDEMO` case, including ones someone is demoing with;
+  `npm run e2e` runs it in its setup. Don't run either while a demo is set up.
+- A second NDR id for an AWB that already has a case cannot double-book: the write guard
+  reads the shipment before every re-attempt (`GUARD_ALREADY_SCHEDULED`). Real feeds already
+  have several NDRs per AWB, so this path existed before Phase 10.
+
+### Open items
+
+- **Q1:** the challenge's evaluator contract. If one appears, adapt the routes in
+  `app/api/v1/evaluator.py`; `EvaluatorService` should not need to change.
+- No marker for test cases and no reset: run evaluations on their own database, and use a
+  new NDR id to start over.
+- Earlier open items stand (Phase 14 list).
+
+---
+
 ## Phase 11: Evaluation harness
 
 **Dates:** 2026-12-25. Design, checks, results and limitations:
@@ -1843,6 +1931,7 @@ Found:
 - Base images are not pinned by digest or scanned for CVEs (needs Docker, so on the deploy platform).
 - **Decisions for Dellivery:** `PERSONAL_DATA_RETENTION_DAYS` (90 is our default), the LLM
   prices for the cost figure, a Gemini key (the LLM path has never run live), Q1 to Q5.
-- Phase 10 still needs Q1 (the evaluator's contract).
+- Phase 10 still needs Q1 (the evaluator's contract). (2026-12-26: built as our own
+  proposal, see Phase 10.)
 - Earlier open items stand: native Hindi and Tamil review of the replies, MFA, per-IP
   limits (documented as the reverse proxy's job in docs/12), no `server-only` guard.

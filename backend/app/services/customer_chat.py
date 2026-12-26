@@ -49,7 +49,8 @@ class ChatRateLimitedError(Exception):
 
 @dataclass(frozen=True)
 class OpenChat:
-    """A conversation whose link was checked: only open() makes one."""
+    """A conversation the caller may write to: open() makes one after checking the
+    chat link; EvaluatorService after the route checked EVAL_API_KEY."""
 
     conversation_id: uuid.UUID
 

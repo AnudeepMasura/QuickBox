@@ -126,8 +126,10 @@ class Settings(BaseSettings):
     # (pincode checks) or the LLM.
     chat_max_messages_per_minute: int = Field(default=8, ge=1)
 
-    # Evaluator endpoints expose internal state; opt-in only (Phase 10).
+    # Evaluator endpoints (Phase 10, docs/13-evaluator-api.md) feed test NDRs through the
+    # real pipeline and read internal state: opt-in only, behind their own key.
     enable_eval_endpoints: bool = False
+    eval_api_key: SecretStr | None = None
 
     secret_key: SecretStr
     # Keys the HMAC of customer phone numbers (opt-out list). Separate from
@@ -198,6 +200,24 @@ class Settings(BaseSettings):
                     f"{env_name} must be a random value of at least {MIN_SECRET_KEY_LENGTH} "
                     f"characters in {self.app_env}"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _eval_endpoints_need_their_own_key(self) -> "Settings":
+        if not self.enable_eval_endpoints:
+            return self
+        key = self.eval_api_key.get_secret_value() if self.eval_api_key else ""
+        # Handed to an outside evaluator: SECRET_KEY would let them sign chat links.
+        reused = key in (self.secret_key.get_secret_value(), self.pii_hash_key.get_secret_value())
+        if len(key) < MIN_SECRET_KEY_LENGTH or PLACEHOLDER_MARKER in key or reused:
+            raise ValueError(
+                "ENABLE_EVAL_ENDPOINTS needs EVAL_API_KEY: a random value of at least "
+                f"{MIN_SECRET_KEY_LENGTH} characters, used for nothing else"
+            )
+        if self.tms_api_key is None:
+            raise ValueError(
+                "ENABLE_EVAL_ENDPOINTS needs TMS_API_KEY: evaluator messages are answered at once"
+            )
         return self
 
     @property

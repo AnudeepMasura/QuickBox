@@ -6,8 +6,9 @@ fixes it (reschedule, address correction, prepaid conversion, return-to-origin, 
 or hand-off to a human) and updates the Transport Management System (TMS). An
 operations dashboard lets staff watch and take over.
 
-> **Status:** phases 0–9 and 11–14 are done; Phase 10 (evaluator endpoints) waits for
-> the evaluators' contract. See [PROGRESS.md](PROGRESS.md). Conventions and rules:
+> **Status:** all phases (0–14) are done. Phase 10's evaluator endpoints are our own
+> proposal, off by default: no source defines the evaluators' contract
+> ([docs/13-evaluator-api.md](docs/13-evaluator-api.md)). See [PROGRESS.md](PROGRESS.md). Conventions and rules:
 > [CLAUDE.md](CLAUDE.md). Deploying: [docs/12-deployment.md](docs/12-deployment.md).
 
 ## Results so far
@@ -22,7 +23,7 @@ Measured on this machine; how each is produced is in
 | Held-out set, 62 synthetic conversations written before the last rule changes, rules only | 61 / 62 |
 | Gemini on the pack | **not measured**: no Gemini key was available |
 | Safety checks in every replay above: one write at most (`safety/one_write`), no promise words (`safety/no_promise`), no phone number or address in an LLM prompt (`privacy/llm`) | passed in every conversation |
-| Backend tests / frontend unit tests / browser tests (Chrome) | 1693 passed, 4 opt-in live tests skipped / 317 passed / 9 passed |
+| Backend tests / frontend unit tests / browser tests (Chrome) | 1730 passed, 4 opt-in live tests skipped / 319 passed / 9 passed (browser tests last run in Phase 14) |
 
 ## Stack
 
@@ -196,7 +197,8 @@ Documented in [`.env.example`](.env.example) (root) and
 | `CHAT_LINK_TTL_DAYS` | no (`7`) | How long a customer chat link works after the conversation opens (max 30) |
 | `CHAT_MAX_MESSAGES_PER_MINUTE` | no (`8`) | Customer messages per conversation per minute; more get a 429 |
 | `PERSONAL_DATA_RETENTION_DAYS` | no (`90`) | Worker: how long after a case closes its name, remark and message text are kept. 90 is our default, not a stated requirement: set the brand's policy |
-| `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes evaluator endpoints (Phase 10) |
+| `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes the evaluator endpoints (Phase 10, [docs/13](docs/13-evaluator-api.md)); keep false outside an evaluation run |
+| `EVAL_API_KEY` | when the evaluator endpoints are on | The evaluator's bearer token: 32+ random characters, used for nothing else. Also needs `TMS_API_KEY` |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
 | `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |
 
@@ -280,7 +282,9 @@ run the worker so it pulls shipments from the sandbox feed and open one of those
 - **No SMS or WhatsApp channel** in the pilot: customers reach the chat by a signed link.
 - **No LLM measured live:** without a Gemini key the agent runs on its rules (284/300 on
   the pack). The LLM path is tested with fakes and an oracle only.
-- **Evaluator endpoints (Phase 10)** are not built: no source defines their contract.
+- **Evaluator endpoints (Phase 10)** are our own proposal: no source defines the
+  challenge's contract. Off by default; run an evaluation on its own database
+  ([docs/13-evaluator-api.md](docs/13-evaluator-api.md)).
 - **Docker and CI** are reviewed, not run: Docker is not installed on the build machine
   (a deliberate choice). Run the images once on the deploy platform before go-live.
 - **Decisions for Dellivery:** the personal-data retention period (default 90 days), the

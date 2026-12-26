@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api import health
+from app.api.v1 import evaluator
 from app.api.v1.router import api_v1_router
 from app.core.config import DEPLOYED_ENVIRONMENTS, Settings, get_settings
 from app.core.database import create_db_engine, create_lock_engine, create_session_factory
@@ -117,4 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_exception_handlers(app)
     app.include_router(health.router)
     app.include_router(api_v1_router, prefix=API_V1_PREFIX)
+    if settings.enable_eval_endpoints:
+        # Only while an evaluation runs (docs/13-evaluator-api.md); Settings demand a key.
+        app.include_router(evaluator.router, prefix=API_V1_PREFIX)
     return app

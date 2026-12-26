@@ -41,7 +41,8 @@ rescueflow-ai/
 │   │   │                    bot_messages (the one send path), ops_auth + login_throttle,
 │   │   │                    customer_chat + chat_rate_limit (the customer chat),
 │   │   │                    desk (ops desk actions), ops_metrics (the ops head's numbers),
-│   │   │                    retention (removes personal data of long-closed cases)
+│   │   │                    retention (removes personal data of long-closed cases),
+│   │   │                    evaluator (the evaluator API's way in: composes the others)
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
@@ -67,7 +68,8 @@ rescueflow-ai/
 │                            customer chat, src/app/api/chat its route handlers; e2e/ the
 │                            Playwright browser tests (playwright.config.ts)
 ├── data/                    local-only datasets (raw/ is git-ignored)
-├── docs/                    long-lived documentation (12-deployment.md: the runbook)
+├── docs/                    long-lived documentation (12-deployment.md: the runbook;
+│                            13-evaluator-api.md: the evaluator API)
 ├── evals/                   README pointing to backend/evals; results/ (git-ignored)
 ├── scripts/                 helper scripts (check-sensitive-files.sh)
 ├── tests/                   README pointing to frontend/e2e
@@ -218,7 +220,7 @@ bash scripts/check-sensitive-files.sh
   (`app/services/bot_messages.py`: opt-out list + promise check; `tests/test_promises.py`
   fails on any other path). A `Decision` that writes carries no reply, except STOP.
 - **Ops auth:** every route depends on `current_ops_user` (or `Depends(require_role(...))`)
-  unless it is on the public or chat-link list in `tests/test_route_guards.py`. Session
+  unless it is on the public, chat-link or evaluator list in `tests/test_route_guards.py`. Session
   tokens are opaque and stored only as SHA-256; passwords are argon2id (`app/security/passwords.py`),
   hashed in a worker thread behind the app's hash limiter. Role and `is_active` are read
   from the DB on every request. Accounts come only from `app.cli.create_ops_user`: no
@@ -251,6 +253,14 @@ bash scripts/check-sensitive-files.sh
   score is an upper bound, never reported as the agent's. A new check starts as a failing
   case in `tests/test_eval_scoring.py`. The held-out set (`evals/heldout.py`) is frozen:
   never edit it to make a rule pass; new cases go into a new, separately measured set.
+- **Evaluator API** (`docs/13-evaluator-api.md`, our own proposal: Q1 is still open): routes
+  under `/api/v1/eval` are mounted only when `ENABLE_EVAL_ENDPOINTS` is on (`main.py`) and
+  depend on `require_eval_key` at the router level (`EVAL` in `tests/test_route_guards.py`).
+  Settings refuse the switch without `EVAL_API_KEY` (32+ chars, not another secret) and
+  `TMS_API_KEY`. `EvaluatorService` only composes the real services (ingestion, outreach,
+  `CustomerChatService.send`, `ConversationService.drain`): never a copy of their logic,
+  never a way past the rate limit, the opt-out list or a write rule. Answers leave out the
+  phone hash, the draft, SYSTEM notes and TMS payloads; paths carry case ids, never AWBs.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.
@@ -324,7 +334,8 @@ Full detail and sources: `docs/01-requirements.md`, TMS facts: `docs/03-tms-api.
   `str(error)` of a database exception into a log message or an API response.
 - Health and error responses carry no hostnames, connection strings or exception text.
 - CORS allows only `FRONTEND_URL`. API docs are disabled in staging and production.
-- `ENABLE_EVAL_ENDPOINTS` stays `false` unless the evaluation harness is running.
+- `ENABLE_EVAL_ENDPOINTS` stays `false` unless an evaluation is running, ideally on its
+  own database: the evaluator key reads any case by id.
 - Docker publishes ports on `127.0.0.1` only; containers run as non-root users.
 - `scripts/check-sensitive-files.sh` must pass before every commit (CI enforces it).
 
