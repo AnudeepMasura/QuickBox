@@ -2,7 +2,7 @@
 
 import uuid
 
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +38,14 @@ class CaseRepository:
             select(NdrCase).where(NdrCase.tms_ndr_id == new_case.tms_ndr_id)
         )
         return existing.scalar_one(), False
+
+    async def shipment_has_a_feed_case(self, awb: str) -> bool:
+        """True if the TMS feed brought in a case for this AWB: a real customer's shipment.
+
+        The evaluator key must never act on one (docs/13-evaluator-api.md).
+        """
+        has_one = exists().where(NdrCase.awb == awb, NdrCase.is_evaluation.is_(False))
+        return bool(await self._session.scalar(select(has_one)))
 
     async def close(self, case_id: uuid.UUID, outcome: CaseOutcome) -> bool:
         """Close an open case. Returns False if it was already closed (outcomes are final)."""

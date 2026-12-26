@@ -53,7 +53,9 @@ shares no identifier with the feed's customers:
   opts out a real customer;
 - **no real shipment:** an NDR whose AWB has a case from the TMS feed is refused (`409
   ndr_not_available`) before anything is stored or sent, and every message checks it again
-  (the feed may bring that shipment in later);
+  (the feed may bring that shipment in later). The TMS write checks it a last time, right
+  before the send, for every action: an answer can come later than its message (after a
+  failed answer, `recover()` gives it). Such a write fails with `GUARD_FEED_SHIPMENT`;
 - reading or writing to any other case answers `404 case_not_found`, as if it did not exist.
 
 So the key can never read a real customer's conversation, confirm a write on a shipment the
@@ -206,7 +208,8 @@ curl -s "$API/metrics" -H "Authorization: Bearer $KEY"
 | The switch, the key rules, refused in production, the key never in a repr or an error | `backend/tests/test_config.py` |
 | Routes exist only when switched on; 401 without the key, with a wrong, truncated or non-bearer key, or with `SECRET_KEY`; every other route still needs a sign-in | `backend/tests/test_route_guards.py` |
 | Submit, resubmit, opt-out list, refused NDRs, answers before the response, a booked re-attempt, STOP, 404/409/422/429, a failed answer left waiting, no desk notes, metrics, no customer text in the logs | `backend/tests/integration/test_evaluator_api.py` (real Postgres and Redis, fake TMS and LLM) |
-| Only the evaluator's own cases: marked; its NDR ids never take or block the feed's; a feed AWB refused before storing and before every message; a feed case neither read nor written to; a real customer's opt-out neither shown nor used, and never set by an evaluator STOP | same file, plus `test_ndr_ingestion.py` and `test_pii.py` |
+| Only the evaluator's own cases: marked; its NDR ids never take or block the feed's; a feed AWB refused before storing and before every message; a "yes" answered after the feed brought the shipment in writes nothing; a feed case neither read nor written to; a real customer's opt-out neither shown nor used, and never set by an evaluator STOP | same file, plus `test_ndr_ingestion.py` and `test_pii.py` |
+| The last check at the write: every action type refused with `GUARD_FEED_SHIPMENT`, its code replacing the shipment's own refusal, and an evaluator shipment no feed case has still written | `backend/tests/integration/test_tms_writes.py` |
 | The whole path against the real TMS sandbox | Phase 10 smoke test, results in [PROGRESS.md](../PROGRESS.md) |
 
 ## Limits

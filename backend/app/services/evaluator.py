@@ -18,11 +18,12 @@ Nothing here logs: the services below log counts and ids only.
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import exists, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.integrations.tms.schemas import TmsNdr
 from app.models import Conversation, Message, NdrCase, TmsAction
+from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.schemas.evaluator import EvalCaseOut, EvalMessageOut, EvalTmsWriteOut
@@ -80,7 +81,7 @@ class EvaluatorService:
 
     async def submit(self, ndr: TmsNdr) -> SubmittedNdr:
         async with self._sessions() as session:
-            if await _shipment_has_a_feed_case(session, ndr.awb):
+            if await CaseRepository(session).shipment_has_a_feed_case(ndr.awb):
                 raise NdrNotAvailableError
         ingested = await self._ingestion.ingest([ndr], is_evaluation=True)
         if ingested.skipped:
@@ -114,7 +115,7 @@ class EvaluatorService:
             if found is None:
                 raise EvalCaseNotFoundError
             # The feed may have brought this shipment in since the submit.
-            if await _shipment_has_a_feed_case(session, found.awb):
+            if await CaseRepository(session).shipment_has_a_feed_case(found.awb):
                 raise NdrNotAvailableError
         conversation_id = found.id
         if conversation_id is None:
@@ -177,8 +178,3 @@ class EvaluatorService:
                 for w in writes
             ],
         )
-
-
-async def _shipment_has_a_feed_case(session: AsyncSession, awb: str) -> bool:
-    has_one = exists().where(NdrCase.awb == awb, NdrCase.is_evaluation.is_(False))
-    return bool(await session.scalar(select(has_one)))

@@ -71,6 +71,13 @@ CASE_FIELDS = {
 }
 
 
+class BrokenAnswers(ConversationService):
+    """Answers nothing: the stored message waits for recover()."""
+
+    async def drain(self, conversation_id: uuid.UUID) -> bool:
+        raise RuntimeError("database went away")
+
+
 class Evaluator:
     def __init__(
         self, sessions: Sessions, engine: AsyncEngine, redis: Redis, settings: Settings
@@ -359,6 +366,29 @@ async def test_a_shipment_the_feed_brings_in_later_is_no_longer_the_evaluators(
     assert evaluator.tms.calls() == []
 
 
+async def test_a_yes_answered_after_the_feed_brings_the_shipment_in_writes_nothing(
+    evaluator: Evaluator,
+) -> None:
+    # The "yes" passed the AWB check, but its answer came later (here: recover() after a
+    # failed answer), when the feed had a case for the shipment. The write checks again.
+    case_id = await evaluator.started()
+    await evaluator.say(case_id, "Please come tomorrow evening")
+    working = evaluator.app.state.conversations
+    evaluator.app.state.conversations = evaluator.conversation_service(BrokenAnswers)
+    waiting = (await evaluator.say(case_id, "Yes, correct")).json()
+    assert waiting["pending_customer_messages"] == 1
+    await evaluator.from_the_feed(ndr_id="TSN0A0000002")  # same AWB
+    evaluator.tms.script.append(ok(fake.shipment()))
+
+    await working.drain(await evaluator.conversation_of(case_id))
+
+    body = (await evaluator.read(case_id)).json()
+    assert [call for call in evaluator.tms.calls() if call.startswith("POST")] == []
+    ((write),) = body["tms_writes"]
+    assert (write["status"], write["last_error_code"]) == ("failed", "GUARD_FEED_SHIPMENT")
+    assert body["outcome"] != "reattempt_booked"
+
+
 async def test_a_case_from_the_feed_cannot_be_read(evaluator: Evaluator) -> None:
     feed = await evaluator.from_the_feed()
 
@@ -478,12 +508,8 @@ async def test_messages_share_the_customer_chat_rate_limit(evaluator: Evaluator)
 async def test_an_answer_that_fails_leaves_the_message_waiting(
     evaluator: Evaluator, caplog: pytest.LogCaptureFixture
 ) -> None:
-    class Broken(ConversationService):
-        async def drain(self, conversation_id: uuid.UUID) -> bool:
-            raise RuntimeError("database went away")
-
     case_id = await evaluator.started()
-    evaluator.app.state.conversations = evaluator.conversation_service(Broken)
+    evaluator.app.state.conversations = evaluator.conversation_service(BrokenAnswers)
     caplog.set_level(logging.ERROR)
 
     response = await evaluator.say(case_id, "Please come tomorrow evening")

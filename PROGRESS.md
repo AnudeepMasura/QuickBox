@@ -1353,8 +1353,10 @@ service underneath. Reference: `docs/13-evaluator-api.md`.
   cases share no identifier with the feed: NDR ids are stored as `eval:` + the id
   (`EVALUATION_NDR_PREFIX`), phones are hashed in their own domain
   (`EVALUATION_PHONE_DOMAIN`: their own opt-out list). An AWB with a feed case is refused
-  (`409 ndr_not_available`) at submit and before every message; every other case answers
-  `404 case_not_found` to the key. Settings refuse `ENABLE_EVAL_ENDPOINTS` in production.
+  (`409 ndr_not_available`) at submit and before every message, and `TmsWriteService`
+  refuses every write of an evaluator case on such an AWB right before the send
+  (`GUARD_FEED_SHIPMENT`, fourth commit); every other case answers `404 case_not_found` to
+  the key. Settings refuse `ENABLE_EVAL_ENDPOINTS` in production.
 - `OpenChat`'s docstring now names its second maker (the evaluator, after its key check).
 - `.env.example` documents `EVAL_API_KEY`; `tests/conftest.py` clears it in unit tests.
 - **Docs:** new `docs/13-evaluator-api.md`. Updated: `docs/README.md`, `docs/04` (Q1),
@@ -1367,16 +1369,18 @@ service underneath. Reference: `docs/13-evaluator-api.md`.
 | Check (observed 2026-12-26) | Result |
 |---|---|
 | Red step | ✅ seen failing first: settings 9 tests (one more strengthened until it failed), route guards 6, integration 17. Two unknown-case tests passed on the router's own 404, so they now assert `case_not_found` and were seen failing |
-| Backend tests | ✅ first commit **1730 passed**; after the first fix **1738 passed**; after the second **1746 passed**, 4 skipped (opt-in live tests); 61 new in this phase. One earlier full run of the second fix had 1 failure: the timing test in Open items, which passed in the final run |
+| Backend tests | ✅ first commit **1730 passed**; after the first fix **1738 passed**; after the second **1746 passed**; after the third **1754 passed**, 4 skipped (opt-in live tests); 69 new in this phase. One earlier full run of the second fix had 1 failure: the timing test in Open items, which passed in the final run |
 | Red step, second fix | ✅ seen failing first: an import error, then (with only the hash domain added) 8 integration tests failing on behaviour; 54 pass on the touched files after the change |
+| Red step, third fix | ✅ with only the guard's constant added, 7 of 8 new tests failed on behaviour (each write reached the TMS; the opted-out shipment's own code shown); the 8th, an evaluator shipment no feed case has, passed as it must. After the change: 141 pass in the write, evaluator, guard and conversation tests |
 | ruff check / format, `alembic check` | ✅ clean (206 files); migration `0007` (one column, default `false`) applied to the dev database, models and migrations agree |
-| Mutants | ✅ 17/17 caught. First commit: no key check on the router, routes mounted when switched off, desk notes shown, a message stored but not answered, the key allowed to equal `SECRET_KEY`. First fix: no check before ingesting, cases not marked, reads not scoped, writes not scoped, allowed in production, and the after-ingest check (it survived until the race test was added). Second fix: NDR ids not namespaced, phones hashed in the feed's domain, no AWB check before a message, no AWB check at submit, a feed id starting with `eval:` accepted, `ndr_id` shown with the prefix |
+| Mutants | ✅ 21/21 caught. Third fix: the write guard removed, applied only when nothing else refused (the shipment's state leaks), applied to every case, opt-out skipped. First commit: no key check on the router, routes mounted when switched off, desk notes shown, a message stored but not answered, the key allowed to equal `SECRET_KEY`. First fix: no check before ingesting, cases not marked, reads not scoped, writes not scoped, allowed in production, and the after-ingest check (it survived until the race test was added). Second fix: NDR ids not namespaced, phones hashed in the feed's domain, no AWB check before a message, no AWB check at submit, a feed id starting with `eval:` accepted, `ndr_id` shown with the prefix |
 | Live check of the second fix (eval-mode API on port 8002, dev DB, real sandbox; the feed case's ids read by the script, never printed) | ✅ real AWB: 409; real NDR id with a demo AWB: 201, a separate case with only its own opener and the demo AWB; reading and writing to the feed case: 404, its messages unchanged; own flow 201 / 200 / 200. Server log clean; the 2 evaluation cases removed (4 messages, 2 conversations); demo cases 001 to 003 untouched; port 8002 closed |
+| Live check of the third fix | ❌ **not run**: the race needs the feed's case to arrive between a message and its answer, which a live server cannot stage on demand. Covered by the integration test on real Postgres (a failed answer, the feed's case, then the drain: nothing sent, `GUARD_FEED_SHIPMENT`); the normal write path is covered by the write tests and the replays |
 | Live isolation check (eval-mode API on port 8002, a real feed case of the dev DB as the target; its ids read by the script, never printed) | ✅ real AWB with a new NDR id: 409; real NDR id with a demo AWB: 409; reading the feed case: 404; STOP to it: 404, its messages unchanged, nothing stored; the evaluator's own NDR: 201, answered, readable. Server log clean; smoke case removed afterwards |
 | Live smoke test: an eval-mode API on port 8002 (dev DB, Redis, the real TMS sandbox, a random key held in memory) | ✅ no key and a wrong key: 401; with the key: 200. Synthetic NDR `NDRDEMO000009`: 201 `in_progress`, opener from the bot; again: 200, same case, still one message. "Please come on Monday evening": 200 in 0.2 s, read-back names Monday, stage `confirming`. "Yes": 200 in 0.6 s; the sandbox answered one random 500 (retried), then `NOT_FOUND` (the AWB is not in our tenant), so the re-attempt is recorded `failed` / `NOT_FOUND` and the case went to the desk (`handed_off`, handler `desk`). Unknown case: 404 `case_not_found` |
 | The smoke server's log | ✅ 18 lines: no name, phone, address, pincode, typed text, AWB, NDR id or bearer token; the TMS retry is logged with the path template |
 | Clean-up | ✅ only the smoke case removed (1 case, 1 conversation, 6 messages incl. the hand-off note, 1 TMS action). Not `demo_data remove`: it would also have deleted the user's own demo cases 001 to 003, which stay as they were. The port-8002 process tree stopped |
-| Replays | ✅ unchanged after each fix: pack rules only 284/300, held-out 61/62 (HELD029); `privacy/llm`, `safety/no_promise`, `safety/one_write` 100 % in both |
+| Replays | ✅ unchanged after each fix (rerun after the third, which touches every write): pack rules only 284/300, held-out 61/62 (HELD029); `privacy/llm`, `safety/no_promise`, `safety/one_write` 100 % in both |
 | Frontend | ✅ 319 unit tests pass (no frontend change in this phase). Lint, typecheck and build not rerun (nothing changed) |
 | Browser tests | ❌ **not run** in this phase: their setup runs `demo_data remove` (the user's demo cases) and would reuse the user's API on port 8001. No frontend change |
 | Sensitive-files guard, leak scan, two-way digit check, secret scan of the diff against the real `.env` values | ✅ clean (336 tracked files; the only 4-digit matches are 2026 and 1730; the long digit runs are the synthetic `0000000009` and the made-up test keys' `0123456789`). Second fix: 337 files, 6,416 private pack values with no hit, no 10+ digit run, 0 of 5 added numbers in the pack, 0 of 14 `.env` values in the diff |
@@ -1470,6 +1474,41 @@ must be made again at each use if the thing it checks can change in between.
 **Left open (cannot be fixed in code):** an AWB the feed has not brought in yet looks like
 any other. Evaluations must run against a TMS tenant that holds only test shipments
 (`docs/13-evaluator-api.md`, `docs/08-security.md`).
+
+### Third automated review (after `0a1b2a3`)
+
+One finding, real, fixed test-first in a fourth commit. **The AWB check sat at the door,
+not at the write.** `send()` checked the shipment, then stored the message, but the TMS
+write can happen much later: the background answer, `recover()` after a failed answer, or a
+retry of a write left pending. If the feed brought the shipment in meanwhile, the write
+still went out for a real customer. Seen in a test: a "yes" stored while answering failed,
+the feed's case arrives, the worker's drain books the re-attempt.
+
+Wrong vs right:
+
+```python
+# before: checked once, when the message came in; the write trusted that
+if await CaseRepository(session).shipment_has_a_feed_case(found.awb): raise NdrNotAvailableError
+...                                   # later, maybe much later: TmsWriteService sends
+
+# after: also checked at the sink, in the transaction that counts the attempt
+if is_evaluation and await CaseRepository(session).shipment_has_a_feed_case(awb):
+    refusal = GUARD_FEED_SHIPMENT     # every action, opt-out too; replaces other refusals
+if refusal is None:
+    await TmsActionRepository(session).start_attempt(action_id)
+```
+
+The guard's code replaces the shipment's own refusal: `GUARD_OPTED_OUT` would tell the
+evaluator that the real customer said STOP. The AWB check moved into `CaseRepository`, so
+the evaluator and the write service use one definition.
+
+Recognition rule: when a check guards a side effect, put it where the side effect happens,
+not only where the request comes in. If any queue, retry or recovery path can reach the
+side effect without passing the door, the door check is a convenience, not the control.
+
+Still open: a few milliseconds between counting the attempt and the HTTP send, in which the
+feed could commit a case for the same AWB. That is the tenant risk above: a shipment that
+is real at all.
 
 ### Found on the way
 

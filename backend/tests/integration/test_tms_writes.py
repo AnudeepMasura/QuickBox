@@ -26,6 +26,7 @@ from app.integrations.tms.schemas import (
     OptOutRequest,
     PaymentModeRequest,
     ReattemptRequest,
+    RtoRequest,
     ShipmentState,
     Slot,
     TmsWriteRequest,
@@ -38,9 +39,11 @@ from app.repositories.tms_actions import (
     IdempotencyKeyReuseError,
     TmsActionRepository,
 )
+from app.services.ndr_ingestion import EVALUATION_NDR_PREFIX
 from app.services.tms_writes import (
     GUARD_ALREADY_SCHEDULED,
     GUARD_DATE_NOT_BOOKABLE,
+    GUARD_FEED_SHIPMENT,
     GUARD_OPTED_OUT,
     GUARD_RTO_CONFIRMED,
     PROTOCOL_ERROR,
@@ -83,6 +86,18 @@ class World:
         async with self.sessions.begin() as session:
             case, _ = await CaseRepository(session).add_if_new(
                 make_new_case(awb=fake.SYNTHETIC_AWB)
+            )
+            self.case_id, self.ndr_id = case.id, case.tms_ndr_id
+
+    async def use_an_evaluation_case(self, *, awb: str) -> None:
+        """Run the writes for a new evaluator case on `awb` instead of the feed case."""
+        async with self.sessions.begin() as session:
+            case, _ = await CaseRepository(session).add_if_new(
+                make_new_case(
+                    tms_ndr_id=f"{EVALUATION_NDR_PREFIX}{fake.SYNTHETIC_NDR_ID}",
+                    awb=awb,
+                    is_evaluation=True,
+                )
             )
             self.case_id, self.ndr_id = case.id, case.tms_ndr_id
 
@@ -281,6 +296,65 @@ async def test_a_second_live_reattempt_for_the_case_is_refused_by_the_database(
         )
 
     assert len(world.tms.requests) == 2
+
+
+# ---------- an evaluation case never writes to a shipment the feed has ----------
+# The evaluator API checks the AWB at submit and before each message, but the write can
+# come later (an answer in the background, recover(), a retry): this is the last check.
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        TOMORROW_MORNING,
+        AddressRequest(line1="Flat 1", pincode="560001"),
+        PaymentModeRequest(),
+        RtoRequest(),
+        OptOutRequest(),  # no guard read, still refused: it would opt a real customer out
+    ],
+    ids=["reattempt", "address", "prepaid", "rto", "opt-out"],
+)
+async def test_an_evaluation_case_never_writes_to_a_shipment_with_a_feed_case(
+    world: World, request_: TmsWriteRequest
+) -> None:
+    await world.use_an_evaluation_case(awb=fake.SYNTHETIC_AWB)  # the fixture's feed case's AWB
+    world.answers(ok(open_shipment()))
+
+    outcome = await world.run(request_)
+
+    assert [call for call in world.tms.calls() if call.startswith("POST")] == []
+    assert (outcome.status, outcome.error_code) == (TmsActionStatus.FAILED, GUARD_FEED_SHIPMENT)
+    [action] = await world.actions()
+    assert (action.status, action.attempts, action.last_error_code) == (
+        TmsActionStatus.FAILED,
+        0,
+        GUARD_FEED_SHIPMENT,
+    )
+
+
+async def test_the_feed_guard_does_not_tell_the_evaluator_the_shipments_state(
+    world: World,
+) -> None:
+    # The evaluator reads error codes: GUARD_OPTED_OUT would say the real customer said STOP.
+    await world.use_an_evaluation_case(awb=fake.SYNTHETIC_AWB)
+    world.answers(ok(open_shipment(opted_out=True)))
+
+    outcome = await world.run()
+
+    assert outcome.error_code == GUARD_FEED_SHIPMENT
+
+
+async def test_an_evaluation_case_writes_to_a_shipment_no_feed_case_has(world: World) -> None:
+    await world.use_an_evaluation_case(awb=fake.OTHER_AWB)
+    world.answers(
+        ok(open_shipment(awb=fake.OTHER_AWB)),
+        ok(fake.scheduled("2026-12-24", "morning", awb=fake.OTHER_AWB)),
+    )
+
+    outcome = await world.run()
+
+    assert outcome.status is TmsActionStatus.SUCCEEDED
+    assert world.tms.calls()[-1] == f"POST /v1/shipments/{fake.OTHER_AWB}/reattempt"
 
 
 # ---------- failures mid-flight ----------

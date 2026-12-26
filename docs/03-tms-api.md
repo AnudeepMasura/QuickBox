@@ -205,7 +205,12 @@ Before every write **except opt-out** we re-read the shipment and refuse when:
 | `next_attempt` set / `REATTEMPT_SCHEDULED` | re-attempt, RTO | the TMS would double-book; a booked attempt and a return conflict |
 | `payment_mode` not `COD` (`PREPAID_PENDING`, or a mode never seen) | prepaid | only a COD order has anything to switch; a second switch would make the TMS send the customer another payment link (Phase 7) |
 
-Opt-out is never refused (it is the safety action). An action type without a rule cannot be
+Opt-out is never refused for a feed case (it is the safety action). One guard covers every
+action, opt-out included: a write for an **evaluator case** whose shipment has a case from
+the TMS feed is refused (`GUARD_FEED_SHIPMENT`, Phase 10). It is checked in the transaction
+that counts the attempt, right before the send, so it also covers answers given later
+(`recover()`, retries), and its code replaces any other refusal: the evaluator reads these
+codes and must not learn a real shipment's state. An action type without a rule cannot be
 written at all (fail closed). On a **resend** (an earlier attempt of the same row may have
 reached the TMS), a shipment that shows exactly our effect (our date + slot, our RTO, or
 our prepaid switch: `PREPAID_PENDING`) is a harmless replay and proceeds. A 401/403 leaves the row pending: it is a key problem, not
