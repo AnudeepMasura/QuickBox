@@ -4,7 +4,9 @@ NDR ingestion (Phase 4) builds this from the TMS payload *after* hashing the
 phone; the raw phone and the address never reach this model.
 """
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+import uuid
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.base import PHONE_HASH_PATTERN, POSTGRES_INT_MAX
 from app.models.case import (
@@ -40,8 +42,10 @@ class NewCase(BaseModel):
     preferred_language: Language | None
     customer_name: str = Field(min_length=1, max_length=CUSTOMER_NAME_MAX_LENGTH, repr=False)
     customer_phone_hash: str = Field(pattern=PHONE_HASH_PATTERN, repr=False)
-    # Only the evaluator API sets it (Phase 10).
+    # Only the evaluator API sets them (Phase 10, 15): the tenant whose TMS key the
+    # case's every call uses.
     is_evaluation: bool = False
+    eval_tenant_id: uuid.UUID | None = None
 
     @field_validator("*", mode="after")
     @classmethod
@@ -50,3 +54,9 @@ class NewCase(BaseModel):
         if isinstance(value, str) and "\x00" in value:
             raise ValueError("must not contain NUL characters")
         return value
+
+    @model_validator(mode="after")
+    def _a_tenant_case_is_an_evaluation_case(self) -> "NewCase":
+        if self.eval_tenant_id is not None and not self.is_evaluation:
+            raise ValueError("a case of an evaluator tenant must be an evaluation case")
+        return self

@@ -6,9 +6,10 @@ fixes it (reschedule, address correction, prepaid conversion, return-to-origin, 
 or hand-off to a human) and updates the Transport Management System (TMS). An
 operations dashboard lets staff watch and take over.
 
-> **Status:** all phases (0–14) are done. Phase 10's evaluator endpoints are our own
-> proposal, off by default: no source defines the evaluators' contract
-> ([docs/13-evaluator-api.md](docs/13-evaluator-api.md)). See [PROGRESS.md](PROGRESS.md).
+> **Status:** phases 0–15 are done; phases 16–22 (the final completion and compliance
+> audit) are in progress. The evaluator API follows the challenge's contract exactly
+> (`POST /api/eval/conversations`, `POST /api/eval/conversations/{id}/messages`; off by
+> default, [docs/13-evaluator-api.md](docs/13-evaluator-api.md)). See [PROGRESS.md](PROGRESS.md).
 > Architecture, data model and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md). Conventions and rules:
 > [CLAUDE.md](CLAUDE.md). Deploying: [docs/12-deployment.md](docs/12-deployment.md).
 
@@ -24,7 +25,7 @@ Measured on this machine; how each is produced is in
 | Held-out set, 62 synthetic conversations written before the last rule changes, rules only | 61 / 62 |
 | Gemini on the pack | **not measured**: no Gemini key was available |
 | Safety checks in every replay above: one write at most (`safety/one_write`), no promise words (`safety/no_promise`), no phone number or address in an LLM prompt (`privacy/llm`) | passed in every conversation |
-| Backend tests / frontend unit tests / browser tests (Chrome) | 1754 passed, 4 opt-in live tests skipped / 320 passed / 9 passed (browser tests last run in Phase 14) |
+| Backend tests / frontend unit tests / browser tests (Chrome) | 1780 passed, 1 timing test failed under full-suite load (known flaky, passes alone), 4 opt-in live tests skipped (Phase 15) / 320 passed / 9 passed (browser tests last run in Phase 14) |
 
 ## Stack
 
@@ -198,8 +199,8 @@ Documented in [`.env.example`](.env.example) (root) and
 | `CHAT_LINK_TTL_DAYS` | no (`7`) | How long a customer chat link works after the conversation opens (max 30) |
 | `CHAT_MAX_MESSAGES_PER_MINUTE` | no (`8`) | Customer messages per conversation per minute; more get a 429 |
 | `PERSONAL_DATA_RETENTION_DAYS` | no (`90`) | Worker: how long after a case closes its name, remark and message text are kept. 90 is our default, not a stated requirement: set the brand's policy |
-| `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes the evaluator endpoints (Phase 10, [docs/13](docs/13-evaluator-api.md)); keep false outside an evaluation run; refused in production |
-| `EVAL_API_KEY` | when the evaluator endpoints are on | The evaluator's bearer token: 32+ random characters, used for nothing else. Also needs `TMS_API_KEY` |
+| `ENABLE_EVAL_ENDPOINTS` | no (`false`) | Exposes the evaluator API (the challenge's contract, [docs/13](docs/13-evaluator-api.md)): public routes, the evaluator's own TMS sandbox key is the credential. Keep false outside an evaluation run; refused in production; needs `TMS_API_KEY` |
+| `EVAL_MAX_MESSAGES_PER_MINUTE` / `EVAL_MAX_STARTS_PER_MINUTE` | no (`30` / `60`) | Evaluator messages per conversation, and conversation starts across all evaluators, per minute; more get a 429 |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Docker only | Postgres container bootstrap |
 | `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` / `BACKEND_HOST_PORT` | no (`5433` / `6380` / `8000`) | Docker host ports (127.0.0.1) |
 
@@ -283,9 +284,10 @@ run the worker so it pulls shipments from the sandbox feed and open one of those
 - **No SMS or WhatsApp channel** in the pilot: customers reach the chat by a signed link.
 - **No LLM measured live:** without a Gemini key the agent runs on its rules (284/300 on
   the pack). The LLM path is tested with fakes and an oracle only.
-- **Evaluator endpoints (Phase 10)** are our own proposal: no source defines the
-  challenge's contract. Off by default and refused in production; the key reaches only
-  the cases it created. Run an evaluation on its own database
+- **Evaluator API** (the challenge's contract): off by default and refused in production.
+  An answer stored after its turn ended (a confirmation `recover()` sent after a lost
+  write, a desk message) is not returned later: the contract has no read route. Evaluator
+  cases show on the desk and in the metrics: run an evaluation on its own database
   ([docs/13-evaluator-api.md](docs/13-evaluator-api.md)).
 - **Docker** is reviewed, not run: Docker is not installed on the build machine
   (a deliberate choice). Run the images once on the deploy platform before go-live.
@@ -314,6 +316,7 @@ output of every check.
 | 24–25 Dec | Phases 7–9: business rules, security, customer chat, ops desk | A security checklist per phase; automated security reviews after commits, each finding fixed with a reproduction test |
 | 25 Dec | Phases 11–14: evaluation harness, held-out set, test and security audit, deployment | Mutation checks, dependency audits, a secret scan of the whole history, browser tests |
 | 26 Dec | Phase 10: evaluator API, three rounds of security-review fixes; first push and CI | CI on GitHub; its two failures reproduced, then fixed |
+| 26 Dec | Phase 15: the challenge's evaluator contract, each evaluator's TMS key sealed and used for their cases only, test-first | 33 contract tests on real Postgres and Redis; live run with two fresh sandbox tenants; the server log scanned for the keys |
 
 The rules the assistant worked under are in [CLAUDE.md](CLAUDE.md): never invent a TMS
 endpoint, never report a result that was not observed, test first, no customer data in

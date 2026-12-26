@@ -81,6 +81,7 @@ class RedisRateLimiter:
         if not 1 <= low_priority_limit <= limit:
             raise ValueError("need 1 <= low_priority_limit <= limit")
         self._redis = redis
+        self.bucket = bucket  # a hash of the key, never the key itself
         self._requests_key, self._pause_key = self.redis_keys(bucket)
         self._allowed = {Priority.HIGH: limit, Priority.LOW: low_priority_limit}
         self._window_ms = round(window_seconds * MS_PER_SECOND)

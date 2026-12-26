@@ -50,7 +50,7 @@ class ChatRateLimitedError(Exception):
 @dataclass(frozen=True)
 class OpenChat:
     """A conversation the caller may write to: open() makes one after checking the
-    chat link; EvaluatorService after the route checked EVAL_API_KEY."""
+    chat link; EvaluatorService after finding an evaluator tenant's conversation."""
 
     conversation_id: uuid.UUID
 
@@ -112,8 +112,8 @@ class CustomerChatService:
             ],
         )
 
-    async def send(self, chat: OpenChat, text: str) -> None:
-        """Store the customer's message (already validated by ChatMessageIn)."""
+    async def send(self, chat: OpenChat, text: str) -> int:
+        """Store the customer's message (already validated by ChatMessageIn); its id."""
         retry_after = await self._rate_limit.reserve(chat.conversation_id)
         if retry_after is not None:
             raise ChatRateLimitedError(retry_after)
@@ -126,9 +126,10 @@ class CustomerChatService:
                 .where(Conversation.id == chat.conversation_id)
                 .with_for_update(key_share=True)
             )
-            await ConversationRepository(session).add_message(
+            message = await ConversationRepository(session).add_message(
                 chat.conversation_id, sender=MessageSender.CUSTOMER, body=text
             )
+            return message.id
 
 
 async def answer_in_background(

@@ -1,65 +1,42 @@
-"""What the evaluator endpoints read and send (Phase 10, docs/13-evaluator-api.md).
-
-Our own proposal: no source defines the challenge's evaluator contract. A test NDR
-comes in exactly as the TMS feed sends one (TmsNdr). A case reads back as the
-customer and the ops head would see it: never the phone hash, the draft (it may
-hold an address being confirmed), a desk note or a TMS payload.
+"""The evaluator API's bodies (Phase 15, docs/13-evaluator-api.md): the challenge's contract,
+field for field. Unknown fields are ignored, not refused: an evaluator's harness may send
+more than the contract names, and the contract is what we answer to.
 """
 
 import uuid
-from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from app.models.enums import (
-    CaseOutcome,
-    CaseStatus,
-    ConversationHandler,
-    ConversationStage,
-    Language,
-    MessageSender,
-    TmsActionStatus,
-    TmsActionType,
-)
 from app.schemas.chat import ChatMessageIn
+
+# The AWB goes into a TMS URL: the TMS client allows only these (OBS: alphanumeric).
+AWB_PATTERN = r"^[A-Za-z0-9]{1,64}$"
+# Room for any bearer token we have seen (OBS: sandbox keys are short), never a paste.
+MAX_TMS_API_KEY_CHARS = 512
+
+
+class EvalStartIn(BaseModel):
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    awb: str = Field(pattern=AWB_PATTERN)
+    # The evaluator's own TMS sandbox key: stored sealed, never echoed or logged.
+    tms_api_key: SecretStr = Field(min_length=1, max_length=MAX_TMS_API_KEY_CHARS)
 
 
 class EvalMessageIn(ChatMessageIn):
     """The customer's next message: the same rules as the customer chat."""
 
-
-class EvalMessageOut(BaseModel):
-    id: int  # its place in the conversation
-    sender: MessageSender  # customer, bot or desk
-    body: str = Field(repr=False)
-    sent_at: datetime
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
 
 
-class EvalTmsWriteOut(BaseModel):
-    """One write to the TMS. What was written is on the shipment itself."""
-
-    action_type: TmsActionType
-    status: TmsActionStatus
-    attempts: int
-    last_error_code: str | None  # the TMS's error code, e.g. NOT_FOUND
-    created_at: datetime
-    completed_at: datetime | None
+class EvalAgentMessage(BaseModel):
+    text: str = Field(repr=False)
 
 
-class EvalCaseOut(BaseModel):
-    case_id: uuid.UUID
-    ndr_id: str
-    awb: str
-    case_status: CaseStatus
-    outcome: CaseOutcome | None
-    customer_opted_out: bool
-    # None while the customer has not been contacted (on the opt-out list: never).
-    conversation_id: uuid.UUID | None
-    language: Language | None
-    handler: ConversationHandler | None
-    stage: ConversationStage | None
-    # Customer messages not handled yet: read the case again until this is 0.
-    pending_customer_messages: int
-    llm_calls: int
-    messages: list[EvalMessageOut]
-    tms_writes: list[EvalTmsWriteOut]
+class EvalStartOut(BaseModel):
+    conversation_id: uuid.UUID
+    messages: list[EvalAgentMessage]
+
+
+class EvalRepliesOut(BaseModel):
+    messages: list[EvalAgentMessage]

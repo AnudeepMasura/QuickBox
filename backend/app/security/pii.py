@@ -9,6 +9,7 @@ unkeyed hash table can be reversed by brute force in minutes.
 import hashlib
 import hmac
 import re
+import uuid
 
 from pydantic import SecretStr
 
@@ -20,10 +21,7 @@ _ASCII_DIGITS = re.compile(r"[0-9]+")
 
 # Deliberately generic: callers may log this, and it must never contain the number.
 _INVALID_PHONE = "phone number must be a 10-digit Indian number"
-# Phase 10: evaluator cases hash their phones apart from the feed's, so an evaluator's
-# STOP never lands on a real customer's opt-out entry, and a real customer's entry never
-# answers for an evaluator (docs/13-evaluator-api.md).
-EVALUATION_PHONE_DOMAIN = b"evaluation:"
+_EVALUATION_DOMAIN_PREFIX = b"evaluation:"
 
 
 def normalize_phone(raw: str) -> str:
@@ -55,3 +53,14 @@ def hash_phone(raw: str, key: SecretStr, *, domain: bytes = b"") -> str:
     return hmac.new(
         key.get_secret_value().encode(), domain + normalized.encode(), hashlib.sha256
     ).hexdigest()
+
+
+def evaluation_phone_domain(tenant_id: uuid.UUID) -> bytes:
+    """The hash domain of one evaluator tenant's customers (docs/13-evaluator-api.md).
+
+    Apart from the feed's (an evaluator's STOP never lands on a real customer's opt-out
+    entry) and from every other tenant's: each sandbox tenant has a copy of the same seed
+    customers, so one evaluator's STOP must not silence them for another. Fixed length
+    (32 hex digits), so no two tenants' inputs can run into each other.
+    """
+    return _EVALUATION_DOMAIN_PREFIX + tenant_id.hex.encode() + b":"

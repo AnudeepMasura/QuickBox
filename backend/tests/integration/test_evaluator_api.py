@@ -1,47 +1,57 @@
-"""The evaluator endpoints (Phase 10, docs/13-evaluator-api.md): a test NDR goes through
-the real ingestion, outreach, chat storage and ConversationService, and comes back as
-what a customer and the ops head would see.
+"""The evaluator API (Phase 15, docs/13-evaluator-api.md): the challenge's exact contract.
 
-End to end over HTTP against the real database and Redis, with the scripted fake TMS
-and fake LLM behind the real ConversationService. The app's own dependencies build the
-services from app.state, set here as the lifespan would.
+    POST /api/eval/conversations                 {"awb", "tms_api_key"}
+         -> {"conversation_id", "messages": [{"text"}]}
+    POST /api/eval/conversations/{id}/messages   {"text"}
+         -> {"messages": [{"text"}]}
+
+End to end over HTTP against the real database and Redis, the real ConversationService
+and TmsWriteService, with a fake TMS sandbox behind them that keeps one scripted fake
+TMS per tenant key (unknown key: 401, like the real one) and a fake LLM. The server's own
+feed TMS is a separate fake that must never be called. The app's own dependencies build
+the services from app.state, set here as the lifespan would.
 """
 
 import logging
-import secrets
+import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
+import anyio
 import httpx
+import httpx2
 import pytest
 from pydantic import SecretStr
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agents.understanding import UnderstandingAgent
-from app.api.deps import get_conversation_service
 from app.core.config import Settings
 from app.integrations.tms.schemas import TmsNdr
 from app.main import create_app
-from app.models import Conversation, Message, NdrCase
-from app.models.enums import MessageSender
-from app.repositories.conversations import ConversationRepository
+from app.models import Conversation, EvalTenant, Message, NdrCase, TmsAction
+from app.models.enums import (
+    CaseStatus,
+    ConversationHandler,
+    MessageSender,
+    TmsActionStatus,
+    TmsActionType,
+)
 from app.repositories.suppressions import SuppressionRepository
-from app.schemas.chat import MAX_CHAT_MESSAGE_CHARS
-from app.schemas.ops import OpsMetrics
-from app.security.pii import EVALUATION_PHONE_DOMAIN, hash_phone
+from app.security.pii import evaluation_phone_domain, hash_phone
 from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
+from app.services.evaluator import EVAL_MESSAGES_KEY_PREFIX, EVAL_STARTS_KEY_PREFIX
 from app.services.ndr_ingestion import NdrIngestionService
-from app.services.ops_metrics import LlmPrices, OpsMetricsService
 from app.services.outreach import OutreachService
 from app.services.tms_writes import TmsWriteService
 from tests import tms_payloads as fake
 from tests.llm_fakes import FakeLlm
-from tests.tms_fakes import FakeLimiter, FakeTms, Recorder, make_client, ok
+from tests.tenant_fakes import eval_tenants, new_tenant_key
+from tests.tms_fakes import FakeLimiter, FakeTms, Recorder, err, make_client, ok
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -49,33 +59,32 @@ Sessions = async_sessionmaker[AsyncSession]
 
 # Wednesday 23 December 2026, 10:00 IST: what the bot thinks "now" is.
 NOW = datetime(2026, 12, 23, 4, 30, tzinfo=UTC)
-EVAL_KEY = "synthetic-eval-key-for-tests-0123456789"  # made up
 OPS_CONTACT = "the Test ops desk"
-SHIPMENT = f"/v1/shipments/{fake.SYNTHETIC_AWB}"
-OPENER_START = "Hi "
-CASE_FIELDS = {
-    "case_id",
-    "ndr_id",
-    "awb",
-    "case_status",
-    "outcome",
-    "customer_opted_out",
-    "conversation_id",
-    "language",
-    "handler",
-    "stage",
-    "pending_customer_messages",
-    "llm_calls",
-    "messages",
-    "tms_writes",
-}
+START = "/api/eval/conversations"
+AWB = fake.SYNTHETIC_AWB
+SHIPMENT = f"/v1/shipments/{AWB}"
+FIND_NDR = "GET /v1/ndr"
+DEVANAGARI = re.compile(r"[\u0900-\u097F]")
+TAMIL = re.compile(r"[\u0B80-\u0BFF]")
 
 
-class BrokenAnswers(ConversationService):
-    """Answers nothing: the stored message waits for recover()."""
+class SandboxTms:
+    """The TMS sandbox: each key has its own tenant (own fake TMS); others get a 401."""
 
-    async def drain(self, conversation_id: uuid.UUID) -> bool:
-        raise RuntimeError("database went away")
+    def __init__(self) -> None:
+        self.tenants: dict[str, FakeTms] = {}
+
+    def tenant(self) -> tuple[SecretStr, FakeTms]:
+        key = new_tenant_key()
+        tms = FakeTms()
+        self.tenants[f"Bearer {key.get_secret_value()}"] = tms
+        return key, tms
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        tms = self.tenants.get(request.headers.get("Authorization", ""))
+        if tms is None:
+            return err(401, "UNAUTHORIZED")
+        return tms(request)
 
 
 class Evaluator:
@@ -83,100 +92,124 @@ class Evaluator:
         self, sessions: Sessions, engine: AsyncEngine, redis: Redis, settings: Settings
     ) -> None:
         self.sessions = sessions
+        self.engine = engine
         self.redis = redis
         self.settings = settings.model_copy(
             update={
                 "enable_eval_endpoints": True,
-                "eval_api_key": SecretStr(EVAL_KEY),
-                "tms_api_key": SecretStr("synthetic-tms-key"),
+                "tms_api_key": SecretStr("synthetic-feed-key"),
+                "eval_max_starts_per_minute": 1000,
             }
         )
-        self.engine = engine
-        self.tms = FakeTms()
+        self.feed_tms = FakeTms()  # the server's own key: an evaluator must never reach it
+        self.sandbox = SandboxTms()
         self.llm = FakeLlm()  # no answers: every message here is settled by the rules
+        self.tenants = eval_tenants(
+            sessions,
+            redis,
+            self.settings,
+            httpx2.MockTransport(self.sandbox),
+            secret=self.settings.secret_key,
+        )
         self.app = create_app(self.settings)
+        self.conversations = self.conversation_service()
         # What the lifespan sets (httpx's ASGI transport does not run it).
         self.app.state.db_sessions = sessions
         self.app.state.db_lock_engine = engine
         self.app.state.redis = redis
-        self.app.state.conversations = self.conversation_service()
+        self.app.state.eval_tenants = self.tenants
+        self.app.state.conversations = self.conversations
+        # No Authorization header: the contract has no token of its own.
         self.http = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app),
-            base_url="http://test",
-            headers={"Authorization": f"Bearer {EVAL_KEY}"},
+            transport=httpx.ASGITransport(app=self.app), base_url="http://test"
         )
-        self.conversation_ids: list[uuid.UUID] = []
+        self.conversation_ids: list[str] = []
 
-    def conversation_service(
-        self, kind: type[ConversationService] = ConversationService
-    ) -> ConversationService:
-        client = make_client(self.tms, FakeLimiter(), Recorder(), max_attempts=1)
-        return kind(
+    def conversation_service(self) -> ConversationService:
+        feed = make_client(self.feed_tms, FakeLimiter(), Recorder(), max_attempts=1)
+        return ConversationService(
             self.sessions,
             agent=UnderstandingAgent(self.llm),
-            tms=client,
+            tms=feed,
             writes=TmsWriteService(
-                self.sessions, client, lock_engine=self.engine, clock=lambda: NOW
+                self.sessions,
+                feed,
+                lock_engine=self.engine,
+                clock=lambda: NOW,
+                tenants=self.tenants,
             ),
             lock_engine=self.engine,
             ops_contact=OPS_CONTACT,
             llm_call_limit=2,
             clock=lambda: NOW,
+            tenants=self.tenants,
         )
 
-    async def submit(self, **ndr: Any) -> httpx.Response:
-        response = await self.http.post("/api/v1/eval/ndr-events", json=fake.ndr(**ndr))
-        if response.status_code in (200, 201) and response.json()["conversation_id"]:
-            self.conversation_ids.append(uuid.UUID(response.json()["conversation_id"]))
+    def tenant(self, *, awb: str = AWB, **ndr: Any) -> tuple[SecretStr, FakeTms]:
+        """A new sandbox tenant whose TMS will answer one `?awb=` lookup with this NDR."""
+        key, tms = self.sandbox.tenant()
+        tms.script.append(ok(fake.ndr_page([fake.ndr(awb=awb, **ndr)])))
+        return key, tms
+
+    async def start(self, key: SecretStr, awb: str = AWB) -> httpx.Response:
+        response = await self.http.post(
+            START, json={"awb": awb, "tms_api_key": key.get_secret_value()}
+        )
+        if response.status_code == 200:
+            self.conversation_ids.append(response.json()["conversation_id"])
         return response
 
-    async def started(self, **ndr: Any) -> str:
-        response = await self.submit(**ndr)
-        assert response.status_code == 201
-        return str(response.json()["case_id"])
+    async def started(self, key: SecretStr, awb: str = AWB) -> str:
+        response = await self.start(key, awb)
+        assert response.status_code == 200, response.text
+        return str(response.json()["conversation_id"])
 
-    async def say(self, case_id: str, text: str) -> httpx.Response:
-        return await self.http.post(f"/api/v1/eval/cases/{case_id}/messages", json={"text": text})
+    async def say(self, conversation_id: str, text_: str) -> httpx.Response:
+        return await self.http.post(f"{START}/{conversation_id}/messages", json={"text": text_})
 
-    async def read(self, case_id: str) -> httpx.Response:
-        return await self.http.get(f"/api/v1/eval/cases/{case_id}")
+    async def replies(self, conversation_id: str, text_: str) -> list[str]:
+        response = await self.say(conversation_id, text_)
+        assert response.status_code == 200, response.text
+        return [m["text"] for m in response.json()["messages"]]
 
-    async def suppress(self, phone: str, *, domain: bytes = EVALUATION_PHONE_DOMAIN) -> None:
-        """An opt-out entry: by default an evaluation customer's, else a real customer's."""
-        key = self.settings.pii_hash_key
-        async with self.sessions.begin() as session:
-            await SuppressionRepository(session).add(hash_phone(phone, key, domain=domain))
-
-    async def from_the_feed(self, **ndr: Any) -> uuid.UUID:
-        """A case the TMS feed brought in, contacted by outreach: not the evaluator's."""
-        values = fake.ndr(**ndr)
-        ingestion = NdrIngestionService(self.sessions, pii_hash_key=self.settings.pii_hash_key)
-        await ingestion.ingest([TmsNdr.model_validate(values)])
-        async with self.sessions() as session:
-            query = select(NdrCase.id).where(NdrCase.tms_ndr_id == values["ndr_id"])
-            case_id = (await session.scalars(query)).one()
-        await OutreachService(self.sessions).open_for([case_id])
-        return case_id
-
-    async def case_row(self, case_id: uuid.UUID | str) -> NdrCase:
-        async with self.sessions() as session:
-            found = await session.get(NdrCase, uuid.UUID(str(case_id)), populate_existing=True)
-            assert found is not None
-            return found
-
-    async def message_count(self, case_id: uuid.UUID) -> int:
+    async def case_of(self, conversation_id: str) -> NdrCase:
         async with self.sessions() as session:
             query = (
-                select(Message.id)
-                .join(Conversation, Conversation.id == Message.conversation_id)
-                .where(Conversation.case_id == case_id)
+                select(NdrCase)
+                .join(Conversation, Conversation.case_id == NdrCase.id)
+                .where(Conversation.id == uuid.UUID(conversation_id))
+                .execution_options(populate_existing=True)
             )
-            return len((await session.scalars(query)).all())
-
-    async def conversation_of(self, case_id: str) -> uuid.UUID:
-        async with self.sessions() as session:
-            query = select(Conversation.id).where(Conversation.case_id == uuid.UUID(case_id))
             return (await session.scalars(query)).one()
+
+    async def actions_of(self, conversation_id: str) -> list[TmsAction]:
+        case = await self.case_of(conversation_id)
+        async with self.sessions() as session:
+            query = select(TmsAction).where(TmsAction.case_id == case.id)
+            return list((await session.scalars(query)).all())
+
+    async def bot_messages(self, conversation_id: str) -> list[str]:
+        async with self.sessions() as session:
+            query = (
+                select(Message.body)
+                .where(
+                    Message.conversation_id == uuid.UUID(conversation_id),
+                    Message.sender == MessageSender.BOT,
+                )
+                .order_by(Message.id)
+            )
+            return list((await session.scalars(query)).all())
+
+    async def count(self, model: type[Any]) -> int:
+        async with self.sessions() as session:
+            return int(await session.scalar(select(func.count()).select_from(model)) or 0)
+
+
+async def _close(e: Evaluator, redis: Redis) -> None:
+    for conversation_id in e.conversation_ids:
+        key = ChatRateLimit.key_for(uuid.UUID(conversation_id), prefix=EVAL_MESSAGES_KEY_PREFIX)
+        await redis.delete(key)
+    await e.http.aclose()
 
 
 @pytest.fixture
@@ -185,405 +218,540 @@ async def evaluator(
 ) -> AsyncIterator[Evaluator]:
     e = Evaluator(db_sessions, db_engine, redis, live_settings)
     yield e
-    for conversation_id in e.conversation_ids:
-        await redis.delete(ChatRateLimit.key_for(conversation_id))
-    await e.http.aclose()
+    await _close(e, redis)
+
+
+@pytest.fixture
+async def concurrent_evaluator(
+    db_engine: AsyncEngine, redis: Redis, live_settings: Settings
+) -> AsyncIterator[Evaluator]:
+    """Real connections and committed rows: db_sessions shares one connection, which two
+    requests at once cannot use. Everything it stored is deleted afterwards."""
+    e = Evaluator(
+        async_sessionmaker(db_engine, expire_on_commit=False), db_engine, redis, live_settings
+    )
+    try:
+        yield e
+    finally:
+        await _close(e, redis)
+        cases = select(NdrCase.id).where(NdrCase.eval_tenant_id.is_not(None))
+        conversations = select(Conversation.id).where(Conversation.case_id.in_(cases))
+        async with e.sessions.begin() as session:
+            await session.execute(delete(TmsAction).where(TmsAction.case_id.in_(cases)))
+            await session.execute(delete(Message).where(Message.conversation_id.in_(conversations)))
+            await session.execute(delete(Conversation).where(Conversation.case_id.in_(cases)))
+            await session.execute(delete(NdrCase).where(NdrCase.eval_tenant_id.is_not(None)))
+            await session.execute(delete(EvalTenant))
 
 
 def error_code(response: httpx.Response) -> str:
     return str(response.json()["error"]["code"])
 
 
-def thread(body: dict[str, Any]) -> list[tuple[str, str]]:
-    return [(m["sender"], m["body"]) for m in body["messages"]]
+def posts(tms: FakeTms) -> list[str]:
+    return [call for call in tms.calls() if call.startswith("POST")]
 
 
-# ---------- submitting an NDR ----------
+# ---------- the exact contract ----------
 
 
-async def test_a_new_ndr_becomes_a_case_with_the_opener(evaluator: Evaluator) -> None:
-    response = await evaluator.submit()
+async def test_a_conversation_starts_with_its_id_and_the_opener(evaluator: Evaluator) -> None:
+    key, tms = evaluator.tenant()
 
-    assert response.status_code == 201
+    response = await evaluator.start(key)
+
+    assert response.status_code == 200
     body = response.json()
-    assert set(body) == CASE_FIELDS
-    assert (body["ndr_id"], body["awb"]) == (fake.SYNTHETIC_NDR_ID, fake.SYNTHETIC_AWB)
-    assert (body["case_status"], body["outcome"]) == ("in_progress", None)
-    assert (body["handler"], body["stage"], body["language"]) == ("bot", "open", "en")
-    assert body["pending_customer_messages"] == 0
-    ((sender, opener),) = thread(body)
-    assert sender == "bot" and opener.startswith(OPENER_START)
-    assert set(body["messages"][0]) == {"id", "sender", "body", "sent_at"}
-    assert body["tms_writes"] == []
-    assert evaluator.tms.calls() == []  # opening a conversation needs no TMS call
+    assert set(body) == {"conversation_id", "messages"}
+    uuid.UUID(body["conversation_id"])  # an opaque id we made, never the AWB
+    assert [set(m) for m in body["messages"]] == [{"text"}]
+    assert body["messages"][0]["text"].startswith("Hi ")
+    # The NDR was read from the evaluator's own tenant, with their key.
+    [lookup] = tms.requests
+    assert (lookup.method, lookup.url.path, dict(lookup.url.params)) == (
+        "GET",
+        "/v1/ndr",
+        {"awb": AWB},
+    )
+    assert lookup.headers["Authorization"] == f"Bearer {key.get_secret_value()}"
+    assert evaluator.feed_tms.requests == []
 
 
-async def test_the_same_ndr_again_returns_the_same_case_without_a_second_opener(
+async def test_a_reply_returns_only_the_agents_answer(evaluator: Evaluator) -> None:
+    key, _ = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+
+    response = await evaluator.say(conversation_id, "Please deliver tomorrow morning")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"messages"}
+    [answer] = body["messages"]
+    assert set(answer) == {"text"}
+    assert "Thursday 24 December" in answer["text"]  # the read-back, nothing older
+    assert "Hi " not in answer["text"]
+
+
+async def test_a_reschedule_is_written_before_the_confirmation_is_returned(
     evaluator: Evaluator,
 ) -> None:
-    first = (await evaluator.submit()).json()
+    key, tms = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+    await evaluator.replies(conversation_id, "Please deliver tomorrow morning")
+    tms.script.extend([ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "morning"))])
 
-    again = await evaluator.submit()
+    [confirmation] = await evaluator.replies(conversation_id, "yes")
 
-    assert again.status_code == 200
-    assert again.json()["case_id"] == first["case_id"]
-    assert len(again.json()["messages"]) == 1
+    # By the time the confirmation came back, the TMS had the booking: no later step.
+    assert tms.calls()[-2:] == [f"GET {SHIPMENT}", f"POST {SHIPMENT}/reattempt"]
+    assert tms.requests[-1].headers["Authorization"] == f"Bearer {key.get_secret_value()}"
+    assert "24 December" in confirmation
+    [action] = await evaluator.actions_of(conversation_id)
+    assert (action.action_type, action.status) == (
+        TmsActionType.REATTEMPT,
+        TmsActionStatus.SUCCEEDED,
+    )
+    assert evaluator.feed_tms.requests == []
 
 
-async def test_a_customer_on_the_opt_out_list_is_never_contacted(evaluator: Evaluator) -> None:
-    await evaluator.suppress(fake.SYNTHETIC_PHONE)
+async def test_the_routes_take_no_token_of_their_own(evaluator: Evaluator) -> None:
+    # Anyone holding a sandbox key may start; the key itself is the credential.
+    key, _ = evaluator.tenant()
 
-    response = await evaluator.submit()
+    response = await evaluator.http.post(
+        START,
+        json={"awb": AWB, "tms_api_key": key.get_secret_value()},
+        headers={"Authorization": "Bearer something-else"},
+    )
 
-    assert response.status_code == 201
-    body = response.json()
-    assert (body["case_status"], body["outcome"]) == ("closed", "suppressed")
-    assert body["customer_opted_out"] is True
-    assert (body["conversation_id"], body["messages"]) == (None, [])
+    assert response.status_code == 200
+
+
+async def test_extra_fields_in_a_request_are_ignored(evaluator: Evaluator) -> None:
+    key, _ = evaluator.tenant()
+    response = await evaluator.http.post(
+        START, json={"awb": AWB, "tms_api_key": key.get_secret_value(), "ndr": {"x": 1}}
+    )
+    conversation_id = response.json()["conversation_id"]
+    evaluator.conversation_ids.append(conversation_id)
+
+    reply = await evaluator.http.post(
+        f"{START}/{conversation_id}/messages", json={"text": "STOP", "sender": "customer"}
+    )
+
+    assert (response.status_code, reply.status_code) == (200, 200)
+
+
+# ---------- tenants ----------
+
+
+async def test_two_evaluators_at_once_each_use_only_their_own_tenant(
+    concurrent_evaluator: Evaluator,
+) -> None:
+    evaluator = concurrent_evaluator
+    # The same AWB in two tenants: each sandbox has its own shipment behind it.
+    first_key, first_tms = evaluator.tenant()
+    second_key, second_tms = evaluator.tenant()
+    for tms in (first_tms, second_tms):
+        tms.script.extend([ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "morning"))])
+    results: dict[str, list[str]] = {}
+
+    async def run(name: str, key: SecretStr) -> None:
+        conversation_id = await evaluator.started(key)
+        await evaluator.replies(conversation_id, "Please deliver tomorrow morning")
+        results[name] = await evaluator.replies(conversation_id, "yes")
+        results[f"{name}-id"] = [conversation_id]
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run, "first", first_key)
+        tasks.start_soon(run, "second", second_key)
+
+    assert results["first-id"] != results["second-id"]
+    assert all("24 December" in results[name][0] for name in ("first", "second"))
+    for key, tms in ((first_key, first_tms), (second_key, second_tms)):
+        assert {r.headers["Authorization"] for r in tms.requests} == {
+            f"Bearer {key.get_secret_value()}"
+        }
+        assert posts(tms) == [f"POST {SHIPMENT}/reattempt"]
+    assert evaluator.feed_tms.requests == []
+
+
+async def test_one_evaluators_stop_does_not_silence_the_same_customer_for_another(
+    evaluator: Evaluator,
+) -> None:
+    # Every tenant gets a copy of the same seed customers (same phones).
+    first_key, first_tms = evaluator.tenant()
+    first = await evaluator.started(first_key)
+    first_tms.script.append(ok(fake.shipment_state(opted_out=True)))
+    await evaluator.replies(first, "STOP")
+
+    second_key, _ = evaluator.tenant()
+    response = await evaluator.start(second_key)
+
+    assert response.status_code == 200
+    assert len(response.json()["messages"]) == 1  # contacted
+
+
+async def test_a_conversation_is_reached_by_its_id_only(evaluator: Evaluator) -> None:
+    # A feed customer's conversation, a made-up id and a malformed one look the same.
+    ingestion = NdrIngestionService(
+        evaluator.sessions, pii_hash_key=evaluator.settings.pii_hash_key
+    )
+    await ingestion.ingest(
+        [TmsNdr.model_validate(fake.ndr(awb="TSTFEED00001", ndr_id="TSNFEED0001"))]
+    )
+    await OutreachService(evaluator.sessions).open_conversations()
+    async with evaluator.sessions() as session:
+        feed_conversation = (
+            await session.scalars(
+                select(Conversation.id)
+                .join(NdrCase, NdrCase.id == Conversation.case_id)
+                .where(NdrCase.awb == "TSTFEED00001")
+            )
+        ).one()
+
+    for conversation_id in (str(feed_conversation), str(uuid.uuid4()), "not-a-uuid", AWB):
+        response = await evaluator.say(conversation_id, "yes")
+        assert (response.status_code, error_code(response)) == (404, "conversation_not_found")
+    assert evaluator.feed_tms.requests == []
+
+
+# ---------- lost answers and retries ----------
+
+
+async def test_a_write_whose_answer_was_lost_is_retried_with_the_same_key(
+    evaluator: Evaluator,
+) -> None:
+    key, tms = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+    await evaluator.replies(conversation_id, "Please deliver tomorrow morning")
+    # The booking lands, but its answer is lost (500); the retry replays it.
+    tms.script.extend([ok(fake.shipment()), err(500), ok(fake.scheduled("2026-12-24", "morning"))])
+
+    [confirmation] = await evaluator.replies(conversation_id, "yes")
+
+    assert "24 December" in confirmation
+    sent = [r for r in tms.requests if r.method == "POST"]
+    assert len(sent) == 2
+    assert len({r.headers["Idempotency-Key"] for r in sent}) == 1  # one booking, replayed
+
+
+async def test_a_write_left_pending_is_finished_once_never_booked_twice(
+    evaluator: Evaluator,
+) -> None:
+    key, tms = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+    await evaluator.replies(conversation_id, "Please deliver tomorrow morning")
+    # Every answer lost: the write stays pending, and no success is claimed.
+    tms.script.extend([ok(fake.shipment()), err(500), err(500), err(500)])
+    answer = await evaluator.replies(conversation_id, "yes")
+    assert not any("booked" in text_.lower() for text_ in answer)
+    [pending] = await evaluator.actions_of(conversation_id)
+    assert pending.status is TmsActionStatus.PENDING
+
+    # The worker's recovery finds our booking landed; the same key replays it.
+    tms.script.extend(
+        [
+            ok(
+                fake.shipment(
+                    status="REATTEMPT_SCHEDULED",
+                    next_attempt={"date": "2026-12-24", "slot": "morning"},
+                )
+            ),
+            ok(fake.scheduled("2026-12-24", "morning")),
+        ]
+    )
+    await evaluator.conversations.recover()
+    # The evaluator says "yes" again: nothing is waiting for a yes, so nothing is written.
+    await evaluator.replies(conversation_id, "yes")
+
+    sent = [r for r in tms.requests if r.method == "POST"]
+    assert len({r.headers["Idempotency-Key"] for r in sent}) == 1
+    [done] = await evaluator.actions_of(conversation_id)
+    assert done.status is TmsActionStatus.SUCCEEDED
+
+
+async def test_a_retried_start_returns_the_same_conversation(evaluator: Evaluator) -> None:
+    key, tms = evaluator.tenant()
+    first = (await evaluator.start(key)).json()
+    tms.script.append(ok(fake.ndr_page([fake.ndr()])))
+
+    again = (await evaluator.start(key)).json()
+
+    assert again == first  # same id, same opener
+    assert len(await evaluator.bot_messages(first["conversation_id"])) == 1
+
+
+async def test_a_shipment_whose_conversation_ended_can_be_started_again(
+    evaluator: Evaluator,
+) -> None:
+    key, tms = evaluator.tenant()
+    first = await evaluator.started(key)
+    await evaluator.replies(first, "Please deliver tomorrow morning")
+    tms.script.extend([ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "morning"))])
+    await evaluator.replies(first, "yes")
+    assert (await evaluator.case_of(first)).status is CaseStatus.CLOSED
+    tms.script.append(ok(fake.ndr_page([fake.ndr()])))
+
+    second = await evaluator.started(key)
+
+    assert second != first
+
+
+# ---------- languages ----------
+
+
+@pytest.mark.parametrize(
+    ("preferred", "request_text", "yes", "script"),
+    [
+        ("en", "Please deliver tomorrow morning", "yes", "latin"),
+        ("hi", "कल शाम को भेज दीजिए।", "हाँ, सही है", "devanagari"),
+        ("hi", "kal subah bhej dena", "haan sahi hai", "latin"),  # Hinglish
+        ("ta", "நாளை காலை வாருங்கள்.", "ஆம், சரி", "tamil"),
+    ],
+    ids=["english", "hindi", "hinglish", "tamil"],
+)
+async def test_every_language_reschedules_end_to_end(
+    evaluator: Evaluator, preferred: str, request_text: str, yes: str, script: str
+) -> None:
+    key, tms = evaluator.tenant(
+        customer={
+            "name": "Test Name",
+            "phone": fake.SYNTHETIC_PHONE,
+            "preferred_language": preferred,
+        }
+    )
+    conversation_id = await evaluator.started(key)
+
+    [read_back] = await evaluator.replies(conversation_id, request_text)
+    tms.script.extend([ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "morning"))])
+    [confirmation] = await evaluator.replies(conversation_id, yes)
+
+    for answer in (read_back, confirmation):
+        if script == "devanagari":
+            assert DEVANAGARI.search(answer)
+        elif script == "tamil":
+            assert TAMIL.search(answer)
+        else:
+            assert not DEVANAGARI.search(answer) and not TAMIL.search(answer)
+    assert posts(tms) == [f"POST {SHIPMENT}/reattempt"]
+
+
+# ---------- STOP, opt-out, the desk ----------
+
+
+async def test_stop_opts_out_in_the_tenant_and_ends_the_conversation(
+    evaluator: Evaluator,
+) -> None:
+    key, tms = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+    tms.script.append(ok(fake.shipment_state(opted_out=True)))
+
+    stop_answer = await evaluator.replies(conversation_id, "STOP")
+    after = await evaluator.replies(conversation_id, "hello?")
+
+    assert len(stop_answer) == 1  # confirmed once
+    assert after == []  # never messaged again
+    assert posts(tms) == [f"POST {SHIPMENT}/opt-out"]
+    assert tms.requests[-1].headers["Authorization"] == f"Bearer {key.get_secret_value()}"
+
+
+async def test_a_customer_on_the_tenants_opt_out_list_is_not_contacted(
+    evaluator: Evaluator,
+) -> None:
+    key, _ = evaluator.tenant()
+    tenant_id = await evaluator.tenants.register(key)
+    phone_hash = hash_phone(
+        fake.SYNTHETIC_PHONE,
+        evaluator.settings.pii_hash_key,
+        domain=evaluation_phone_domain(tenant_id),
+    )
+    async with evaluator.sessions.begin() as session:
+        await SuppressionRepository(session).add(phone_hash)
+
+    response = await evaluator.start(key)
+
+    assert (response.status_code, error_code(response)) == (409, "customer_opted_out")
 
 
 async def test_a_real_customers_opt_out_is_neither_shown_nor_used(evaluator: Evaluator) -> None:
-    # Otherwise the key would tell whether a phone number belongs to an opted-out customer.
-    await evaluator.suppress(fake.SYNTHETIC_PHONE, domain=b"")
-
-    response = await evaluator.submit()
-
-    body = response.json()
-    assert (response.status_code, body["case_status"]) == (201, "in_progress")
-    assert body["customer_opted_out"] is False
-    assert len(body["messages"]) == 1  # contacted
-
-
-async def test_an_evaluator_stop_never_opts_out_a_real_customer(evaluator: Evaluator) -> None:
-    case_id = await evaluator.started()
-    evaluator.tms.script.append(ok(fake.shipment_state(opted_out=True)))
-    assert (await evaluator.say(case_id, "STOP")).json()["outcome"] == "opted_out"
-
-    feed = await evaluator.from_the_feed(ndr_id="TSN0A0000002", awb=fake.OTHER_AWB)  # same phone
-
-    assert (await evaluator.case_row(feed)).status.value == "in_progress"  # still contacted
-
-
-async def test_an_ndr_that_cannot_become_a_case_is_refused(evaluator: Evaluator) -> None:
-    phone = "12345"  # not a 10-digit Indian number
-
-    response = await evaluator.submit(
-        customer={"name": fake.SYNTHETIC_NAME, "phone": phone, "preferred_language": None}
-    )
-
-    assert response.status_code == 422
-    assert error_code(response) == "ndr_not_accepted"
-    assert phone not in response.text
-
-
-async def test_a_malformed_ndr_is_refused_without_quoting_it(evaluator: Evaluator) -> None:
-    response = await evaluator.http.post(
-        "/api/v1/eval/ndr-events",
-        json=fake.ndr(attempted_at="not a time"),
-    )
-
-    assert response.status_code == 422
-    assert error_code(response) == "validation_error"
-    assert fake.SYNTHETIC_PHONE not in response.text
-    assert fake.SYNTHETIC_LINE1 not in response.text
-
-
-# ---------- only the evaluator's own cases ----------
-
-
-async def test_the_evaluators_cases_are_marked_and_the_feeds_are_not(
-    evaluator: Evaluator,
-) -> None:
-    own = await evaluator.started()
-    feed = await evaluator.from_the_feed(ndr_id="TSN0A0000002", awb=fake.OTHER_AWB)
-
-    assert (await evaluator.case_row(own)).is_evaluation is True
-    assert (await evaluator.case_row(feed)).is_evaluation is False
-
-
-async def test_an_ndr_id_the_feed_brought_in_stays_the_feeds(evaluator: Evaluator) -> None:
-    feed = await evaluator.from_the_feed()
-
-    response = await evaluator.submit(awb=fake.OTHER_AWB)  # same NDR id, another AWB
-
-    assert response.status_code == 201  # a case of the evaluator's own
-    body = response.json()
-    assert body["case_id"] != str(feed)
-    assert body["ndr_id"] == fake.SYNTHETIC_NDR_ID  # shown as sent
-    assert await evaluator.message_count(feed) == 1  # the feed's opener only
-
-
-async def test_an_evaluator_ndr_id_never_blocks_the_feed(evaluator: Evaluator) -> None:
-    # Claiming an NDR id before the feed delivers it must not make the real one "known".
-    await evaluator.started(awb=fake.OTHER_AWB)
-
-    feed = await evaluator.from_the_feed()  # the same NDR id, from the TMS
-
-    case = await evaluator.case_row(feed)
-    assert (case.is_evaluation, case.status.value) == (False, "in_progress")  # contacted
-
-
-async def test_a_feed_ndr_id_that_looks_like_an_evaluators_is_refused(
-    evaluator: Evaluator,
-) -> None:
-    # The namespace prefix is ours, but the feed could in theory send such an id.
-    await evaluator.from_the_feed(ndr_id="eval:TSN0A0000009", awb=fake.OTHER_AWB)
-
-    response = await evaluator.submit(ndr_id="TSN0A0000009")
-
-    assert response.status_code == 409
-    assert error_code(response) == "ndr_not_available"
-
-
-async def test_a_shipment_with_a_case_from_the_feed_is_refused(evaluator: Evaluator) -> None:
-    await evaluator.from_the_feed()
-
-    response = await evaluator.submit(ndr_id="TSN0A0000002")  # new NDR id, same AWB
-
-    assert response.status_code == 409
-    assert error_code(response) == "ndr_not_available"
-    async with evaluator.sessions() as session:
-        stored = await session.scalar(
-            select(NdrCase.id).where(
-                NdrCase.awb == fake.SYNTHETIC_AWB, NdrCase.is_evaluation.is_(True)
-            )
-        )
-    assert stored is None  # refused before anything is stored
-
-
-async def test_a_shipment_the_feed_brings_in_later_is_no_longer_the_evaluators(
-    evaluator: Evaluator,
-) -> None:
-    # The feed may bring a case for the same AWB after the submit (or while it runs).
-    case_id = await evaluator.started()
-    await evaluator.from_the_feed(ndr_id="TSN0A0000002")  # same AWB
-
-    response = await evaluator.say(case_id, "Please come on Monday evening")
-
-    assert response.status_code == 409
-    assert error_code(response) == "ndr_not_available"
-    assert await evaluator.message_count(uuid.UUID(case_id)) == 1  # nothing stored
-    assert evaluator.tms.calls() == []
-
-
-async def test_a_yes_answered_after_the_feed_brings_the_shipment_in_writes_nothing(
-    evaluator: Evaluator,
-) -> None:
-    # The "yes" passed the AWB check, but its answer came later (here: recover() after a
-    # failed answer), when the feed had a case for the shipment. The write checks again.
-    case_id = await evaluator.started()
-    await evaluator.say(case_id, "Please come tomorrow evening")
-    working = evaluator.app.state.conversations
-    evaluator.app.state.conversations = evaluator.conversation_service(BrokenAnswers)
-    waiting = (await evaluator.say(case_id, "Yes, correct")).json()
-    assert waiting["pending_customer_messages"] == 1
-    await evaluator.from_the_feed(ndr_id="TSN0A0000002")  # same AWB
-    evaluator.tms.script.append(ok(fake.shipment()))
-
-    await working.drain(await evaluator.conversation_of(case_id))
-
-    body = (await evaluator.read(case_id)).json()
-    assert [call for call in evaluator.tms.calls() if call.startswith("POST")] == []
-    ((write),) = body["tms_writes"]
-    assert (write["status"], write["last_error_code"]) == ("failed", "GUARD_FEED_SHIPMENT")
-    assert body["outcome"] != "reattempt_booked"
-
-
-async def test_a_case_from_the_feed_cannot_be_read(evaluator: Evaluator) -> None:
-    feed = await evaluator.from_the_feed()
-
-    response = await evaluator.read(str(feed))
-
-    assert response.status_code == 404
-    assert error_code(response) == "case_not_found"
-
-
-async def test_a_case_from_the_feed_cannot_be_written_to(evaluator: Evaluator) -> None:
-    feed = await evaluator.from_the_feed()
-
-    response = await evaluator.say(str(feed), "STOP")
-
-    assert response.status_code == 404
-    assert error_code(response) == "case_not_found"
-    assert await evaluator.message_count(feed) == 1  # nothing stored
-    assert evaluator.tms.calls() == []
-
-
-# ---------- talking as the customer ----------
-
-
-async def test_a_message_is_answered_before_the_response(evaluator: Evaluator) -> None:
-    case_id = await evaluator.started()
-
-    response = await evaluator.say(case_id, "Please come tomorrow evening")
-
-    assert response.status_code == 200
-    body = response.json()
-    assert thread(body)[1] == ("customer", "Please come tomorrow evening")
-    sender, read_back = thread(body)[2]
-    assert sender == "bot" and "Thursday 24 December" in read_back
-    assert body["pending_customer_messages"] == 0
-    assert body["tms_writes"] == []  # read back first, nothing written yet
-
-
-async def test_a_confirmed_reattempt_shows_the_write_and_the_outcome(
-    evaluator: Evaluator,
-) -> None:
-    case_id = await evaluator.started()
-    await evaluator.say(case_id, "Please come tomorrow evening")
-    evaluator.tms.script += [ok(fake.shipment()), ok(fake.scheduled("2026-12-24", "evening"))]
-
-    body = (await evaluator.say(case_id, "Yes, correct")).json()
-
-    assert evaluator.tms.calls() == [f"GET {SHIPMENT}", f"POST {SHIPMENT}/reattempt"]
-    assert (body["case_status"], body["outcome"]) == ("closed", "reattempt_booked")
-    ((write),) = body["tms_writes"]
-    assert set(write) == {
-        "action_type",
-        "status",
-        "attempts",
-        "last_error_code",
-        "created_at",
-        "completed_at",
-    }
-    assert (write["action_type"], write["status"], write["attempts"]) == (
-        "reattempt",
-        "succeeded",
-        1,
-    )
-    assert thread(body)[-1][0] == "bot" and thread(body)[-1][1].startswith("Done.")
-
-
-async def test_stop_opts_the_customer_out(evaluator: Evaluator) -> None:
-    case_id = await evaluator.started()
-    evaluator.tms.script.append(ok(fake.shipment_state(opted_out=True)))
-
-    body = (await evaluator.say(case_id, "STOP")).json()
-
-    assert evaluator.tms.calls() == [f"POST {SHIPMENT}/opt-out"]
-    assert (body["case_status"], body["outcome"]) == ("closed", "opted_out")
-    assert body["customer_opted_out"] is True
-
-
-async def test_a_message_to_a_case_never_contacted_is_a_conflict(evaluator: Evaluator) -> None:
-    await evaluator.suppress(fake.SYNTHETIC_PHONE)
-    case_id = (await evaluator.submit()).json()["case_id"]
-
-    response = await evaluator.say(case_id, "hello")
-
-    assert response.status_code == 409
-    assert error_code(response) == "no_conversation"
-
-
-async def test_a_message_to_an_unknown_case_is_a_404(evaluator: Evaluator) -> None:
-    response = await evaluator.say(str(uuid.uuid4()), "hello")
-
-    assert response.status_code == 404
-    assert error_code(response) == "case_not_found"
-
-
-async def test_messages_follow_the_customer_chat_rules(evaluator: Evaluator) -> None:
-    case_id = await evaluator.started()
-
-    blank = await evaluator.say(case_id, "   ")
-    too_long = await evaluator.say(case_id, "a" * (MAX_CHAT_MESSAGE_CHARS + 1))
-
-    assert (blank.status_code, too_long.status_code) == (422, 422)
-    assert len((await evaluator.read(case_id)).json()["messages"]) == 1  # the opener only
-
-
-async def test_messages_share_the_customer_chat_rate_limit(evaluator: Evaluator) -> None:
-    case_id = await evaluator.started()
-    allowed = evaluator.settings.chat_max_messages_per_minute
-    # The rules settle it without the TMS: each one is read back again.
-    for _ in range(allowed):
-        assert (await evaluator.say(case_id, "Please come tomorrow evening")).status_code == 200
-
-    limited = await evaluator.say(case_id, "one more")
-
-    assert limited.status_code == 429
-    assert int(limited.headers["retry-after"]) > 0
-
-
-async def test_an_answer_that_fails_leaves_the_message_waiting(
-    evaluator: Evaluator, caplog: pytest.LogCaptureFixture
-) -> None:
-    case_id = await evaluator.started()
-    evaluator.app.state.conversations = evaluator.conversation_service(BrokenAnswers)
-    caplog.set_level(logging.ERROR)
-
-    response = await evaluator.say(case_id, "Please come tomorrow evening")
-
-    assert response.status_code == 200
-    assert response.json()["pending_customer_messages"] == 1  # recover() answers it later
-    assert "answering a chat message failed" in caplog.text
-    assert "tomorrow evening" not in caplog.text
-
-
-# ---------- reading ----------
-
-
-async def test_a_case_reads_back_as_it_stands(evaluator: Evaluator) -> None:
-    case_id = await evaluator.started()
-    await evaluator.say(case_id, "Please come tomorrow evening")
-
-    response = await evaluator.read(case_id)
-
-    assert response.status_code == 200
-    assert response.json()["case_id"] == case_id
-    assert [sender for sender, _ in thread(response.json())] == ["bot", "customer", "bot"]
-
-
-async def test_desk_notes_are_not_shown(evaluator: Evaluator) -> None:
-    case_id = await evaluator.started()
-    note = f"internal note {secrets.token_hex(4)}"
     async with evaluator.sessions.begin() as session:
-        await ConversationRepository(session).add_message(
-            await evaluator.conversation_of(case_id), sender=MessageSender.SYSTEM, body=note
+        await SuppressionRepository(session).add(
+            hash_phone(fake.SYNTHETIC_PHONE, evaluator.settings.pii_hash_key)
         )
+    key, _ = evaluator.tenant()
 
-    assert note not in (await evaluator.read(case_id)).text
-
-
-async def test_an_unknown_case_is_a_404(evaluator: Evaluator) -> None:
-    response = await evaluator.read(str(uuid.uuid4()))
-
-    assert response.status_code == 404
-    assert error_code(response) == "case_not_found"
-
-
-async def test_metrics_are_the_ops_heads_numbers(evaluator: Evaluator) -> None:
-    await evaluator.started()
-
-    response = await evaluator.http.get("/api/v1/eval/metrics")
+    response = await evaluator.start(key)
 
     assert response.status_code == 200
-    expected = await OpsMetricsService(
-        evaluator.sessions, prices=LlmPrices.from_settings(evaluator.settings)
-    ).snapshot()
-    assert OpsMetrics.model_validate(response.json()) == expected
 
 
-async def test_nothing_the_customer_typed_reaches_the_logs(
+async def test_once_the_desk_holds_the_conversation_the_agent_returns_nothing(
+    evaluator: Evaluator,
+) -> None:
+    key, tms = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+    async with evaluator.sessions.begin() as session:
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.id == uuid.UUID(conversation_id))
+            .values(handler=ConversationHandler.DESK)
+        )
+
+    answer = await evaluator.replies(conversation_id, "Please deliver tomorrow morning")
+
+    assert answer == []  # the person answers; nothing is written
+    assert posts(tms) == []
+
+
+# ---------- concurrency ----------
+
+
+async def test_two_messages_at_once_each_get_their_own_answer(
+    concurrent_evaluator: Evaluator,
+) -> None:
+    evaluator = concurrent_evaluator
+    key, _ = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+    answers: dict[str, list[str]] = {}
+
+    async def say(name: str, text_: str) -> None:
+        answers[name] = await evaluator.replies(conversation_id, text_)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(say, "reschedule", "Please deliver tomorrow morning")
+        tasks.start_soon(say, "question", "who is this?")
+
+    # Turns are taken one at a time: no answer is returned twice, none is lost.
+    returned = answers["reschedule"] + answers["question"]
+    stored = (await evaluator.bot_messages(conversation_id))[1:]
+    assert sorted(returned) == sorted(stored)
+
+
+# ---------- refusals ----------
+
+
+async def test_a_key_the_tms_refuses_is_401_and_nothing_is_stored(evaluator: Evaluator) -> None:
+    response = await evaluator.start(SecretStr("not-a-sandbox-key-0000000000"))
+
+    assert (response.status_code, error_code(response)) == (401, "tms_key_rejected")
+    assert (await evaluator.count(EvalTenant), await evaluator.count(NdrCase)) == (0, 0)
+
+
+async def test_a_shipment_the_tenant_does_not_have_is_404(evaluator: Evaluator) -> None:
+    key, tms = evaluator.sandbox.tenant()
+    tms.script.append(ok(fake.ndr_page([])))
+
+    response = await evaluator.start(key)
+
+    assert (response.status_code, error_code(response)) == (404, "shipment_not_found")
+    assert await evaluator.count(NdrCase) == 0
+
+
+async def test_an_ndr_that_cannot_become_a_case_is_422(evaluator: Evaluator) -> None:
+    key, _ = evaluator.tenant(
+        customer={"name": "Test Name", "phone": "12345", "preferred_language": None}
+    )
+
+    response = await evaluator.start(key)
+
+    assert (response.status_code, error_code(response)) == (422, "ndr_not_accepted")
+    assert "12345" not in response.text
+
+
+@pytest.mark.parametrize("awb", ["", "TST/../v1", "TST 1", "x" * 65])
+async def test_a_malformed_awb_never_reaches_the_tms(evaluator: Evaluator, awb: str) -> None:
+    key, tms = evaluator.sandbox.tenant()
+
+    response = await evaluator.start(key, awb)
+
+    assert response.status_code == 422
+    assert tms.requests == []
+
+
+async def test_a_tms_that_stays_down_is_503(evaluator: Evaluator) -> None:
+    key, tms = evaluator.sandbox.tenant()
+    tms.script.extend([err(500), err(500), err(500)])
+
+    response = await evaluator.start(key)
+
+    assert (response.status_code, error_code(response)) == (503, "tms_unavailable")
+
+
+async def test_messages_are_rate_limited_per_conversation(evaluator: Evaluator) -> None:
+    evaluator.app.state.settings = evaluator.settings.model_copy(
+        update={"eval_max_messages_per_minute": 2}
+    )
+    key, _ = evaluator.tenant()
+    conversation_id = await evaluator.started(key)
+
+    statuses = [(await evaluator.say(conversation_id, "hmm")).status_code for _ in range(2)]
+    third = await evaluator.say(conversation_id, "hmm")
+
+    assert statuses == [200, 200]
+    assert third.status_code == 429
+    assert int(third.headers["Retry-After"]) >= 1
+
+
+async def test_starts_are_rate_limited(evaluator: Evaluator) -> None:
+    await evaluator.redis.delete(ChatRateLimit.key_for("all", prefix=EVAL_STARTS_KEY_PREFIX))
+    evaluator.app.state.settings = evaluator.settings.model_copy(
+        update={"eval_max_starts_per_minute": 1}
+    )
+    key, _ = evaluator.tenant()
+    assert (await evaluator.start(key)).status_code == 200
+
+    response = await evaluator.start(key)
+
+    assert response.status_code == 429
+    await evaluator.redis.delete(ChatRateLimit.key_for("all", prefix=EVAL_STARTS_KEY_PREFIX))
+
+
+# ---------- secrets ----------
+
+
+async def test_the_key_never_appears_in_logs_responses_or_stored_rows(
     evaluator: Evaluator, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    typed = f"Please come tomorrow evening {secrets.token_hex(4)}"
+    key, tms = evaluator.tenant()
+    secret = key.get_secret_value()
+    bodies = []
 
-    case_id = await evaluator.started()
-    await evaluator.say(case_id, typed)
+    started = await evaluator.start(key)
+    bodies.append(started.text)
+    conversation_id = started.json()["conversation_id"]
+    tms.script.extend([err(500), err(500), err(500)])  # a failure path logs too
+    bodies.append(
+        (await evaluator.say(conversation_id, "Flat 9, Rose Villa, near City Mall, 799034")).text
+    )
+    # A malformed request echoes nothing back either.
+    bodies.append(
+        (await evaluator.http.post(START, json={"awb": "bad awb!", "tms_api_key": secret})).text
+    )
+    bodies.append(
+        (await evaluator.http.post(START, json={"awb": AWB, "tms_api_key": [secret]})).text
+    )
 
-    assert typed not in caplog.text
-    assert fake.SYNTHETIC_NAME not in caplog.text
-    assert fake.SYNTHETIC_PHONE not in caplog.text
-    assert EVAL_KEY not in caplog.text
+    assert all(secret not in body for body in bodies)
+    assert secret not in caplog.text
+    async with evaluator.sessions() as session:
+        dump = (await session.execute(text("SELECT * FROM eval_tenants"))).all()
+    assert secret not in repr(dump)
+    assert secret.encode() not in b"".join(bytes(row.key_ciphertext) for row in dump)
 
 
-async def test_without_a_conversation_service_the_evaluator_is_unavailable(
-    evaluator: Evaluator,
+# ---------- the switch ----------
+
+
+async def test_the_routes_do_not_exist_when_the_switch_is_off(
+    db_sessions: Sessions, live_settings: Settings
 ) -> None:
-    evaluator.app.dependency_overrides[get_conversation_service] = lambda: None
+    app = create_app(live_settings.model_copy(update={"enable_eval_endpoints": False}))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        start = await http.post(START, json={"awb": AWB, "tms_api_key": "x"})
+        reply = await http.post(f"{START}/{uuid.uuid4()}/messages", json={"text": "yes"})
 
-    response = await evaluator.submit()
-
-    assert response.status_code == 503
+    assert (start.status_code, reply.status_code) == (404, 404)

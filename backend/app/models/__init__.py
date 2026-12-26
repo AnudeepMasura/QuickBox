@@ -7,6 +7,7 @@ autogenerate and the model/migration consistency test both rely on that.
 from app.models.base import Base
 from app.models.case import NdrCase
 from app.models.conversation import Conversation, Message
+from app.models.eval_tenant import EvalTenant
 from app.models.ops_user import OpsSession, OpsUser
 from app.models.suppression import Suppression
 from app.models.tms_action import TmsAction
@@ -14,6 +15,7 @@ from app.models.tms_action import TmsAction
 __all__ = [
     "Base",
     "Conversation",
+    "EvalTenant",
     "Message",
     "NdrCase",
     "OpsSession",

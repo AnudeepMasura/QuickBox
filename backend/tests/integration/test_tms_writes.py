@@ -11,9 +11,11 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.core.config import Settings
 from app.core.locks import LockNamespace, advisory_lock
 from app.integrations.tms.errors import (
     TmsConfigurationError,
@@ -26,7 +28,6 @@ from app.integrations.tms.schemas import (
     OptOutRequest,
     PaymentModeRequest,
     ReattemptRequest,
-    RtoRequest,
     ShipmentState,
     Slot,
     TmsWriteRequest,
@@ -39,11 +40,9 @@ from app.repositories.tms_actions import (
     IdempotencyKeyReuseError,
     TmsActionRepository,
 )
-from app.services.ndr_ingestion import EVALUATION_NDR_PREFIX
 from app.services.tms_writes import (
     GUARD_ALREADY_SCHEDULED,
     GUARD_DATE_NOT_BOOKABLE,
-    GUARD_FEED_SHIPMENT,
     GUARD_OPTED_OUT,
     GUARD_RTO_CONFIRMED,
     PROTOCOL_ERROR,
@@ -56,6 +55,7 @@ from app.services.tms_writes import (
 )
 from tests import tms_payloads as fake
 from tests.factories import make_new_case
+from tests.tenant_fakes import FakeTenant
 from tests.tms_fakes import FakeLimiter, FakeTms, Recorder, err, make_client, ok
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -89,14 +89,15 @@ class World:
             )
             self.case_id, self.ndr_id = case.id, case.tms_ndr_id
 
-    async def use_an_evaluation_case(self, *, awb: str) -> None:
-        """Run the writes for a new evaluator case on `awb` instead of the feed case."""
+    async def use_an_evaluation_case(self, *, tenant_id: uuid.UUID | None) -> None:
+        """Run the writes for a new evaluator case (of `tenant_id`) instead of the feed case."""
         async with self.sessions.begin() as session:
             case, _ = await CaseRepository(session).add_if_new(
                 make_new_case(
-                    tms_ndr_id=f"{EVALUATION_NDR_PREFIX}{fake.SYNTHETIC_NDR_ID}",
-                    awb=awb,
+                    tms_ndr_id=f"eval:{uuid.uuid4().hex}",
+                    awb=fake.OTHER_AWB,
                     is_evaluation=True,
+                    eval_tenant_id=tenant_id,
                 )
             )
             self.case_id, self.ndr_id = case.id, case.tms_ndr_id
@@ -303,58 +304,72 @@ async def test_a_second_live_reattempt_for_the_case_is_refused_by_the_database(
 # come later (an answer in the background, recover(), a retry): this is the last check.
 
 
-@pytest.mark.parametrize(
-    "request_",
-    [
-        TOMORROW_MORNING,
-        AddressRequest(line1="Flat 1", pincode="560001"),
-        PaymentModeRequest(),
-        RtoRequest(),
-        OptOutRequest(),  # no guard read, still refused: it would opt a real customer out
-    ],
-    ids=["reattempt", "address", "prepaid", "rto", "opt-out"],
-)
-async def test_an_evaluation_case_never_writes_to_a_shipment_with_a_feed_case(
-    world: World, request_: TmsWriteRequest
+# ---------- evaluator tenants (Phase 15): a case's calls use its tenant's own key ----------
+
+
+@pytest.fixture
+async def tenant(db_sessions: Sessions, redis: Redis, live_settings: Settings) -> FakeTenant:
+    return FakeTenant(db_sessions, redis, live_settings)
+
+
+async def test_an_evaluation_case_reads_and_writes_with_its_tenants_own_key(
+    world: World, tenant: FakeTenant
 ) -> None:
-    await world.use_an_evaluation_case(awb=fake.SYNTHETIC_AWB)  # the fixture's feed case's AWB
-    world.answers(ok(open_shipment()))
-
-    outcome = await world.run(request_)
-
-    assert [call for call in world.tms.calls() if call.startswith("POST")] == []
-    assert (outcome.status, outcome.error_code) == (TmsActionStatus.FAILED, GUARD_FEED_SHIPMENT)
-    [action] = await world.actions()
-    assert (action.status, action.attempts, action.last_error_code) == (
-        TmsActionStatus.FAILED,
-        0,
-        GUARD_FEED_SHIPMENT,
+    tenant_id = await tenant.clients.register(tenant.key)
+    await world.use_an_evaluation_case(tenant_id=tenant_id)
+    service = TmsWriteService(
+        world.sessions,
+        world.client,
+        lock_engine=world.engine,
+        clock=lambda: WEDNESDAY_10_IST,
+        tenants=tenant.clients,
+    )
+    tenant.tms.script.extend(
+        [
+            ok(open_shipment(awb=fake.OTHER_AWB)),
+            ok(fake.scheduled("2026-12-24", "morning", awb=fake.OTHER_AWB)),
+        ]
     )
 
-
-async def test_the_feed_guard_does_not_tell_the_evaluator_the_shipments_state(
-    world: World,
-) -> None:
-    # The evaluator reads error codes: GUARD_OPTED_OUT would say the real customer said STOP.
-    await world.use_an_evaluation_case(awb=fake.SYNTHETIC_AWB)
-    world.answers(ok(open_shipment(opted_out=True)))
-
-    outcome = await world.run()
-
-    assert outcome.error_code == GUARD_FEED_SHIPMENT
-
-
-async def test_an_evaluation_case_writes_to_a_shipment_no_feed_case_has(world: World) -> None:
-    await world.use_an_evaluation_case(awb=fake.OTHER_AWB)
-    world.answers(
-        ok(open_shipment(awb=fake.OTHER_AWB)),
-        ok(fake.scheduled("2026-12-24", "morning", awb=fake.OTHER_AWB)),
-    )
-
-    outcome = await world.run()
+    outcome = await service.execute(world.case_id, TOMORROW_MORNING, intent_id=INTENT)
 
     assert outcome.status is TmsActionStatus.SUCCEEDED
-    assert world.tms.calls()[-1] == f"POST /v1/shipments/{fake.OTHER_AWB}/reattempt"
+    assert tenant.tms.calls() == [
+        f"GET /v1/shipments/{fake.OTHER_AWB}",
+        f"POST /v1/shipments/{fake.OTHER_AWB}/reattempt",
+    ]
+    assert {r.headers["Authorization"] for r in tenant.tms.requests} == {tenant.authorization()}
+    assert world.tms.requests == []  # never the feed's key
+
+
+async def test_without_tenant_clients_an_evaluation_case_sends_nothing(
+    world: World, tenant: FakeTenant
+) -> None:
+    # A process built without the evaluator's keys (a misconfigured worker): the write
+    # waits, untried, rather than go out with the feed's key.
+    await world.use_an_evaluation_case(tenant_id=await tenant.clients.register(tenant.key))
+
+    with pytest.raises(TmsConfigurationError):
+        await world.run()
+
+    assert (world.tms.requests, tenant.tms.requests) == ([], [])
+    [action] = await world.actions()
+    assert (action.status, action.attempts) == (TmsActionStatus.PENDING, 0)
+
+
+async def test_an_evaluation_case_without_a_tenant_never_uses_the_feeds_key(
+    world: World, tenant: FakeTenant
+) -> None:
+    # Phase 10's evaluator cases have no tenant: they never write again.
+    await world.use_an_evaluation_case(tenant_id=None)
+    service = TmsWriteService(
+        world.sessions, world.client, lock_engine=world.engine, tenants=tenant.clients
+    )
+
+    with pytest.raises(TmsConfigurationError):
+        await service.execute(world.case_id, TOMORROW_MORNING, intent_id=INTENT)
+
+    assert (world.tms.requests, tenant.tms.requests) == ([], [])
 
 
 # ---------- failures mid-flight ----------

@@ -15,6 +15,7 @@ flowchart LR
     subgraph Internet
         C[Customer browser<br/>chat link]
         D[Ops desk browser<br/>sign-in]
+        E[Evaluator<br/>own TMS sandbox key]
     end
 
     subgraph Frontend["Next.js 16 (only public part)"]
@@ -23,7 +24,7 @@ flowchart LR
     end
 
     subgraph Backend["FastAPI (private)"]
-        API["API /api/v1<br/>chat · ops · eval (off)"]
+        API["API /api/v1 chat · ops<br/>/api/eval (off by default)"]
         CS[ConversationService<br/>rules → redact → LLM → policy]
         TW[TmsWriteService<br/>outbox · guards · idempotency key]
     end
@@ -36,6 +37,7 @@ flowchart LR
 
     C --> CH --> API
     D --> DK --> API
+    E -- "evaluation deployment only" --> API
     API --> CS --> TW --> TMS
     CS -. "redacted text only" .-> LLM
     W --> TMS
@@ -48,7 +50,11 @@ flowchart LR
 
 The browser never calls the API: the chat goes through the frontend's Route Handlers and
 the desk through Server Components and Server Actions, with the session token in an
-`httpOnly` cookie. The Content-Security-Policy (`connect-src 'self'`) enforces that.
+`httpOnly` cookie. The Content-Security-Policy (`connect-src 'self'`) enforces that. The
+one exception is the evaluator API (`/api/eval/...`, the challenge's contract): on an
+evaluation deployment it must be reachable from outside. Each evaluator talks with their
+own TMS sandbox key, which every later TMS call of their conversation uses
+([docs/13-evaluator-api.md](docs/13-evaluator-api.md)).
 
 ## How a case moves
 
@@ -81,6 +87,7 @@ the desk through Server Components and Server Actions, with the session token in
 | Worker | `backend/app/workers/` | periodic jobs, each under an advisory lock |
 | Customer chat | `frontend/src/app/chat` | mobile web chat, polls for new messages |
 | Ops desk | `frontend/src/app/(desk)` | queue, take over, reply, close, the ops head's numbers |
+| Evaluator API | `backend/app/api/evaluator.py`, `services/evaluator.py`, `services/eval_tenants.py` | the challenge's contract; each evaluator's TMS key sealed and used for their cases only |
 | Evaluation | `backend/evals/` | replays the 300 pilot conversations through the real pipeline |
 
 ## Data model
@@ -93,6 +100,7 @@ erDiagram
     ndr_cases |o--o{ suppressions : "triggered"
     ops_users ||--o{ ops_sessions : "signed in"
     ops_users |o--o{ conversations : "holds (desk)"
+    eval_tenants |o--o{ ndr_cases : "evaluator's cases"
 
     ndr_cases {
         uuid id PK
@@ -102,6 +110,7 @@ erDiagram
         string status "pending|in_progress|handed_off|closed"
         string outcome "set iff closed"
         bool is_evaluation "evaluator API only"
+        uuid eval_tenant_id FK "evaluator tenant: its TMS key"
     }
     conversations {
         uuid id PK
@@ -134,6 +143,11 @@ erDiagram
         string token_hash UK "SHA-256 of the token"
         timestamptz expires_at
     }
+    eval_tenants {
+        uuid id PK
+        string key_fingerprint UK "keyed HMAC of the TMS key"
+        bytes key_ciphertext "AES-256-GCM, never the key itself"
+    }
 ```
 
 The rules that matter most are database constraints, not only Python: one case per NDR,
@@ -154,7 +168,7 @@ idempotency key. Full schema and every constraint: [`docs/05-data-model.md`](doc
 | **Web chat** | WhatsApp | No WhatsApp Business API in scope. The chat is built like one (mobile, signed links), so a channel can be swapped in behind the same services. |
 | **Polling the feed** | A webhook | The sandbox offers a feed. Ingestion is idempotent, so a webhook can be added later. |
 | **One send path** for bot messages | Sends from each feature | Every bot message checks the opt-out list and a "no promises" rule in one place, and a test fails on any other path. |
-| **Evaluator API off by default** | Always on | No contract was given; it is our proposal, refused in production and limited to its own cases. |
+| **Evaluator calls use the evaluator's own TMS key, stored sealed** | One shared key, or the key sent with every message | The contract sends the key only on start; every later read and write must use the same tenant. Sealed with AES-256-GCM, never the feed's key (fail closed). Off by default, refused in production. |
 
 What we would do next: run the LLM path live with a real key and tune it on held-out
 data; native-speaker review of the Hindi and Tamil replies; WhatsApp as a channel; per-team

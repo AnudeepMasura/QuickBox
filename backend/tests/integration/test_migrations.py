@@ -24,6 +24,7 @@ DOMAIN_TABLES = {
     "suppressions",
     "ops_users",
     "ops_sessions",
+    "eval_tenants",
 }
 ALEMBIC_VERSION_TABLE = "alembic_version"
 

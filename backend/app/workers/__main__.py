@@ -18,6 +18,7 @@ from app.core.logging import configure_logging
 from app.core.redis_client import create_redis_client
 from app.integrations.llm.factory import build_llm_client
 from app.integrations.tms.client import create_tms_client
+from app.services.eval_tenants import create_eval_tenants
 from app.workers.jobs import build_jobs
 from app.workers.runner import run_jobs
 
@@ -42,14 +43,18 @@ async def main() -> None:
     lock_engine = create_lock_engine(settings)
     redis = create_redis_client(settings)
     tms = create_tms_client(settings, redis)
+    sessions = create_session_factory(engine)
+    # Recovery may resend an evaluator case's write: with its tenant's key (Phase 15).
+    eval_tenants = create_eval_tenants(settings, redis, sessions)
     llm_http = httpx2.AsyncClient()  # GeminiClient sets its own per-call timeout
     llm = build_llm_client(settings, http=llm_http)
     jobs = build_jobs(
         settings,
-        sessions=create_session_factory(engine),
+        sessions=sessions,
         lock_engine=lock_engine,
         tms=tms,
         llm=llm,
+        tenants=eval_tenants,
     )
     stop = anyio.Event()
     logger.info(
@@ -63,6 +68,7 @@ async def main() -> None:
             tasks.cancel_scope.cancel()  # jobs done; the signal watcher may still wait
     finally:
         await llm_http.aclose()
+        await eval_tenants.aclose()
         await tms.aclose()
         await redis.aclose()
         await engine.dispose()

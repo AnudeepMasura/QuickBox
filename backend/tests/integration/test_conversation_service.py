@@ -13,10 +13,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from redis.asyncio import Redis
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agents.understanding import UnderstandingAgent
+from app.core.config import Settings
 from app.core.locks import LockNamespace, advisory_lock
 from app.integrations.llm import LlmResult
 from app.integrations.llm.base import OutputT
@@ -49,6 +51,7 @@ from app.workflows.policy import MAX_PINCODE_CHECKS, NOTE_UNCLEAR, SUBMIT_GIVE_U
 from tests import tms_payloads as fake
 from tests.factories import make_new_case
 from tests.llm_fakes import FAKE_USAGE, FakeLlm
+from tests.tenant_fakes import FakeTenant
 from tests.tms_fakes import FakeLimiter, FakeTms, Recorder, err, make_client, ok
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -906,3 +909,61 @@ async def test_a_takeover_that_skips_the_lock_still_silences_the_bot(world: Worl
 
     assert world.tms.calls() == [GET_SHIPMENT, POST_REATTEMPT]  # confirmed before it
     assert await world.bot() == [read_back]  # no "Done." from the bot to a desk chat
+
+
+# ---------- evaluator tenants (Phase 15) ----------
+
+
+async def test_an_evaluation_case_checks_pincodes_and_writes_with_its_tenants_key(
+    db_sessions: Sessions, db_engine: AsyncEngine, redis: Redis, live_settings: Settings
+) -> None:
+    tenant = FakeTenant(db_sessions, redis, live_settings, max_attempts=1)
+    world = World(db_sessions, db_engine)
+    world.writes = SlowWrites(
+        db_sessions,
+        make_client(world.tms, FakeLimiter(), Recorder(), max_attempts=1),
+        lock_engine=db_engine,
+        clock=world.clock,
+        tenants=tenant.clients,
+    )
+    world.service = ConversationService(
+        db_sessions,
+        agent=UnderstandingAgent(world.llm),
+        tms=make_client(world.tms, FakeLimiter(), Recorder(), max_attempts=1),
+        writes=world.writes,
+        lock_engine=db_engine,
+        ops_contact=OPS_CONTACT,
+        llm_call_limit=LLM_CALL_LIMIT,
+        clock=world.clock,
+        tenants=tenant.clients,
+    )
+    tenant_id = await tenant.clients.register(tenant.key)
+    await world.start(
+        tms_ndr_id=f"eval:{uuid.uuid4().hex}", is_evaluation=True, eval_tenant_id=tenant_id
+    )
+    tenant.tms.script.append(ok({"pincode": "799034", "valid": True, "serviceable": True}))
+
+    await world.say("Flat 9, Rose Villa, Kadamba Road, near City Mall, 799034")
+    tenant.tms.script.extend([ok(fake.shipment()), ok(fake.shipment_state())])
+    await world.say("Yes, correct")
+
+    assert tenant.tms.calls() == [GET_PINCODE, GET_SHIPMENT, POST_ADDRESS]
+    assert {r.headers["Authorization"] for r in tenant.tms.requests} == {tenant.authorization()}
+    assert world.tms.requests == []  # the feed's key never touched it
+    assert (await world.case()).outcome is CaseOutcome.ADDRESS_UPDATED
+
+
+async def test_an_evaluation_case_without_its_tenants_key_never_checks_a_pincode(
+    world: World,
+) -> None:
+    # No tenant clients in this process: the check counts as unavailable, never a
+    # call with the feed's key.
+    async with world.sessions.begin() as session:
+        await session.execute(
+            update(NdrCase).where(NdrCase.id == world.case_id).values(is_evaluation=True)
+        )
+
+    await world.say("Flat 9, Rose Villa, Kadamba Road, near City Mall, 799034")
+
+    assert world.tms.requests == []
+    assert "could not check the pincode" in (await world.bot())[-1]

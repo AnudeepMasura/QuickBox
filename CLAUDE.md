@@ -32,7 +32,8 @@ rescueflow-ai/
 │   ├── app/
 │   │   ├── main.py          create_app() factory (run with --factory)
 │   │   ├── api/             routers + dependencies (auth.py: current_ops_user,
-│   │   │                    require_role); api/v1/ is the versioned API
+│   │   │                    require_role); api/v1/ is the versioned API; evaluator.py
+│   │   │                    the evaluator contract (/api/eval)
 │   │   ├── core/            config, logging, errors, middleware, DB/Redis clients
 │   │   ├── schemas/         Pydantic request/response models
 │   │   ├── services/        business logic: tms_writes (TMS write executor), ndr_feed +
@@ -42,7 +43,8 @@ rescueflow-ai/
 │   │   │                    customer_chat + chat_rate_limit (the customer chat),
 │   │   │                    desk (ops desk actions), ops_metrics (the ops head's numbers),
 │   │   │                    retention (removes personal data of long-closed cases),
-│   │   │                    evaluator (the evaluator API's way in: composes the others)
+│   │   │                    evaluator (the evaluator API's way in: composes the others),
+│   │   │                    eval_tenants (evaluator TMS keys, sealed; client_for_case)
 │   │   ├── models/          SQLAlchemy models + enums (schema: docs/05-data-model.md)
 │   │   ├── repositories/    data access; never commit (caller owns the transaction)
 │   │   ├── integrations/    tms/ (client, rate limiter, schemas, keys, IST window);
@@ -53,7 +55,8 @@ rescueflow-ai/
 │   │   ├── workflows/       state, pure policy, replies (docs/07-conversation-workflows.md)
 │   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call),
 │   │   │                    promises.py (K4 check), passwords.py (argon2id),
-│   │   │                    chat_links.py (signed customer chat links)
+│   │   │                    chat_links.py (signed customer chat links),
+│   │   │                    tenant_keys.py (evaluator TMS keys: AES-256-GCM + fingerprint)
 │   │   ├── cli/             operator commands: create_ops_user, manage_ops_user, chat_link,
 │   │   │                    demo_data (synthetic demo cases; refused in staging/production)
 │   │   └── workers/         `python -m app.workers`: periodic jobs (jobs.py), runner.py
@@ -254,22 +257,25 @@ bash scripts/check-sensitive-files.sh
   score is an upper bound, never reported as the agent's. A new check starts as a failing
   case in `tests/test_eval_scoring.py`. The held-out set (`evals/heldout.py`) is frozen:
   never edit it to make a rule pass; new cases go into a new, separately measured set.
-- **Evaluator API** (`docs/13-evaluator-api.md`, our own proposal: Q1 is still open): routes
-  under `/api/v1/eval` are mounted only when `ENABLE_EVAL_ENDPOINTS` is on (`main.py`) and
-  depend on `require_eval_key` at the router level (`EVAL` in `tests/test_route_guards.py`).
-  Settings refuse the switch in production, or without `EVAL_API_KEY` (32+ chars, not
-  another secret) and `TMS_API_KEY`. **The key reaches only cases the evaluator created**
-  (`NdrCase.is_evaluation`), and they share no identifier with the feed: NDR ids are stored
-  as `EVALUATION_NDR_PREFIX` + id, phones are hashed in `EVALUATION_PHONE_DOMAIN` (their own
-  opt-out list). An AWB with a feed case is refused (409) at submit and before every
-  message, and `TmsWriteService` refuses every write of an evaluator case on such an AWB
-  right before the send (`GUARD_FEED_SHIPMENT`: answers can come later, via `recover()`);
-  any other case is a 404. A new evaluator path filters on `is_evaluation` and rechecks
-  the AWB; a new identifier it stores gets its own namespace.
-  `EvaluatorService` only composes the real services (ingestion, outreach,
-  `CustomerChatService.send`, `ConversationService.drain`): never a copy of their logic,
-  never a way past the rate limit, the opt-out list or a write rule. Answers leave out the
-  phone hash, the draft, SYSTEM notes and TMS payloads; paths carry case ids, never AWBs.
+- **Evaluator API** (`docs/13-evaluator-api.md`, the challenge's contract: keep paths, fields
+  and answer shapes exactly): `POST /api/eval/conversations` and
+  `POST /api/eval/conversations/{id}/messages` (`app/api/evaluator.py`), mounted only when
+  `ENABLE_EVAL_ENDPOINTS` is on (refused in production; needs `TMS_API_KEY`). Public by the
+  contract (`EVAL` in `tests/test_route_guards.py`): the evaluator's TMS sandbox key is the
+  credential. **Every TMS call of an evaluator case uses its tenant's key, never the feed's**:
+  the key is stored sealed (`eval_tenants`, `app/security/tenant_keys.py`), clients come from
+  `TmsTenantPool` (no key of its own), and `client_for_case` picks the client (an evaluation
+  case without a tenant key sends nothing). A new TMS call on a case goes through
+  `client_for_case`. Evaluator cases share no identifier with the feed or another tenant:
+  `tms_ndr_id` is `eval:` + a random id, phones are hashed in `evaluation_phone_domain(tenant)`;
+  one open case per tenant and AWB (DB index). A message reaches only a conversation of a
+  case with `eval_tenant_id` (anything else 404); turns of one conversation are serialised
+  by a Redis lock, so the answers are the BOT messages after the customer's message.
+  `EvaluatorService` only composes the real services (`find_ndr`, `new_case_from_ndr`,
+  outreach, `CustomerChatService.send`, `ConversationService.drain`): never a copy of their
+  logic, never a way past a rate limit, the opt-out list or a write rule. Answers carry only
+  the bot's text; paths carry conversation ids, never AWBs or keys; the key is a `SecretStr`
+  never logged, echoed or stored unsealed.
 
 **Frontend**
 - Server Components by default; `"use client"` only for interactivity.

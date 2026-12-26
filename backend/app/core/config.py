@@ -126,10 +126,15 @@ class Settings(BaseSettings):
     # (pincode checks) or the LLM.
     chat_max_messages_per_minute: int = Field(default=8, ge=1)
 
-    # Evaluator endpoints (Phase 10, docs/13-evaluator-api.md) feed test NDRs through the
-    # real pipeline and read internal state: opt-in only, behind their own key.
+    # The evaluator API (Phase 15, docs/13-evaluator-api.md): the challenge's contract.
+    # Public routes (an evaluator's own TMS sandbox key is the credential): opt-in only.
     enable_eval_endpoints: bool = False
-    eval_api_key: SecretStr | None = None
+    # Per evaluator conversation. A scripted evaluator sends turns as fast as we answer;
+    # each can cost a pincode check on their own key and an LLM call on ours.
+    eval_max_messages_per_minute: int = Field(default=30, ge=1)
+    # Across all evaluators. Each start reads the TMS and stores a case: a cap on what an
+    # anonymous caller holding a free sandbox key can make us do.
+    eval_max_starts_per_minute: int = Field(default=60, ge=1)
 
     secret_key: SecretStr
     # Keys the HMAC of customer phone numbers (opt-out list). Separate from
@@ -203,22 +208,14 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _eval_endpoints_need_their_own_key(self) -> "Settings":
+    def _eval_endpoints_stay_out_of_production(self) -> "Settings":
         if not self.enable_eval_endpoints:
             return self
         if self.app_env == "production":
-            # A key holder writes as customers and causes TMS writes: never beside real ones.
+            # Anyone with a sandbox key writes as a customer: never beside real customers.
             raise ValueError(
                 "ENABLE_EVAL_ENDPOINTS is refused in production: run evaluations on a staging "
                 "deployment with its own database"
-            )
-        key = self.eval_api_key.get_secret_value() if self.eval_api_key else ""
-        # Handed to an outside evaluator: SECRET_KEY would let them sign chat links.
-        reused = key in (self.secret_key.get_secret_value(), self.pii_hash_key.get_secret_value())
-        if len(key) < MIN_SECRET_KEY_LENGTH or PLACEHOLDER_MARKER in key or reused:
-            raise ValueError(
-                "ENABLE_EVAL_ENDPOINTS needs EVAL_API_KEY: a random value of at least "
-                f"{MIN_SECRET_KEY_LENGTH} characters, used for nothing else"
             )
         if self.tms_api_key is None:
             raise ValueError(

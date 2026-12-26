@@ -8,6 +8,7 @@ from app.core.config import Settings
 from app.integrations.llm import LlmClient
 from app.integrations.tms.client import TmsClient
 from app.services.conversation_factory import build_conversation_service
+from app.services.eval_tenants import TenantClients
 from app.services.ndr_feed import NdrFeedPoller
 from app.services.ndr_ingestion import NdrIngestionService
 from app.services.no_reply import NoReplyService
@@ -35,8 +36,12 @@ def build_jobs(
     lock_engine: AsyncEngine,
     tms: TmsClient,
     llm: LlmClient | None,
+    tenants: TenantClients | None = None,
 ) -> list[PeriodicJob]:
-    """`llm` None: the agent decides on its rules alone (no GEMINI_API_KEY)."""
+    """`llm` None: the agent decides on its rules alone (no GEMINI_API_KEY).
+
+    `tenants`: evaluator tenants' clients, for recovering their cases' writes (Phase 15).
+    """
     feed = NdrFeedPoller(
         tms,
         NdrIngestionService(sessions, pii_hash_key=settings.pii_hash_key),
@@ -48,7 +53,7 @@ def build_jobs(
         hand_off_after=timedelta(minutes=settings.no_reply_hand_off_after_minutes),
     )
     conversations = build_conversation_service(
-        settings, sessions=sessions, lock_engine=lock_engine, tms=tms, llm=llm
+        settings, sessions=sessions, lock_engine=lock_engine, tms=tms, llm=llm, tenants=tenants
     )
     retention = RetentionService(
         sessions, retain_for=timedelta(days=settings.personal_data_retention_days)

@@ -2,7 +2,7 @@
 
 import uuid
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,13 +39,34 @@ class CaseRepository:
         )
         return existing.scalar_one(), False
 
-    async def shipment_has_a_feed_case(self, awb: str) -> bool:
-        """True if the TMS feed brought in a case for this AWB: a real customer's shipment.
+    async def open_evaluation_case(self, new_case: NewCase) -> uuid.UUID:
+        """The open case of this evaluator tenant for this shipment, stored now if none.
 
-        The evaluator key must never act on one (docs/13-evaluator-api.md).
+        One open case per tenant and AWB (a partial unique index): two live
+        conversations on one shipment could each confirm a re-attempt. Two starts at
+        once: the second insert waits for the first and does nothing, then finds its row.
         """
-        has_one = exists().where(NdrCase.awb == awb, NdrCase.is_evaluation.is_(False))
-        return bool(await self._session.scalar(select(has_one)))
+        if new_case.eval_tenant_id is None:
+            raise ValueError("not an evaluator tenant's case")
+        open_case = select(NdrCase.id).where(
+            NdrCase.eval_tenant_id == new_case.eval_tenant_id,
+            NdrCase.awb == new_case.awb,
+            NdrCase.status != CaseStatus.CLOSED,
+        )
+        existing = await self._session.scalar(open_case)
+        if existing is not None:
+            return existing
+        statement = (
+            insert(NdrCase)
+            .values(**new_case.model_dump())
+            .on_conflict_do_nothing()
+            .returning(NdrCase.id)
+        )
+        created = (await self._session.execute(statement)).scalar_one_or_none()
+        if created is not None:
+            return created
+        # READ COMMITTED: this statement sees the row the other start committed.
+        return (await self._session.execute(open_case)).scalar_one()
 
     async def close(self, case_id: uuid.UUID, outcome: CaseOutcome) -> bool:
         """Close an open case. Returns False if it was already closed (outcomes are final)."""

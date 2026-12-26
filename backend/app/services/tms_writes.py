@@ -12,8 +12,8 @@ across every process; Postgres drops the lock if the holder dies):
 3. Every write except opt-out: re-read the shipment and refuse what its state
    forbids. The TMS double-books, reverses RTOs and messages opted-out
    customers on its own (OBS), so these guards are ours.
-   Every write of an evaluator case: refuse it if the feed has a case for the
-   shipment (a real customer's), checked in the transaction that counts the attempt.
+   An evaluator's case (Phase 15) reads and writes with its tenant's own TMS key,
+   never the feed's (`client_for_case`): the TMS keeps each tenant's shipments apart.
 4. Count the attempt (committed), then send. No DB transaction is held open
    while waiting on the network.
 5. Record the result: success/rejection finish the row; a transient or key
@@ -44,8 +44,8 @@ from app.integrations.tms.schemas import (
 )
 from app.models import NdrCase
 from app.models.enums import TmsActionStatus, TmsActionType
-from app.repositories.cases import CaseRepository
 from app.repositories.tms_actions import TmsActionRepository
+from app.services.eval_tenants import TenantClients, client_for_case
 
 # Our own codes, stored in tms_actions.last_error_code. The GUARD_ prefix keeps
 # refusals apart from the TMS's own error codes.
@@ -56,8 +56,6 @@ GUARD_DATE_NOT_BOOKABLE = "GUARD_DATE_NOT_BOOKABLE"
 # Only a COD order can switch to prepaid; a second switch would make the TMS send
 # the customer another payment link (OBS: the switch itself sends one).
 GUARD_NOT_COD = "GUARD_NOT_COD"
-# An evaluator case whose shipment has a case from the TMS feed: a real customer's.
-GUARD_FEED_SHIPMENT = "GUARD_FEED_SHIPMENT"
 TRANSIENT_ERROR = "TRANSIENT"
 # A newer intent of the same action type replaced this one before it finished.
 SUPERSEDED = "SUPERSEDED"
@@ -154,11 +152,14 @@ class TmsWriteService:
         *,
         lock_engine: AsyncEngine,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        tenants: TenantClients | None = None,
     ) -> None:
+        """`tms`: the feed's client. `tenants`: evaluator tenants' clients (Phase 15)."""
         self._sessions = sessions
         self._tms = tms
         self._lock_engine = lock_engine
         self._clock = clock
+        self._tenants = tenants
 
     async def execute(
         self, case_id: uuid.UUID, request: TmsWriteRequest, *, intent_id: str
@@ -188,7 +189,7 @@ class TmsWriteService:
             case = await session.get(NdrCase, case_id)
             if case is None:
                 raise CaseNotFoundError("no such case")
-            awb, is_evaluation = case.awb, case.is_evaluation
+            awb, is_evaluation, tenant_id = case.awb, case.is_evaluation, case.eval_tenant_id
             key = derive_idempotency_key(
                 tms_ndr_id=case.tms_ndr_id, action=request.action, intent_id=intent_id
             )
@@ -212,20 +213,17 @@ class TmsWriteService:
         if status is not TmsActionStatus.PENDING:
             return WriteOutcome(action_id=action_id, status=status, error_code=error_code)
 
+        # No key for the case (TmsConfigurationError): the row stays pending, untried.
+        tms = await client_for_case(
+            self._tms, self._tenants, is_evaluation=is_evaluation, eval_tenant_id=tenant_id
+        )
         try:
-            refusal = await self._refusal(awb, request, resend=attempts > 0)
-            async with self._sessions.begin() as session:
-                # Last check before the send, for every action (opt-out too): the feed may
-                # have brought this shipment in since the evaluator's message was let in.
-                # It replaces any refusal above, whose code would tell the evaluator the
-                # real shipment's state.
-                if is_evaluation and await CaseRepository(session).shipment_has_a_feed_case(awb):
-                    refusal = GUARD_FEED_SHIPMENT
-                if refusal is None:
-                    await TmsActionRepository(session).start_attempt(action_id)
+            refusal = await self._refusal(tms, awb, request, resend=attempts > 0)
             if refusal is not None:
                 return await self._fail(action_id, http_status=None, error_code=refusal)
-            shipment = await self._tms.write(awb, request, idempotency_key=key)
+            async with self._sessions.begin() as session:
+                await TmsActionRepository(session).start_attempt(action_id)
+            shipment = await tms.write(awb, request, idempotency_key=key)
         except TmsRejectedError as error:
             return await self._fail(
                 action_id,
@@ -247,7 +245,9 @@ class TmsWriteService:
             action_id=action_id, status=TmsActionStatus.SUCCEEDED, shipment=shipment
         )
 
-    async def _refusal(self, awb: str, request: TmsWriteRequest, *, resend: bool) -> str | None:
+    async def _refusal(
+        self, tms: TmsClient, awb: str, request: TmsWriteRequest, *, resend: bool
+    ) -> str | None:
         # The date check needs no TMS call: never spend a rate-limited request on it.
         if isinstance(request, ReattemptRequest) and not is_bookable(
             request.date, today=ist_today(self._clock())
@@ -255,7 +255,7 @@ class TmsWriteService:
             return GUARD_DATE_NOT_BOOKABLE
         if not needs_shipment_read(request):
             return None
-        shipment = await self._tms.get_shipment(awb)
+        shipment = await tms.get_shipment(awb)
         return write_refusal(shipment, request, resend=resend)
 
     async def _fail(

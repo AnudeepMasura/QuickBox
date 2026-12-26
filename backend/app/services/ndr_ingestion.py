@@ -4,6 +4,7 @@ Runs on every poll, so one bad item must never stop the rest. Nothing here logs
 NDR contents: they carry phone numbers and addresses.
 """
 
+import uuid
 from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, SecretStr
@@ -12,26 +13,28 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.integrations.tms.schemas import TmsNdr
 from app.repositories.cases import CaseRepository
 from app.schemas.cases import NewCase
-from app.security.pii import EVALUATION_PHONE_DOMAIN, hash_phone
+from app.security.pii import evaluation_phone_domain, hash_phone
 
-# Phase 10: the evaluator's NDR ids live in their own namespace, so one can never claim
-# an id before the feed delivers it (the real NDR would then look known and be dropped).
+# The evaluator's cases have NDR ids of their own namespace, so one can never claim an
+# id before the feed delivers it (the real NDR would then look known and be dropped).
 EVALUATION_NDR_PREFIX = "eval:"
 
 
 def new_case_from_ndr(
-    ndr: TmsNdr, *, pii_hash_key: SecretStr, is_evaluation: bool = False
+    ndr: TmsNdr, *, pii_hash_key: SecretStr, eval_tenant_id: uuid.UUID | None = None
 ) -> NewCase:
     """The case to store for an NDR: phone as an HMAC, no address (docs/05-data-model.md).
 
     Raises ValueError (pydantic's ValidationError is one) if the NDR cannot be
     a case; the message never contains the offending value.
 
-    `is_evaluation`: the evaluator API's NDR (Phase 10). Its NDR id and phone hash go in
-    namespaces of their own, apart from every real customer's.
+    `eval_tenant_id`: an evaluator's NDR, read with that tenant's own TMS key (Phase 15).
+    Its NDR id is new for every case (an evaluator may run a shipment again after its
+    conversation ended) and its phone is hashed in the tenant's own domain.
     """
+    is_evaluation = eval_tenant_id is not None
     return NewCase(
-        tms_ndr_id=f"{EVALUATION_NDR_PREFIX}{ndr.ndr_id}" if is_evaluation else ndr.ndr_id,
+        tms_ndr_id=f"{EVALUATION_NDR_PREFIX}{uuid.uuid4().hex}" if is_evaluation else ndr.ndr_id,
         awb=ndr.awb,
         brand=ndr.brand,
         reason_code=ndr.reason_code,
@@ -46,9 +49,10 @@ def new_case_from_ndr(
         customer_phone_hash=hash_phone(
             ndr.customer.phone,
             pii_hash_key,
-            domain=EVALUATION_PHONE_DOMAIN if is_evaluation else b"",
+            domain=evaluation_phone_domain(eval_tenant_id) if eval_tenant_id else b"",
         ),
         is_evaluation=is_evaluation,
+        eval_tenant_id=eval_tenant_id,
     )
 
 
@@ -74,19 +78,12 @@ class NdrIngestionService:
         self._sessions = sessions
         self._pii_hash_key = pii_hash_key
 
-    async def ingest(self, ndrs: Sequence[TmsNdr], *, is_evaluation: bool = False) -> IngestResult:
-        """Store the NDRs not seen before. One transaction for the whole batch.
-
-        `is_evaluation`: the evaluator API's NDRs (Phase 10). A known NDR keeps its mark.
-        """
+    async def ingest(self, ndrs: Sequence[TmsNdr]) -> IngestResult:
+        """Store the feed NDRs not seen before. One transaction for the whole batch."""
         new_cases: list[NewCase] = []
         for ndr in ndrs:
             try:
-                new_cases.append(
-                    new_case_from_ndr(
-                        ndr, pii_hash_key=self._pii_hash_key, is_evaluation=is_evaluation
-                    )
-                )
+                new_cases.append(new_case_from_ndr(ndr, pii_hash_key=self._pii_hash_key))
             except ValueError:
                 continue
         created = 0

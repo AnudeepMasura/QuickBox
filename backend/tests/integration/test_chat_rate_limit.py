@@ -89,3 +89,18 @@ async def test_refused_messages_do_not_stretch_the_window(
 
 async def test_the_key_names_the_conversation_only(conversations: list[uuid.UUID]) -> None:
     assert ChatRateLimit.key_for(conversations[0]) == f"rf:chat-messages:{conversations[0]}"
+
+
+async def test_a_count_with_its_own_prefix_is_kept_apart(
+    redis: Redis, conversations: list[uuid.UUID]
+) -> None:
+    # Phase 15: the evaluator API counts its messages apart from the customer chat's.
+    conversation = conversations[0]
+    chat = ChatRateLimit(redis, max_messages=1, window=WINDOW)
+    evaluator = ChatRateLimit(redis, max_messages=1, window=WINDOW, key_prefix="rf:test-eval:")
+    try:
+        assert await chat.reserve(conversation) is None
+        assert await evaluator.reserve(conversation) is None  # not spent by the chat
+        assert await evaluator.reserve(conversation) is not None
+    finally:
+        await redis.delete(ChatRateLimit.key_for(conversation, prefix="rf:test-eval:"))

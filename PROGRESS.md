@@ -15,11 +15,12 @@ verified. Never record a result that was not observed.
 | 7 | Business rules and security | **Done**: prepaid guard, LLM share per conversation, one send path (opt-out list + promise check), ops sign-in (argon2id, hashed session tokens, lockout, roles), security headers, threat model. MFA and per-IP limits open |
 | 8 | Customer chat | **Done**: signed chat links, chat API (rate-limited, answered in a background task), Next.js chat page in 4 languages behind route handlers, `chat_link` CLI. Typing and failed-send states not seen in a real browser; CSP and per-IP read limits open |
 | 9 | Operations dashboard | **Done**: desk list, takeover / reply / close under the conversation lock, abuse cases on the queue (R-34), audit notes, ops head's numbers with the ₹10 line, cookie sessions, `manage_ops_user` CLI. Checked end to end in a real browser (54 checks). LLM prices not set (cost shows as unknown); no React component tests |
-| 10 | Evaluator endpoints | **Done as our own proposal** (the user has no rules: "build phase 10 your way"): off by default, behind `EVAL_API_KEY`; submit an NDR in the TMS feed's format, talk as the customer (answered before the response), read the case, metrics; only the real services underneath. The key reaches only the cases it created, and the switch is refused in production (fixed after an automated review of the first commit). Ran live against the TMS sandbox. **Q1 still open**: a published contract would change the routes |
+| 10 | Evaluator endpoints | **Done as our own proposal** (the user has no rules: "build phase 10 your way"): off by default, behind `EVAL_API_KEY`; submit an NDR in the TMS feed's format, talk as the customer (answered before the response), read the case, metrics; only the real services underneath. The key reaches only the cases it created, and the switch is refused in production (fixed after an automated review of the first commit). Ran live against the TMS sandbox. **Q1 still open**: a published contract would change the routes. **Replaced in Phase 15** by the challenge's contract |
 | 11 | Evaluation harness | **Done**: the 300 gold conversations replayed through the real pipeline against a TMS double; rules only 223/300, oracle (upper bound) 300/300, 0 safety or privacy failures. The Gemini mode has never run (no key) |
 | 12 | Advanced features | **Done**: the agent works without an LLM key, measured honestly. A frozen 62-conversation held-out set, then precision-first rules for STOP, yes, address lead-ins, pay online, return and abuse. Rules only: pack 223 → 284/300, held-out 15 → 61/62, 0 wrong writes; LLM calls on the pack 112 → 51. A post-commit security review closed a yes-gate bypass (questions, cut messages). Same author for set and rules; Gemini still never run |
 | 13 | Testing and security audit | **Done**: dependency audits and a history secret scan clean; two independent reviews (backend 9, frontend 7 findings), each verified first, then fixed test-first: addresses with no known sign and phones in short groups kept from the LLM, everyday STOP wordings, no bot message after a waiting STOP, pincode checks capped, request bodies capped, retention of personal data, status page and chat link only for staff who need them; a review of the commit then found the pincode cap resettable and pending write bodies kept by retention, both fixed. 26/26 and 10/10 mutants caught. CSP, Playwright, DB pool sizing open (done in Phase 14). **Retention period needs a human decision** |
 | 14 | Deployment and submission | **Done**: a separate lock engine and a cap on concurrent answers (a burst of 65 answers, STOPs and takeovers runs with no pool timeout); a Playwright suite in Chrome against the standalone server (9 tests: sign-in, desk, metrics per role, customer chat, headers, no console error); a Content-Security-Policy on every page (`'unsafe-inline'` needed, proven in the browser); a 10 s sign-in wait; demo data CLI; deployment runbook; README with results, demo script and limitations. **Docker and CI still never run** (no Docker here) |
+| 15 | Evaluator contract (final audit, 1 of 8) | **Done**: the challenge's exact contract (`POST /api/eval/conversations`, `.../{id}/messages`) replaces Phase 10's proposal; each evaluator's TMS key stored sealed and used for every read and write of their cases, never the feed's; 33 contract tests; live run with two fresh sandbox tenants at once. See below |
 
 ---
 
@@ -2107,3 +2108,70 @@ that passes only on the developer's machine is not a check: run it from a clean 
 GitHub warns that `actions/checkout@v4`, `actions/setup-node@v4` and `astral-sh/setup-uv@v6`
 target Node.js 20, now forced onto Node.js 24. Not an error yet; bump them when newer majors
 are confirmed.
+
+---
+
+## Phase 15: Evaluator contract (final audit, 1 of 8)
+
+**Date:** 2026-12-26. The user pasted the final completion and compliance audit (phases
+15–22) with the challenge's evaluator contract. Q1 is resolved.
+
+### What changed
+
+- **The exact contract** (`app/api/evaluator.py`, mounted at `/api/eval` when
+  `ENABLE_EVAL_ENDPOINTS` is on): `POST /api/eval/conversations` `{"awb", "tms_api_key"}` →
+  `{"conversation_id", "messages": [{"text"}]}`; `POST /api/eval/conversations/{id}/messages`
+  `{"text"}` → `{"messages": [{"text"}]}`. HTTP 200, no token of ours, unknown request fields
+  ignored, answers carry only the bot's text.
+- **The evaluator's own key for everything.** `TmsClient.find_ndr(awb)` (`GET /v1/ndr?awb=`,
+  DOC; only an item for that very AWB counts) reads the NDR with the given key before
+  anything is stored. The key is then stored sealed in `eval_tenants` (AES-256-GCM, fresh
+  nonce, HKDF keys from `SECRET_KEY`; found by a keyed HMAC fingerprint;
+  `app/security/tenant_keys.py`). `TmsTenantPool` has no key of its own; each tenant's
+  client sends its key on every request and uses its key's own limiter bucket.
+  `client_for_case` routes every TMS call of a case: feed key for feed cases, the tenant's
+  key for evaluator cases, nothing at all for an evaluation case without one.
+  `TmsWriteService` (shipment read + write) and `ConversationService` (pincode check) use it,
+  in the API and in the worker (`recover()`).
+- **Isolation.** Per-tenant opt-out domain (`evaluation_phone_domain(tenant)`: every sandbox
+  tenant has the same seed customers); `tms_ndr_id` = `eval:` + a random id per case; one
+  open case per tenant and AWB (partial unique index; a retried start returns the open
+  conversation); a message reaches only a conversation of a case with `eval_tenant_id`
+  (feed conversations, made-up and malformed ids: 404). Migration `0008`.
+- **Turns one at a time** per conversation (redis-py `Lock`, 120 s expiry, 60 s wait), so
+  the answers to a message are exactly the bot messages stored after it. The message is
+  stored by `CustomerChatService.send` (now returns the message id) under its own rate count
+  and answered by `ConversationService.drain` before the response: a write and its
+  confirmation are done before the call returns.
+- **Limits:** `EVAL_MAX_MESSAGES_PER_MINUTE` (30 per conversation),
+  `EVAL_MAX_STARTS_PER_MINUTE` (60 across all callers); `ChatRateLimit` takes a key prefix.
+- **Removed:** the `/api/v1/eval/...` routes (submit an NDR, read a case, metrics),
+  `EVAL_API_KEY` and its validator, `require_eval_key`, the case-view schemas,
+  `CaseRepository.shipment_has_a_feed_case` and `GUARD_FEED_SHIPMENT`. That guard answered a
+  threat that is gone: the evaluator used to write with **our** key; now they write only to
+  their own tenant with their own key, and the TMS keeps tenants apart (observed below).
+- **Docs corrected:** 13 (rewritten), 03 (new OBS rows), 04 (Q1 resolved), 05, 08, 12,
+  docs README, ARCHITECTURE (diagram, ER, trade-off), README, CLAUDE.md, `.env.example`.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Test-first | Red seen for each unit: `tenant_keys` (7 failed on a stub), TMS client (import error), phone domains (import error), schema constraints (import error), tenant store (import error), write routing (3 failed), conversation routing (2 failed), contract (collection error). Two helper tests (`send` returns the id, the rate-limit prefix) were written after their code and passed at once |
+| Contract tests | `tests/integration/test_evaluator_api.py`: **33 passed** (exact fields, writes before the confirmation, two tenants at once incl. the same AWB, a lost write answer retried with one key, a pending write finished by `recover()` and never booked twice, a second "yes" writes nothing, retried start, restart after close, EN/HI/Hinglish/TA end to end, STOP, tenant opt-out, real customer's opt-out ignored, desk holding the conversation, two messages at once, 401/404/409/422/429/503, the key in no log, answer or row, routes absent when off) |
+| Backend suite | `uv run pytest`: **1780 passed, 4 skipped** (opt-in live), **1 failed**: `test_short_digit_groups_stay_fast[text2]`, the known timing test (the user: leave it). It also failed alone this time: 1.2–4.0 s on this machine against a 1.0 s limit; redaction is untouched by this phase |
+| Lint, schema | `ruff check` and `ruff format --check` clean; `alembic check`: no new operations; 0008 down and up again |
+| Replays (rules only) | pilot **284/300**, held-out **61/62**, privacy and safety 100 %: unchanged |
+| Live, real sandbox | Two fresh tenants (`POST /v1/sandbox/tenants`), run at once against the API on :8002. Both starts 200 with exactly `conversation_id` + one `{"text"}`. A: reschedule read-back, "yes", TMS `REATTEMPT_SCHEDULED` 2026-12-28 morning, a second "yes" answered nothing, one re-attempt event. B: STOP, one confirmation, TMS `opted_out`, the next message unanswered. Wrong key 401, unknown AWB 404, A's AWB with B's key 404, made-up conversation 404. One random TMS 500 retried by itself |
+| New OBS | `?awb=` of an unknown AWB: 200 `data: []`; of another tenant's AWB: 200 `data: []`; two tenants' first open AWBs differ |
+| Secrets | The server log (23 lines, DEBUG) scanned for both probe keys: 0; no `Bearer` string; the one `awb=` is our endpoint label. The probe keys lived only in a scratch file, deleted after the scan |
+
+### Open
+
+- An answer stored after a turn ends (a confirmation `recover()` sends after a lost
+  write, a desk message, a no-reply reminder) is not returned: the contract has no read route.
+- Evaluator cases show on the desk and in the metrics; an evaluation should get its own
+  database (Phase 21 decides the deployment).
+- With the evaluator switch on, `/api/eval` must be reachable from outside, while the rest
+  of the API stays behind the frontend: a Phase 21 deployment decision.
+- Not pushed (the user's approval is needed for a push).

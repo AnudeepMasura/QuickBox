@@ -39,7 +39,7 @@ from app.schemas.chat import MAX_CHAT_MESSAGE_CHARS
 from app.security.chat_links import ChatLinkSigner
 from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
-from app.services.customer_chat import CustomerChatService
+from app.services.customer_chat import CustomerChatService, OpenChat
 from app.services.outreach import OutreachService
 from app.services.tms_writes import TmsWriteService
 from tests import tms_payloads as fake
@@ -376,6 +376,20 @@ async def test_a_message_sent_while_the_bot_stores_an_answer_comes_after_that_an
             await session.execute(delete(Conversation).where(Conversation.id == conversation_id))
             await session.execute(delete(NdrCase).where(NdrCase.id == case_id))
         await redis.delete(ChatRateLimit.key_for(conversation_id))
+
+
+async def test_sending_returns_the_stored_messages_id(world: World) -> None:
+    # Phase 15: the evaluator API returns the answers that come after its message.
+    message_id = await world.chat.send(OpenChat(world.conversation_id), "hello")
+
+    async with world.sessions() as session:
+        stored = await session.scalar(
+            select(Message.id).where(
+                Message.conversation_id == world.conversation_id,
+                Message.sender == MessageSender.CUSTOMER,
+            )
+        )
+    assert message_id == stored
 
 
 async def test_the_text_is_stored_without_surrounding_space(world: World) -> None:

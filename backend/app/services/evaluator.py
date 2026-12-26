@@ -1,64 +1,93 @@
-"""The evaluator's way in (Phase 10, docs/13-evaluator-api.md): a test NDR goes through
-the same services as a real one, never a copy of their logic.
+"""The evaluator API's way in (Phase 15, docs/13-evaluator-api.md).
 
-- An NDR is stored by NdrIngestionService (one case per NDR id) and contacted by
-  OutreachService (the opt-out list is checked at the send).
-- A message is stored by CustomerChatService (its rate limit included) and answered
-  by ConversationService before the call returns.
+An evaluator names a shipment and gives their own TMS sandbox key. Everything after runs
+through the same services as a real customer, never a copy of their logic:
 
-The key reaches only cases created here (`NdrCase.is_evaluation`), and those never share
-an identifier with a real customer: their NDR ids carry EVALUATION_NDR_PREFIX and their
-phones are hashed in EVALUATION_PHONE_DOMAIN (own opt-out entries). A shipment that has a
-case from the TMS feed is refused, at the submit and again before every message: otherwise
-the evaluator could confirm writes on a real shipment.
+- The NDR is read from the evaluator's tenant with their key (`TmsClient.find_ndr`), and
+  the key is stored sealed (`EvalTenants`): every later read and write of the case uses it,
+  never the feed's key. The TMS keeps each tenant's shipments apart.
+- The case is stored like a feed NDR (`new_case_from_ndr`: phone as an HMAC, in the
+  tenant's own hash domain; no address) and contacted by OutreachService (the opt-out
+  list is checked at the send).
+- A message is stored by CustomerChatService (rate-limited, under its own count) and
+  answered by ConversationService before the call returns, writes included.
 
-Nothing here logs: the services below log counts and ids only.
+Turns of one conversation are taken one at a time (a Redis lock per conversation): the
+answers to a message are then exactly the bot messages stored after it, until the turn
+ends. Nothing here logs: the services below log counts and ids only.
 """
 
 import uuid
 from dataclasses import dataclass
 
+import anyio
+from pydantic import SecretStr
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.integrations.tms.schemas import TmsNdr
-from app.models import Conversation, Message, NdrCase, TmsAction
+from app.integrations.tms.errors import TmsConfigurationError
+from app.models import Conversation, Message, NdrCase
+from app.models.enums import CaseOutcome, MessageSender
 from app.repositories.cases import CaseRepository
-from app.repositories.conversations import ConversationRepository
-from app.repositories.suppressions import SuppressionRepository
-from app.schemas.evaluator import EvalCaseOut, EvalMessageOut, EvalTmsWriteOut
+from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
-from app.services.customer_chat import (
-    CUSTOMER_VISIBLE_SENDERS,
-    DEFAULT_MESSAGE_LIMIT,
-    CustomerChatService,
-    OpenChat,
-    answer_in_background,
-)
-from app.services.ndr_ingestion import EVALUATION_NDR_PREFIX, NdrIngestionService
+from app.services.customer_chat import ChatRateLimitedError, CustomerChatService, OpenChat
+from app.services.eval_tenants import EvalTenants
+from app.services.ndr_ingestion import new_case_from_ndr
 from app.services.outreach import OutreachService
 
+EVAL_MESSAGES_KEY_PREFIX = "rf:eval-messages:"
+EVAL_STARTS_KEY_PREFIX = "rf:eval-starts:"
+STARTS_SUBJECT = "all"  # one count for every evaluator
+TURN_LOCK_PREFIX = "rf:eval-turn:"
+# A turn holds the lock while the bot answers: an LLM call plus TMS calls that may wait
+# for rate-limit slots and retries. Long enough for that, short enough that a crashed
+# process frees the conversation soon.
+TURN_LOCK_TTL_SECONDS = 120.0
+# How long a second message to the same conversation waits for the first one's turn.
+TURN_WAIT_SECONDS = 60.0
+TURN_POLL_SECONDS = 0.05
+# Another process may hold the conversation (the worker's recovery, a desk action) and
+# handle our message itself: wait this long for it.
+ANSWER_WAIT_SECONDS = 30.0
+ANSWER_POLL_SECONDS = 0.2
+# The opener is the first message; a conversation started again returns it from here.
+OPENING_MESSAGES_SCANNED = 10
 
-class EvalCaseNotFoundError(Exception):
-    pass
+
+class TenantKeyRejectedError(Exception):
+    """The TMS refused the evaluator's key (401/403)."""
+
+
+class ShipmentNotFoundError(Exception):
+    """The evaluator's tenant has no NDR for this AWB."""
 
 
 class NdrNotAcceptedError(Exception):
     """The NDR cannot become a case (e.g. the phone is not a 10-digit Indian number)."""
 
 
-class NdrNotAvailableError(Exception):
-    """The shipment (or a namespaced NDR id) belongs to a case from the TMS feed."""
+class CustomerOptedOutError(Exception):
+    """The customer is on the opt-out list (of this tenant): never contacted."""
 
 
-class NoConversationError(Exception):
-    """The case was never contacted (the customer is on the opt-out list)."""
+class ConversationNotFoundError(Exception):
+    """No evaluator conversation has this id (feed customers' conversations included)."""
+
+
+class ConversationBusyError(Exception):
+    """Another message to this conversation took too long to be answered."""
+
+
+class AnswerNotReadyError(Exception):
+    """The message is stored, but another process has not answered it in time."""
 
 
 @dataclass(frozen=True)
-class SubmittedNdr:
-    case: EvalCaseOut
-    created: bool  # False: the NDR id was a case already
+class StartedConversation:
+    conversation_id: uuid.UUID
+    messages: list[str]
 
 
 class EvaluatorService:
@@ -66,115 +95,156 @@ class EvaluatorService:
         self,
         sessions: async_sessionmaker[AsyncSession],
         *,
-        ingestion: NdrIngestionService,
+        tenants: EvalTenants,
         outreach: OutreachService,
         chat: CustomerChatService,
         conversations: ConversationService,
-        message_limit: int = DEFAULT_MESSAGE_LIMIT,
+        redis: Redis,
+        starts: ChatRateLimit,
+        pii_hash_key: SecretStr,
+        answer_wait_seconds: float = ANSWER_WAIT_SECONDS,
     ) -> None:
         self._sessions = sessions
-        self._ingestion = ingestion
+        self._tenants = tenants
         self._outreach = outreach
         self._chat = chat
         self._conversations = conversations
-        self._message_limit = message_limit
+        self._redis = redis
+        self._starts = starts
+        self._pii_hash_key = pii_hash_key
+        self._answer_wait_seconds = answer_wait_seconds
 
-    async def submit(self, ndr: TmsNdr) -> SubmittedNdr:
-        async with self._sessions() as session:
-            if await CaseRepository(session).shipment_has_a_feed_case(ndr.awb):
-                raise NdrNotAvailableError
-        ingested = await self._ingestion.ingest([ndr], is_evaluation=True)
-        if ingested.skipped:
-            raise NdrNotAcceptedError
-        async with self._sessions() as session:
-            query = select(NdrCase.id, NdrCase.is_evaluation).where(
-                NdrCase.tms_ndr_id == f"{EVALUATION_NDR_PREFIX}{ndr.ndr_id}"
-            )
-            case_id, is_evaluation = (await session.execute(query)).one()  # stored or found
-        if not is_evaluation:  # a feed NDR id that happens to carry our prefix
-            raise NdrNotAvailableError
-        # A no-op unless the case is still pending: a known NDR keeps its conversation.
-        await self._outreach.open_for([case_id])
-        return SubmittedNdr(case=await self.case(case_id), created=ingested.created == 1)
+    async def start(self, awb: str, api_key: SecretStr) -> StartedConversation:
+        """Open (or, if one is open, return) the conversation about this shipment.
 
-    async def send(self, case_id: uuid.UUID, text: str) -> EvalCaseOut:
-        """Store `text` as the customer's message and answer it before returning.
-
-        Raises ChatRateLimitedError like the customer chat. If another process holds
-        the conversation, or answering fails, the message waits for it or for the
-        worker's recover(): `pending_customer_messages` then says so.
+        Raises ChatRateLimitedError, TenantKeyRejectedError, ShipmentNotFoundError,
+        NdrNotAcceptedError, CustomerOptedOutError, and the TMS client's
+        TmsTransientError / TmsProtocolError.
         """
-        async with self._sessions() as session:
-            query = (
-                select(Conversation.id, NdrCase.awb)
-                .select_from(NdrCase)
-                .outerjoin(Conversation, Conversation.case_id == NdrCase.id)
-                .where(NdrCase.id == case_id, NdrCase.is_evaluation.is_(True))
+        retry_after = await self._starts.reserve(STARTS_SUBJECT)
+        if retry_after is not None:
+            raise ChatRateLimitedError(retry_after)
+        try:
+            # Checked before anything is stored: a wrong key leaves no trace.
+            ndr = await self._tenants.client_with(api_key).find_ndr(awb)
+        except TmsConfigurationError:
+            raise TenantKeyRejectedError from None
+        if ndr is None:
+            raise ShipmentNotFoundError
+        tenant_id = await self._tenants.register(api_key)
+        try:
+            new_case = new_case_from_ndr(
+                ndr, pii_hash_key=self._pii_hash_key, eval_tenant_id=tenant_id
             )
-            found = (await session.execute(query)).one_or_none()
-            if found is None:
-                raise EvalCaseNotFoundError
-            # The feed may have brought this shipment in since the submit.
-            if await CaseRepository(session).shipment_has_a_feed_case(found.awb):
-                raise NdrNotAvailableError
-        conversation_id = found.id
-        if conversation_id is None:
-            raise NoConversationError
-        # The evaluator's key stands in for the chat link here.
-        await self._chat.send(OpenChat(conversation_id), text)
-        await answer_in_background(self._conversations, conversation_id)
-        return await self.case(case_id)
+        except ValueError:
+            raise NdrNotAcceptedError from None
+        async with self._sessions.begin() as session:
+            case_id = await CaseRepository(session).open_evaluation_case(new_case)
+        # A no-op unless the case is still pending: a known one keeps its conversation.
+        await self._outreach.open_for([case_id])
+        return await self._opening(case_id)
 
-    async def case(self, case_id: uuid.UUID) -> EvalCaseOut:
-        async with self._sessions() as session:
-            case = await session.get(NdrCase, case_id)
-            if case is None or not case.is_evaluation:  # another case looks the same
-                raise EvalCaseNotFoundError
-            conversation = await session.scalar(
-                select(Conversation).where(Conversation.case_id == case_id)
-            )
-            opted_out = await SuppressionRepository(session).is_suppressed(case.customer_phone_hash)
-            messages: list[Message] = []
-            pending = 0
-            if conversation is not None:
-                repository = ConversationRepository(session)
-                messages = await repository.latest_messages(
-                    conversation.id, senders=CUSTOMER_VISIBLE_SENDERS, limit=self._message_limit
-                )
-                pending = len(await repository.unhandled_customer_texts(conversation.id))
-            writes = (
-                await session.scalars(
-                    select(TmsAction)
-                    .where(TmsAction.case_id == case_id)
-                    .order_by(TmsAction.created_at, TmsAction.id)
-                )
-            ).all()
-        return EvalCaseOut(
-            case_id=case.id,
-            ndr_id=case.tms_ndr_id.removeprefix(EVALUATION_NDR_PREFIX),  # as sent
-            awb=case.awb,
-            case_status=case.status,
-            outcome=case.outcome,
-            customer_opted_out=opted_out,
-            conversation_id=conversation.id if conversation else None,
-            language=conversation.language if conversation else None,
-            handler=conversation.handler if conversation else None,
-            stage=conversation.stage if conversation else None,
-            pending_customer_messages=pending,
-            llm_calls=conversation.llm_calls if conversation else 0,
-            messages=[
-                EvalMessageOut(id=m.id, sender=m.sender, body=m.body, sent_at=m.created_at)
-                for m in messages
-            ],
-            tms_writes=[
-                EvalTmsWriteOut(
-                    action_type=w.action_type,
-                    status=w.status,
-                    attempts=w.attempts,
-                    last_error_code=w.last_error_code,
-                    created_at=w.created_at,
-                    completed_at=w.completed_at,
-                )
-                for w in writes
-            ],
+    async def reply(self, conversation_id: str, text: str) -> list[str]:
+        """Store `text` as the customer's next message; the agent's answers to it.
+
+        Raises ConversationNotFoundError, ChatRateLimitedError, ConversationBusyError,
+        AnswerNotReadyError.
+        """
+        found = await self._evaluation_conversation(conversation_id)
+        lock = self._redis.lock(
+            f"{TURN_LOCK_PREFIX}{found}",
+            timeout=TURN_LOCK_TTL_SECONDS,
+            sleep=TURN_POLL_SECONDS,
+            blocking_timeout=TURN_WAIT_SECONDS,
+            thread_local=False,  # asyncio: every task shares the thread
+            raise_on_release_error=False,  # expired after the TTL: nothing left to free
         )
+        if not await lock.acquire():
+            raise ConversationBusyError
+        try:
+            message_id = await self._chat.send(OpenChat(found), text)
+            await self._conversations.drain(found)
+            await self._wait_until_handled(found, message_id)
+            return await self._bot_messages_after(found, message_id)
+        finally:
+            await lock.release()
+
+    # ---------- reads ----------
+
+    async def _evaluation_conversation(self, conversation_id: str) -> uuid.UUID:
+        try:
+            wanted = uuid.UUID(conversation_id)
+        except ValueError:
+            raise ConversationNotFoundError from None
+        async with self._sessions() as session:
+            found = await session.scalar(
+                select(Conversation.id)
+                .join(NdrCase, NdrCase.id == Conversation.case_id)
+                # Only a case with a tenant: never a feed customer's, nor Phase 10's.
+                .where(Conversation.id == wanted, NdrCase.eval_tenant_id.is_not(None))
+            )
+        if found is None:
+            raise ConversationNotFoundError
+        return found
+
+    async def _opening(self, case_id: uuid.UUID) -> StartedConversation:
+        async with self._sessions() as session:
+            row = (
+                await session.execute(
+                    select(Conversation.id, NdrCase.outcome)
+                    .select_from(NdrCase)
+                    .outerjoin(Conversation, Conversation.case_id == NdrCase.id)
+                    .where(NdrCase.id == case_id)
+                )
+            ).one()
+            if row.id is None:
+                if row.outcome is CaseOutcome.SUPPRESSED:
+                    raise CustomerOptedOutError
+                raise RuntimeError("the evaluator's case could not be contacted")
+            first = await session.execute(
+                select(Message.sender, Message.body)
+                .where(Message.conversation_id == row.id)
+                .order_by(Message.id)
+                .limit(OPENING_MESSAGES_SCANNED)
+            )
+            opening: list[str] = []
+            for sender, body in first:
+                if sender is MessageSender.CUSTOMER:
+                    break
+                if sender is MessageSender.BOT:
+                    opening.append(body)
+        return StartedConversation(conversation_id=row.id, messages=opening)
+
+    async def _wait_until_handled(self, conversation_id: uuid.UUID, message_id: int) -> None:
+        # drain() returns at once if another process holds the conversation; that
+        # process handles our message too, because it looks again before letting go.
+        waited = 0.0
+        while True:
+            async with self._sessions() as session:
+                handled = await session.scalar(
+                    select(Conversation.last_handled_message_id).where(
+                        Conversation.id == conversation_id
+                    )
+                )
+            if handled is not None and handled >= message_id:
+                return
+            if waited >= self._answer_wait_seconds:
+                raise AnswerNotReadyError
+            await anyio.sleep(ANSWER_POLL_SECONDS)
+            waited += ANSWER_POLL_SECONDS
+
+    async def _bot_messages_after(self, conversation_id: uuid.UUID, message_id: int) -> list[str]:
+        # The turn lock keeps the evaluator's next message out until this returns, so
+        # every bot message after ours answers it. Desk and SYSTEM messages are not the
+        # agent's.
+        async with self._sessions() as session:
+            bodies = await session.scalars(
+                select(Message.body)
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.sender == MessageSender.BOT,
+                    Message.id > message_id,
+                )
+                .order_by(Message.id)
+            )
+            return list(bodies.all())

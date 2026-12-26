@@ -18,10 +18,14 @@ from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
 from app.services.customer_chat import CustomerChatService
 from app.services.desk import DeskService
-from app.services.evaluator import EvaluatorService
+from app.services.eval_tenants import EvalTenants
+from app.services.evaluator import (
+    EVAL_MESSAGES_KEY_PREFIX,
+    EVAL_STARTS_KEY_PREFIX,
+    EvaluatorService,
+)
 from app.services.health import HealthService
 from app.services.login_throttle import LoginThrottle
-from app.services.ndr_ingestion import NdrIngestionService
 from app.services.ops_auth import OpsAuthService
 from app.services.ops_metrics import LlmPrices, OpsMetricsService
 from app.services.outreach import OutreachService
@@ -101,22 +105,40 @@ OpsMetricsServiceDep = Annotated[OpsMetricsService, Depends(get_ops_metrics_serv
 
 
 def get_evaluator_service(
-    request: Request, chat: CustomerChatServiceDep, conversations: ConversationServiceDep
+    request: Request, conversations: ConversationServiceDep
 ) -> EvaluatorService:
-    if conversations is None:
+    state = request.app.state
+    eval_tenants: EvalTenants | None = getattr(state, "eval_tenants", None)
+    if conversations is None or eval_tenants is None:
         # Settings refuse the evaluator routes without TMS_API_KEY: this keeps the type honest.
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Messages cannot be answered: TMS_API_KEY is not set",
         )
-    state = request.app.state
     settings: Settings = state.settings
     return EvaluatorService(
         state.db_sessions,
-        ingestion=NdrIngestionService(state.db_sessions, pii_hash_key=settings.pii_hash_key),
+        tenants=eval_tenants,
         outreach=OutreachService(state.db_sessions),
-        chat=chat,
+        # The customer chat's message store, under the evaluator's own count.
+        chat=CustomerChatService(
+            state.db_sessions,
+            links=ChatLinkSigner(settings.secret_key),
+            link_ttl=timedelta(days=settings.chat_link_ttl_days),
+            rate_limit=ChatRateLimit(
+                state.redis,
+                max_messages=settings.eval_max_messages_per_minute,
+                key_prefix=EVAL_MESSAGES_KEY_PREFIX,
+            ),
+        ),
         conversations=conversations,
+        redis=state.redis,
+        starts=ChatRateLimit(
+            state.redis,
+            max_messages=settings.eval_max_starts_per_minute,
+            key_prefix=EVAL_STARTS_KEY_PREFIX,
+        ),
+        pii_hash_key=settings.pii_hash_key,
     )
 
 

@@ -120,6 +120,9 @@ NDR (OBS):
 | Behaviour | Fact (OBS) |
 |---|---|
 | `?awb=X` | same envelope, one item, `per_page: 1`; works for **open and closed** NDRs |
+| `?awb=` unknown | **200**, `data: []` (not 404; 2026-12-26) |
+| `?awb=` of **another tenant's** AWB | **200**, `data: []`: each key sees only its own tenant (2026-12-26, two fresh tenants) |
+| Tenants | `POST /v1/sandbox/tenants` gives every key its own copy of the seed NDRs, with AWBs of its own (2026-12-26: two fresh tenants' first open AWBs differed) |
 | Order | **seed order**, not sorted by `attempted_at`. Closed NDRs drop out; the rest keep their relative order. |
 | New NDRs (`POST /v1/sandbox/ndr`) | **appended at the tail** (last positions of the last page); `attempted_at` is the creation time |
 | Page past the end | **200**, `data: []`, `next_page: null`, `total` still the current total (page 41 and 9999 of 40, 2026-12-23) |
@@ -205,12 +208,9 @@ Before every write **except opt-out** we re-read the shipment and refuse when:
 | `next_attempt` set / `REATTEMPT_SCHEDULED` | re-attempt, RTO | the TMS would double-book; a booked attempt and a return conflict |
 | `payment_mode` not `COD` (`PREPAID_PENDING`, or a mode never seen) | prepaid | only a COD order has anything to switch; a second switch would make the TMS send the customer another payment link (Phase 7) |
 
-Opt-out is never refused for a feed case (it is the safety action). One guard covers every
-action, opt-out included: a write for an **evaluator case** whose shipment has a case from
-the TMS feed is refused (`GUARD_FEED_SHIPMENT`, Phase 10). It is checked in the transaction
-that counts the attempt, right before the send, so it also covers answers given later
-(`recover()`, retries), and its code replaces any other refusal: the evaluator reads these
-codes and must not learn a real shipment's state. An action type without a rule cannot be
+Opt-out is never refused (it is the safety action). An **evaluator case** reads and
+writes with its tenant's own key, never ours (Phase 15; Phase 10's `GUARD_FEED_SHIPMENT`
+went with the threat it answered: see [13-evaluator-api.md](13-evaluator-api.md)). An action type without a rule cannot be
 written at all (fail closed). On a **resend** (an earlier attempt of the same row may have
 reached the TMS), a shipment that shows exactly our effect (our date + slot, our RTO, or
 our prepaid switch: `PREPAID_PENDING`) is a harmless replay and proceeds. A 401/403 leaves the row pending: it is a key problem, not

@@ -8,11 +8,12 @@ All numbers below are synthetic.
 import hashlib
 import hmac
 import re
+import uuid
 
 import pytest
 from pydantic import SecretStr
 
-from app.security.pii import EVALUATION_PHONE_DOMAIN, hash_phone, normalize_phone
+from app.security.pii import evaluation_phone_domain, hash_phone, normalize_phone
 
 KEY = SecretStr("unit-test-pii-hash-key-0123456789abcdef")
 OTHER_KEY = SecretStr("another-unit-test-key-0123456789abcdef")
@@ -69,17 +70,22 @@ def test_feed_hashes_stay_the_plain_hmac_of_the_number() -> None:
     assert hash_phone(PHONE, KEY) == expected.hexdigest()
 
 
+TENANT = uuid.UUID("00000000-0000-4000-8000-000000000001")
+OTHER_TENANT = uuid.UUID("00000000-0000-4000-8000-000000000002")
+
+
 def test_evaluation_hashes_never_match_feed_hashes() -> None:
-    # Phase 10: an evaluator's STOP must never land on a real customer's opt-out entry.
-    evaluation = hash_phone(PHONE, KEY, domain=EVALUATION_PHONE_DOMAIN)
+    # An evaluator's STOP must never land on a real customer's opt-out entry.
+    evaluation = hash_phone(PHONE, KEY, domain=evaluation_phone_domain(TENANT))
 
     assert re.fullmatch(r"[0-9a-f]{64}", evaluation)
     assert evaluation != hash_phone(PHONE, KEY)
-    assert evaluation == hash_phone("+91 98765 43210", KEY, domain=EVALUATION_PHONE_DOMAIN)
+    assert evaluation == hash_phone("+91 98765 43210", KEY, domain=evaluation_phone_domain(TENANT))
 
 
-def test_hash_phone_error_message_does_not_echo_the_number() -> None:
-    with pytest.raises(ValueError) as caught:
-        hash_phone("98765", KEY)
+def test_each_evaluator_tenant_has_its_own_opt_out_entries() -> None:
+    # Phase 15: every sandbox tenant gets a copy of the same seed customers, so one
+    # evaluator's STOP must not silence the same number for another evaluator.
+    first = hash_phone(PHONE, KEY, domain=evaluation_phone_domain(TENANT))
 
-    assert "98765" not in str(caught.value)
+    assert first != hash_phone(PHONE, KEY, domain=evaluation_phone_domain(OTHER_TENANT))

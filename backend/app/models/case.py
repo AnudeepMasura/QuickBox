@@ -1,8 +1,9 @@
 """One row per NDR event received from the TMS."""
 
+import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, String, false
+from sqlalchemy import CheckConstraint, ForeignKey, Index, String, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import (
@@ -49,6 +50,19 @@ class NdrCase(UuidPrimaryKeyMixin, TimestampsMixin, Base):
             "personal_data_removed_at IS NULL OR closed_at IS NOT NULL",
             name="personal_data_removed_only_when_closed",
         ),
+        # Phase 15: the tenant picks the TMS key of every call the case makes.
+        CheckConstraint(
+            "eval_tenant_id IS NULL OR is_evaluation", name="tenant_case_is_evaluation"
+        ),
+        # Two live conversations on one shipment could each confirm a re-attempt: an
+        # evaluator who starts the same AWB again gets the open one back.
+        Index(
+            "uq_ndr_cases_open_evaluation_shipment",
+            "eval_tenant_id",
+            "awb",
+            unique=True,
+            postgresql_where=text(f"eval_tenant_id IS NOT NULL AND NOT {_CLOSED}"),
+        ),
     )
 
     # Polling and the webhook can deliver the same NDR twice; uniqueness here
@@ -81,6 +95,11 @@ class NdrCase(UuidPrimaryKeyMixin, TimestampsMixin, Base):
     closed_at: Mapped[datetime | None]
     # When retention removed the name, the remark and the message text (docs/05).
     personal_data_removed_at: Mapped[datetime | None]
-    # Created through the evaluator API (Phase 10): the only cases its key may see or
-    # write to. The TMS feed's cases are never the evaluator's (docs/13-evaluator-api.md).
+    # Created through the evaluator API: never one of the TMS feed's cases
+    # (docs/13-evaluator-api.md).
     is_evaluation: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # Phase 15: the evaluator tenant whose own TMS key every read and write of this case
+    # uses. None: the feed's key (TMS_API_KEY); Phase 10's evaluator cases have none too.
+    eval_tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("eval_tenants.id"), index=True
+    )

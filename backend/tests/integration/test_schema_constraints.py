@@ -13,7 +13,7 @@ from sqlalchemy import text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Conversation, Message, NdrCase, Suppression, TmsAction
+from app.models import Conversation, EvalTenant, Message, NdrCase, Suppression, TmsAction
 from app.models.enums import (
     CaseOutcome,
     CaseStatus,
@@ -62,6 +62,10 @@ def _action(
         payload=REATTEMPT_PAYLOAD,
         status=status,
     )
+
+
+def _tenant(n: int = 1) -> EvalTenant:
+    return EvalTenant(key_fingerprint=f"{n:064x}", key_ciphertext=b"sealed")
 
 
 # ---------- ndr_cases ----------
@@ -146,6 +150,65 @@ async def test_cod_amount_cannot_be_negative(db_session: AsyncSession) -> None:
 
 
 # ---------- conversations / messages ----------
+
+
+async def test_a_case_of_an_evaluator_tenant_is_an_evaluation_case(
+    db_session: AsyncSession,
+) -> None:
+    # Phase 15: the tenant decides which TMS key the case uses; a feed case has none.
+    tenant = _tenant()
+    await _add(db_session, tenant)
+
+    await _expect_violation(
+        db_session,
+        "ck_ndr_cases_tenant_case_is_evaluation",
+        make_case(eval_tenant_id=tenant.id, is_evaluation=False),
+    )
+
+
+async def test_an_evaluator_tenant_has_one_open_case_per_shipment(
+    db_session: AsyncSession,
+) -> None:
+    # Two live conversations on one shipment could each confirm a re-attempt.
+    tenant = _tenant()
+    await _add(db_session, tenant)
+    first = make_case(eval_tenant_id=tenant.id, is_evaluation=True)
+    await _add(db_session, first)
+
+    await _expect_violation(
+        db_session,
+        "uq_ndr_cases_open_evaluation_shipment",
+        make_case(awb=first.awb, eval_tenant_id=tenant.id, is_evaluation=True),
+    )
+
+
+async def test_a_closed_evaluation_case_leaves_room_for_a_new_one(
+    db_session: AsyncSession,
+) -> None:
+    tenant, other_tenant = _tenant(1), _tenant(2)
+    await _add(db_session, tenant, other_tenant)
+    closed = make_case(
+        eval_tenant_id=tenant.id,
+        is_evaluation=True,
+        status=CaseStatus.CLOSED,
+        outcome=CaseOutcome.RTO_REQUESTED,
+        closed_at=CLOSED_AT,
+    )
+    await _add(db_session, closed)
+
+    await _add(
+        db_session,
+        make_case(awb=closed.awb, eval_tenant_id=tenant.id, is_evaluation=True),
+        # Another tenant's shipment of the same AWB, and a feed case of it: their own.
+        make_case(awb=closed.awb, eval_tenant_id=other_tenant.id, is_evaluation=True),
+        make_case(awb=closed.awb),
+    )
+
+
+async def test_an_evaluator_key_is_stored_once(db_session: AsyncSession) -> None:
+    await _add(db_session, _tenant(1))
+
+    await _expect_violation(db_session, "uq_eval_tenants_key_fingerprint", _tenant(1))
 
 
 async def test_case_has_at_most_one_conversation(db_session: AsyncSession) -> None:

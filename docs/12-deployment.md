@@ -68,7 +68,7 @@ refuses to start without it). Neither reaches the browser.
 | `CHAT_MAX_MESSAGES_PER_MINUTE` | 8 | Per conversation. |
 | `OPS_CONTACT` | "the Dellivery support team" | Named in the reply that ends an abusive chat. |
 | `TMS_REQUESTS_PER_MINUTE` | 28 | Shared budget under the TMS's 30; every process shares it through Redis. |
-| `ENABLE_EVAL_ENDPOINTS` + `EVAL_API_KEY` | false, none | Keep false outside an evaluation run; refused in production (use staging). On, it needs `EVAL_API_KEY` (32+ random characters, used for nothing else) and `TMS_API_KEY`; best on its own database ([13-evaluator-api.md](13-evaluator-api.md)). |
+| `ENABLE_EVAL_ENDPOINTS` | false | Keep false outside an evaluation run; refused in production (run the evaluation deployment as `APP_ENV=staging`). On, `POST /api/eval/conversations` and `.../{id}/messages` are public (the evaluator's sandbox key is the credential); needs `TMS_API_KEY`; best on its own database. `EVAL_MAX_MESSAGES_PER_MINUTE` (30) and `EVAL_MAX_STARTS_PER_MINUTE` (60) cap them ([13-evaluator-api.md](13-evaluator-api.md)). |
 | `LOG_LEVEL` | INFO | |
 
 Turning on LangSmith/LangChain tracing (`LANGSMITH_TRACING` and the like) makes the API

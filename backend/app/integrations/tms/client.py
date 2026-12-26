@@ -14,6 +14,10 @@ Behaviour, and the observation behind each rule (docs/03-tms-api.md):
   key and body. A write answered for a different AWB means the key was already
   used for another shipment (OBS: the TMS replays, writes nothing) → TmsProtocolError.
 - No raise_for_status(): its message contains the full URL (AWB, pincode).
+- Phase 15: an evaluator's sandbox tenant has its own key. Its client sends that key on
+  every request (`api_key`) through a shared pool that has no key of its own
+  (`TmsTenantPool`), and takes slots from that key's own limiter bucket: the TMS limits
+  each key separately.
 """
 
 import asyncio
@@ -25,7 +29,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal, TypeVar
 
 import httpx2
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 from redis.asyncio import Redis
 
 from app.core.config import Settings
@@ -47,6 +51,7 @@ from app.integrations.tms.schemas import (
     PincodeCheck,
     Shipment,
     ShipmentState,
+    TmsNdr,
     TmsWriteRequest,
 )
 
@@ -71,6 +76,7 @@ HTTP_OK_MIN = 200
 HTTP_REDIRECT_MIN = 300
 HTTP_CLIENT_ERROR_MIN = 400
 HTTP_AUTH_FAILURES = frozenset({401, 403})
+HTTP_NOT_FOUND = 404
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_SERVER_ERROR_MIN = 500
 
@@ -96,7 +102,9 @@ class TmsClient:
         max_attempts: int,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[], float] = random.random,
+        api_key: SecretStr | None = None,
     ) -> None:
+        """`api_key`: sent on every request, for a client on a pool without a default key."""
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
         self._http = http
@@ -104,6 +112,7 @@ class TmsClient:
         self._max_attempts = max_attempts
         self._sleep = sleep
         self._jitter = jitter
+        self._api_key = api_key
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -121,6 +130,31 @@ class TmsClient:
             model=NdrPage,
             params={"status": status, "page": page, "per_page": per_page},
         )
+
+    async def find_ndr(self, awb: str) -> TmsNdr | None:
+        """The NDR of one shipment, open or closed (DOC + OBS: `?awb=`), or None.
+
+        Only an item for this very AWB counts: were the filter ever ignored, the first
+        page of the feed would come back, and its first NDR is someone else's.
+        """
+        try:
+            page = await self._call(
+                "GET",
+                "/v1/ndr",
+                label="GET /v1/ndr?awb=",
+                priority=Priority.HIGH,
+                model=NdrPage,
+                params={"awb": _checked_awb(awb)},
+            )
+        except TmsRejectedError as error:
+            if error.status_code == HTTP_NOT_FOUND:
+                return None
+            raise
+        found = next((ndr for ndr in page.data if ndr.awb == awb), None)
+        if found is None and page.skipped:
+            # Dropped as malformed: maybe the one asked for. Never guess.
+            raise TmsProtocolError("TMS NDR did not match the observed shape")
+        return found
 
     async def get_shipment(self, awb: str) -> Shipment:
         return await self._call(
@@ -178,6 +212,11 @@ class TmsClient:
         json: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> ModelT:
+        if self._api_key is not None:
+            headers = {
+                **(headers or {}),
+                "Authorization": f"Bearer {self._api_key.get_secret_value()}",
+            }
         attempt = 1
         while True:
             await self._limiter.acquire(priority)
@@ -293,12 +332,59 @@ def create_tms_client(
         follow_redirects=False,
         transport=transport,
     )
-    limiter = RedisRateLimiter(
+    limiter = _limiter(settings, redis, settings.tms_api_key)
+    return TmsClient(http, limiter, max_attempts=settings.tms_max_attempts)
+
+
+class TmsTenantPool:
+    """Clients for evaluator sandbox tenants (Phase 15): one connection pool, no key of its own.
+
+    Each client sends its tenant's key and uses that key's limiter bucket. The pool owns
+    the connections: close the pool, never one of its clients.
+    """
+
+    def __init__(self, http: httpx2.AsyncClient, redis: Redis, settings: Settings) -> None:
+        self.http = http
+        self._redis = redis
+        self._settings = settings
+
+    def limiter_for(self, api_key: SecretStr) -> RedisRateLimiter:
+        return _limiter(self._settings, self._redis, api_key)
+
+    def client(self, api_key: SecretStr, *, limiter: RateLimiter | None = None) -> TmsClient:
+        """`limiter`: tests only; the key's own Redis bucket otherwise."""
+        return TmsClient(
+            self.http,
+            limiter or self.limiter_for(api_key),
+            max_attempts=self._settings.tms_max_attempts,
+            api_key=api_key,
+        )
+
+    async def aclose(self) -> None:
+        await self.http.aclose()
+
+
+def create_tms_tenant_pool(
+    settings: Settings,
+    redis: Redis,
+    *,
+    transport: httpx2.AsyncBaseTransport | None = None,  # tests inject a fake TMS here
+) -> TmsTenantPool:
+    http = httpx2.AsyncClient(
+        base_url=str(settings.tms_base_url),
+        timeout=settings.tms_timeout_seconds,
+        follow_redirects=False,
+        transport=transport,
+    )
+    return TmsTenantPool(http, redis, settings)
+
+
+def _limiter(settings: Settings, redis: Redis, api_key: SecretStr) -> RedisRateLimiter:
+    return RedisRateLimiter(
         redis,
-        bucket=rate_limit_bucket(settings.tms_api_key),
+        bucket=rate_limit_bucket(api_key),
         limit=settings.tms_requests_per_minute,
         low_priority_limit=settings.tms_low_priority_requests_per_minute,
         window_seconds=RATE_WINDOW_SECONDS,
         max_wait_seconds=settings.tms_max_wait_seconds,
     )
-    return TmsClient(http, limiter, max_attempts=settings.tms_max_attempts)

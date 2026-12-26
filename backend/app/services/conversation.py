@@ -53,6 +53,7 @@ from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.repositories.tms_actions import DuplicateReattemptError, IdempotencyKeyReuseError
 from app.services.bot_messages import send_bot_message
+from app.services.eval_tenants import TenantClients, client_for_case
 from app.services.outreach_templates import FALLBACK_LANGUAGE
 from app.services.tms_writes import (
     GUARD_DATE_NOT_BOOKABLE,
@@ -115,6 +116,9 @@ class _Snapshot:
     bot_answers: bool
     suppressed: bool
     context: MessageContext
+    # Whose TMS key a pincode check uses (Phase 15): the feed's, or the evaluator's own.
+    is_evaluation: bool = False
+    eval_tenant_id: uuid.UUID | None = None
 
     @property
     def bot_owns(self) -> bool:
@@ -133,7 +137,9 @@ class ConversationService:
         ops_contact: str,
         llm_call_limit: int,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        tenants: TenantClients | None = None,
     ) -> None:
+        """`tms`: the feed's client. `tenants`: evaluator tenants' clients (Phase 15)."""
         self._sessions = sessions
         self._agent = agent
         self._tms = tms
@@ -142,6 +148,7 @@ class ConversationService:
         self._ops_contact = ops_contact
         self._llm_call_limit = llm_call_limit
         self._clock = clock
+        self._tenants = tenants
         self._answering = anyio.CapacityLimiter(MAX_CONCURRENT_ANSWERS)
 
     async def receive(self, conversation_id: uuid.UUID, body: str) -> None:
@@ -233,7 +240,7 @@ class ConversationService:
             usage = understanding.usage
             decision = decide(snapshot.state, understanding, now=now, message_id=message_id)
             if decision.check_pincode is not None:
-                result = await self._check_pincode(decision.check_pincode)
+                result = await self._check_pincode(decision.check_pincode, snapshot)
                 decision = after_pincode_check(decision.state, result)
         applied = await self._apply(
             conversation_id,
@@ -302,9 +309,17 @@ class ConversationService:
             return WriteResult.DATE_GONE, outcome.error_code
         return WriteResult.REFUSED, outcome.error_code
 
-    async def _check_pincode(self, pincode: str) -> PincodeResult:
+    async def _check_pincode(self, pincode: str, snapshot: _Snapshot) -> PincodeResult:
         try:
-            check = await self._tms.check_pincode(pincode)
+            # An evaluation case with no key of its own (TmsConfigurationError, a
+            # transient error) is never checked with the feed's key.
+            tms = await client_for_case(
+                self._tms,
+                self._tenants,
+                is_evaluation=snapshot.is_evaluation,
+                eval_tenant_id=snapshot.eval_tenant_id,
+            )
+            check = await tms.check_pincode(pincode)
         except (TmsTransientError, TmsProtocolError):
             return PincodeResult.UNAVAILABLE
         except TmsRejectedError:
@@ -340,6 +355,8 @@ class ConversationService:
                     expecting_address=state.draft.action is TmsActionType.ADDRESS_UPDATE,
                     llm_allowed=conversation.llm_calls < self._llm_call_limit,
                 ),
+                is_evaluation=case.is_evaluation,
+                eval_tenant_id=case.eval_tenant_id,
             )
 
     async def _apply(

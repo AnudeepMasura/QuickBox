@@ -15,8 +15,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
-from app.api import health
-from app.api.v1 import evaluator
+from app.api import evaluator, health
 from app.api.v1.router import api_v1_router
 from app.core.config import DEPLOYED_ENVIRONMENTS, Settings, get_settings
 from app.core.database import create_db_engine, create_lock_engine, create_session_factory
@@ -34,10 +33,13 @@ from app.integrations.llm.factory import build_llm_client
 from app.integrations.tms.client import create_tms_client
 from app.services.conversation import ConversationService
 from app.services.conversation_factory import build_conversation_service
+from app.services.eval_tenants import create_eval_tenants
 
 logger = logging.getLogger(__name__)
 
 API_V1_PREFIX = "/api/v1"
+# The evaluator's contract names its paths exactly: /api/eval/..., outside the versioned API.
+EVAL_API_PREFIX = "/api"
 CORS_ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 CORS_ALLOWED_HEADERS = ["Content-Type", "Authorization", REQUEST_ID_HEADER]
 # Each argon2id hash takes 64 MiB: at most this many at once, whatever the traffic.
@@ -75,6 +77,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return None
         tms = create_tms_client(settings, app.state.redis)
         cleanup.push_async_callback(tms.aclose)
+        # Evaluator cases (Phase 15) read and write with their tenant's own key.
+        app.state.eval_tenants = create_eval_tenants(
+            settings, app.state.redis, app.state.db_sessions
+        )
+        cleanup.push_async_callback(app.state.eval_tenants.aclose)
         llm_http = httpx2.AsyncClient()  # GeminiClient sets its own per-call timeout
         cleanup.push_async_callback(llm_http.aclose)
         return build_conversation_service(
@@ -83,6 +90,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             lock_engine=app.state.db_lock_engine,
             tms=tms,
             llm=build_llm_client(settings, http=llm_http),
+            tenants=app.state.eval_tenants,
         )
 
     # Interactive docs reveal the full API surface: off wherever it is deployed.
@@ -119,6 +127,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(api_v1_router, prefix=API_V1_PREFIX)
     if settings.enable_eval_endpoints:
-        # Only while an evaluation runs (docs/13-evaluator-api.md); Settings demand a key.
-        app.include_router(evaluator.router, prefix=API_V1_PREFIX)
+        # Only while an evaluation runs (docs/13-evaluator-api.md); refused in production.
+        app.include_router(evaluator.router, prefix=EVAL_API_PREFIX)
     return app
