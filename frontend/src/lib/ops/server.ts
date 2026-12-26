@@ -30,7 +30,10 @@ export function opsClient(): ApiClient {
  * not answer, which the page says rather than pretending they are signed out.
  */
 export const currentUser = cache(async (): Promise<OpsUser | null> => {
-  const me = await getMe(opsClient(), await sessionToken());
+  // Cookies first: prerendering stops there, so BACKEND_URL is read per request, never
+  // at build time. getMe(opsClient(), await sessionToken()) would read it first.
+  const token = await sessionToken();
+  const me = await getMe(opsClient(), token);
   if (me.kind === "unauthorized") redirect(SIGN_IN_PATH);
   return me.kind === "ok" ? me.user : null;
 });

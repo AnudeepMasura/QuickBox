@@ -28,7 +28,8 @@ async function Numbers() {
   if (user === null) return <Notice>Cannot load the numbers: RescueFlow is not answering. The page tries again by itself.</Notice>;
   // The backend refuses a desk user too (403); asking first saves the call.
   if (user.role !== "ops_head") return OPS_HEAD_ONLY;
-  const outcome = await getMetrics(opsClient(), await sessionToken());
+  const token = await sessionToken(); // before opsClient(): see currentUser
+  const outcome = await getMetrics(opsClient(), token);
   if (outcome.kind === "unauthorized") redirect(SIGN_IN_PATH);
   if (outcome.kind === "forbidden") return OPS_HEAD_ONLY;
   if (outcome.kind === "unavailable") {
