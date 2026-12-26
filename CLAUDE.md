@@ -76,8 +76,9 @@ rescueflow-ai/
 ├── .github/workflows/ci.yml
 ├── docker-compose.yml
 ├── .env.example             documented env template (root, shared with Compose)
+├── ARCHITECTURE.md          diagram, data model, trade-offs (the submission's map)
 ├── PROGRESS.md              phase tracker: update after every phase
-└── README.md
+└── README.md                setup, test logins, feature status, AI usage log
 ```
 
 ## Development commands

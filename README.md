@@ -8,7 +8,8 @@ operations dashboard lets staff watch and take over.
 
 > **Status:** all phases (0–14) are done. Phase 10's evaluator endpoints are our own
 > proposal, off by default: no source defines the evaluators' contract
-> ([docs/13-evaluator-api.md](docs/13-evaluator-api.md)). See [PROGRESS.md](PROGRESS.md). Conventions and rules:
+> ([docs/13-evaluator-api.md](docs/13-evaluator-api.md)). See [PROGRESS.md](PROGRESS.md).
+> Architecture, data model and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md). Conventions and rules:
 > [CLAUDE.md](CLAUDE.md). Deploying: [docs/12-deployment.md](docs/12-deployment.md).
 
 ## Results so far
@@ -295,6 +296,33 @@ run the worker so it pulls shipments from the sandbox feed and open one of those
   [docs/04-open-questions-and-risks.md](docs/04-open-questions-and-risks.md).
 - The Content-Security-Policy allows inline scripts and styles: Next.js's prerendered
   pages cannot carry a nonce ([docs/08-security.md](docs/08-security.md)).
+
+## AI usage log
+
+AI was used in two places: to build RescueFlow, and inside it.
+
+**Building it.** Built with Claude Code (Anthropic's Claude Opus) as a pair programmer in
+VS Code, from 22 to 26 December 2026. I defined the 15 phases, the rules and the security
+requirements, made or approved every decision, and approved each phase before the next
+began. The assistant proposed most of the designs, wrote nearly all of the code, tests and
+docs, and ran the checks. [PROGRESS.md](PROGRESS.md) records each phase with the real
+output of every check.
+
+| Dates | Work | How it was checked |
+|---|---|---|
+| 22–23 Dec | Phases 0–6: setup, pilot pack analysis, database, TMS client, feed ingestion and worker, rules and LLM agent, conversation workflows | Tests written first and seen failing; the TMS sandbox observed live; the 300 pilot conversations replayed |
+| 24–25 Dec | Phases 7–9: business rules, security, customer chat, ops desk | A security checklist per phase; automated security reviews after commits, each finding fixed with a reproduction test |
+| 25 Dec | Phases 11–14: evaluation harness, held-out set, test and security audit, deployment | Mutation checks, dependency audits, a secret scan of the whole history, browser tests |
+| 26 Dec | Phase 10: evaluator API, three rounds of security-review fixes; first push and CI | CI on GitHub; its two failures reproduced, then fixed |
+
+The rules the assistant worked under are in [CLAUDE.md](CLAUDE.md): never invent a TMS
+endpoint, never report a result that was not observed, test first, no customer data in
+Git, logs or prompts, and stop after every phase for approval.
+
+**Inside RescueFlow.** Deterministic rules handle most messages. An LLM (Gemini Flash,
+optional) sees only redacted text, never a phone number or an address; it picks from a
+fixed schema and never decides a TMS write. Prompts are versioned in
+`backend/app/agents/prompts.py`. Gemini has not run live: no key was available.
 
 ## Data and security
 
