@@ -29,6 +29,14 @@ def test_optional_values_default_to_safe_settings() -> None:
     assert settings.tms_api_key is None
     assert settings.gemini_api_key is None
     assert settings.llm_provider == "gemini"
+    assert settings.enable_embedded_worker is False
+
+
+def test_embedded_worker_can_be_enabled_by_environment(
+    monkeypatch: pytest.MonkeyPatch, make_settings: Callable[..., Settings]
+) -> None:
+    monkeypatch.setenv("ENABLE_EMBEDDED_WORKER", "true")
+    assert make_settings().enable_embedded_worker is True
 
 
 def test_blank_env_values_count_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:

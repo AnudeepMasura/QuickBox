@@ -8,17 +8,15 @@ signal handlers in asyncio, so there Ctrl+C simply cancels it (development only)
 
 import logging
 import signal
+from contextlib import AsyncExitStack
 
 import anyio
-import httpx2
 
 from app.core.config import DEPLOYED_ENVIRONMENTS, get_settings
 from app.core.database import create_db_engine, create_lock_engine, create_session_factory
 from app.core.logging import configure_logging
 from app.core.redis_client import create_redis_client
-from app.integrations.llm.factory import build_llm_client
-from app.integrations.tms.client import create_tms_client
-from app.services.eval_tenants import create_eval_tenants
+from app.services.runtime_clients import open_runtime_clients
 from app.workers.jobs import build_jobs
 from app.workers.runner import run_jobs
 
@@ -39,40 +37,32 @@ async def _stop_on_signal(stop: anyio.Event) -> None:
 async def main() -> None:
     settings = get_settings()
     configure_logging(settings.log_level, json_logs=settings.app_env in DEPLOYED_ENVIRONMENTS)
-    engine = create_db_engine(settings)
-    lock_engine = create_lock_engine(settings)
-    redis = create_redis_client(settings)
-    tms = create_tms_client(settings, redis)
-    sessions = create_session_factory(engine)
-    # Recovery may resend an evaluator case's write: with its tenant's key (Phase 15).
-    eval_tenants = create_eval_tenants(settings, redis, sessions)
-    llm_http = httpx2.AsyncClient()  # GeminiClient sets its own per-call timeout
-    llm = build_llm_client(settings, http=llm_http)
-    jobs = build_jobs(
-        settings,
-        sessions=sessions,
-        lock_engine=lock_engine,
-        tms=tms,
-        llm=llm,
-        tenants=eval_tenants,
-    )
-    stop = anyio.Event()
-    logger.info(
-        "worker started",
-        extra={"jobs": [job.name for job in jobs], "llm_configured": llm is not None},
-    )
-    try:
+    async with AsyncExitStack() as cleanup:
+        engine = create_db_engine(settings)
+        cleanup.push_async_callback(engine.dispose)
+        lock_engine = create_lock_engine(settings)
+        cleanup.push_async_callback(lock_engine.dispose)
+        redis = create_redis_client(settings)
+        cleanup.push_async_callback(redis.aclose)
+        sessions = create_session_factory(engine)
+        clients = await cleanup.enter_async_context(open_runtime_clients(settings, redis, sessions))
+        jobs = build_jobs(
+            settings,
+            sessions=sessions,
+            lock_engine=lock_engine,
+            tms=clients.tms,
+            llm=clients.llm,
+            tenants=clients.tenants,
+        )
+        stop = anyio.Event()
+        logger.info(
+            "worker started",
+            extra={"jobs": [job.name for job in jobs], "llm_configured": clients.llm is not None},
+        )
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(_stop_on_signal, stop)
             await run_jobs(jobs, lock_engine, stop)
             tasks.cancel_scope.cancel()  # jobs done; the signal watcher may still wait
-    finally:
-        await llm_http.aclose()
-        await eval_tenants.aclose()
-        await tms.aclose()
-        await redis.aclose()
-        await engine.dispose()
-        await lock_engine.dispose()
 
 
 if __name__ == "__main__":

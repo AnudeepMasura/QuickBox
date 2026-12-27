@@ -73,6 +73,7 @@ class Settings(BaseSettings):
 
     # Workers (Phase 4). New NDRs are found within one poll interval (R-01: first
     # contact within 30 minutes); the full scan is the safety net (R-03).
+    enable_embedded_worker: bool = False
     ndr_poll_interval_seconds: float = Field(default=60.0, gt=0)
     ndr_full_scan_interval_minutes: int = Field(default=30, ge=1)
     # R-04 timings: Q2's proposed defaults until the client decides.

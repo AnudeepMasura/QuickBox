@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.core.locks import LockNamespace, advisory_lock
+from app.workers.embedded import embedded_worker
 from app.workers.runner import PeriodicJob, run_job_once, run_periodically
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -51,6 +52,23 @@ async def test_a_job_another_worker_is_running_is_skipped(db_engine: AsyncEngine
         assert await run_job_once(the_job, db_engine) is False
 
     assert counter.runs == 0
+
+
+async def test_embedded_and_standalone_workers_share_the_same_job_lock(
+    db_engine: AsyncEngine,
+) -> None:
+    started, release = anyio.Event(), anyio.Event()
+
+    async def hold_job() -> None:
+        started.set()
+        await release.wait()
+
+    shared = PeriodicJob(name=f"test-{uuid.uuid4()}", interval_seconds=3600, run=hold_job)
+    with anyio.fail_after(5):
+        async with embedded_worker([shared], db_engine):
+            await started.wait()
+            assert await run_job_once(shared, db_engine) is False
+            release.set()
 
 
 async def test_a_failing_run_is_logged_and_the_loop_goes_on(

@@ -18,7 +18,7 @@ them once (section 9) before relying on them.
 | Redis 7 | image `redis:7-alpine` (append-only file on) | 1 | **No** |
 | `migrate` | `alembic upgrade head`, then exits | once per deploy, before the API | No |
 | `backend` (API) | `uvicorn app.main:create_app --factory --no-access-log` | 1 or more | **No** |
-| `worker` | `python -m app.workers` | **exactly 1** | No |
+| `worker` | `python -m app.workers` | **1** when using a separate worker | No |
 | `frontend` | Next.js standalone server (`node server.js`) | 1 or more | **Yes, behind TLS** |
 
 Only the frontend faces the internet. Customers' browsers call the frontend's Route
@@ -29,6 +29,29 @@ network. `docker-compose.yml` publishes every port on `127.0.0.1` only.
 
 Every job run holds an advisory lock, so a second worker is safe, but it only adds
 load. The worker finishes runs in progress on SIGTERM (compose gives it 30 s).
+
+### Render Free embedded worker
+
+For a single Render web service, set `ENABLE_EMBEDDED_WORKER=true` in the backend
+service's environment and use `python -m app.render_start` as its start command.
+Set `TMS_API_KEY`, `DATABASE_URL`, `REDIS_URL` and the other required backend
+settings in Render's secret store. The existing API lifespan starts NDR polling,
+outreach, no-reply reminders, conversation recovery and retention. These jobs
+share the API's clients and use the same PostgreSQL locks, Redis rate limits,
+TMS retries, pagination and write idempotency as the standalone worker.
+
+Do not start a separate worker for this setup. The default is
+`ENABLE_EMBEDDED_WORKER=false` for deployments with a dedicated worker. Enabling
+it without a TMS key prevents API startup. On shutdown the API stops scheduling
+jobs and waits for in-flight runs before closing clients. A forced platform
+termination can still interrupt work, which the existing recovery and
+idempotency mechanisms handle on a later run.
+
+Render Free web services spin down after inactivity and may restart at any time.
+Background jobs do not keep the service awake. Polling, reminders and retention
+can be delayed until the next wake-up, so this setup cannot guarantee the
+production timing targets. Use an always-on service when continuous processing
+is required. See [Render's Free service limits](https://render.com/docs/free).
 
 ## 2. Settings
 

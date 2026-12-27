@@ -10,7 +10,6 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import anyio
-import httpx2
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -29,11 +28,10 @@ from app.core.middleware import (
     security_headers,
 )
 from app.core.redis_client import create_redis_client
-from app.integrations.llm.factory import build_llm_client
-from app.integrations.tms.client import create_tms_client
-from app.services.conversation import ConversationService
 from app.services.conversation_factory import build_conversation_service
-from app.services.eval_tenants import create_eval_tenants
+from app.services.runtime_clients import open_runtime_clients
+from app.workers.embedded import embedded_worker
+from app.workers.jobs import build_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -56,42 +54,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings.enable_embedded_worker and settings.tms_api_key is None:
+            raise RuntimeError("Embedded worker requires TMS_API_KEY")
         # Pooled engines (sessions, advisory locks) and one Redis client per process.
-        app.state.db_engine = create_db_engine(settings)
-        app.state.db_lock_engine = create_lock_engine(settings)
-        app.state.db_sessions = create_session_factory(app.state.db_engine)
-        app.state.redis = create_redis_client(settings)
-        app.state.password_hash_limiter = anyio.CapacityLimiter(PASSWORD_HASH_CONCURRENCY)
         async with AsyncExitStack() as cleanup:
+            app.state.db_engine = create_db_engine(settings)
             cleanup.push_async_callback(app.state.db_engine.dispose)
+            app.state.db_lock_engine = create_lock_engine(settings)
             cleanup.push_async_callback(app.state.db_lock_engine.dispose)
+            app.state.db_sessions = create_session_factory(app.state.db_engine)
+            app.state.redis = create_redis_client(settings)
             cleanup.push_async_callback(app.state.redis.aclose)
-            app.state.conversations = _conversation_service(app, cleanup)
-            yield
-
-    def _conversation_service(app: FastAPI, cleanup: AsyncExitStack) -> ConversationService | None:
-        # Answers chat messages right after they arrive (the worker's recover() is
-        # the safety net). Without a TMS key it cannot: the API still serves the rest.
-        if settings.tms_api_key is None:
-            logger.warning("TMS_API_KEY is not set: chat messages are stored but not answered")
-            return None
-        tms = create_tms_client(settings, app.state.redis)
-        cleanup.push_async_callback(tms.aclose)
-        # Evaluator cases (Phase 15) read and write with their tenant's own key.
-        app.state.eval_tenants = create_eval_tenants(
-            settings, app.state.redis, app.state.db_sessions
-        )
-        cleanup.push_async_callback(app.state.eval_tenants.aclose)
-        llm_http = httpx2.AsyncClient()  # GeminiClient sets its own per-call timeout
-        cleanup.push_async_callback(llm_http.aclose)
-        return build_conversation_service(
-            settings,
-            sessions=app.state.db_sessions,
-            lock_engine=app.state.db_lock_engine,
-            tms=tms,
-            llm=build_llm_client(settings, http=llm_http),
-            tenants=app.state.eval_tenants,
-        )
+            app.state.password_hash_limiter = anyio.CapacityLimiter(PASSWORD_HASH_CONCURRENCY)
+            app.state.conversations = None
+            if settings.tms_api_key is None:
+                logger.warning("TMS_API_KEY is not set: chat messages are stored but not answered")
+                yield
+                return
+            clients = await cleanup.enter_async_context(
+                open_runtime_clients(settings, app.state.redis, app.state.db_sessions)
+            )
+            app.state.eval_tenants = clients.tenants
+            app.state.conversations = build_conversation_service(
+                settings,
+                sessions=app.state.db_sessions,
+                lock_engine=app.state.db_lock_engine,
+                tms=clients.tms,
+                llm=clients.llm,
+                tenants=clients.tenants,
+            )
+            if settings.enable_embedded_worker:
+                jobs = build_jobs(
+                    settings,
+                    sessions=app.state.db_sessions,
+                    lock_engine=app.state.db_lock_engine,
+                    tms=clients.tms,
+                    llm=clients.llm,
+                    tenants=clients.tenants,
+                )
+                async with embedded_worker(jobs, app.state.db_lock_engine):
+                    yield
+            else:
+                yield
 
     # Interactive docs reveal the full API surface: off wherever it is deployed.
     docs_enabled = settings.app_env not in DEPLOYED_ENVIRONMENTS
