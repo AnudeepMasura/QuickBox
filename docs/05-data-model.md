@@ -90,6 +90,7 @@ erDiagram
 | `suppressions` | customer who said STOP | STOP handling (6, 7) |
 | `ops_users` | ops staff account (no customer data) | `python -m app.cli.create_ops_user` (7), `manage_ops_user` (9) |
 | `ops_sessions` | signed-in browser: SHA-256 of the token, expiry | sign-in / sign-out (7) |
+| `brand_policies` | brand with a saved policy (Phase 20; no customer data) | the ops head, `PUT /api/v1/ops/brand-policies` |
 | `case_events` | thing that happened to a case (append-only timeline) | the change's own transaction: case creation and close (`CaseRepository`), outreach, conversation, TMS writes, no-reply, desk (17) |
 
 ## Rules the database enforces
@@ -104,6 +105,7 @@ that asserts the exact constraint name (`tests/integration/test_schema_constrain
 | **At most one pending-or-succeeded re-attempt per case** | partial unique index `uq_tms_actions_live_reattempt_per_case` | R-11: never double-book |
 | A retried write reuses its row and Idempotency-Key | `uq_tms_actions_idempotency_key` | R-11, N-02 |
 | A closed case always has an outcome and a close time; an open one has neither | `ck_ndr_cases_outcome_iff_closed`, `ck_ndr_cases_closed_at_iff_closed` | R-32 (rescue counts stay trustworthy) |
+| A brand policy can only narrow the bot: no STOP or unknown action, at least one known language, a hand-off after 1 or 2 unclear messages, a known tone (Phase 20; tested in `tests/integration/test_brand_policies.py`) | `ck_brand_policies_allowed_actions_known`, `ck_brand_policies_languages_known`, `ck_brand_policies_speaks_a_language`, `ck_brand_policies_hand_off_within_global_limit`, `ck_brand_policies_tone` | R-20 (STOP always honoured), R-34 |
 | No raw phone number can be stored where a hash belongs | `ck_ndr_cases_customer_phone_hash_is_hmac`, `ck_suppressions_phone_hash_is_hmac` (`^[0-9a-f]{64}$`) | R-24, BRIEF:17 |
 | One suppression per customer | `uq_suppressions_phone_hash` | R-20 |
 | One conversation per case | `uq_conversations_case_id` | R-30/31 |

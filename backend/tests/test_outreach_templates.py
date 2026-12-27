@@ -7,6 +7,7 @@ import pytest
 from app.models.enums import Language, ReasonCode
 from app.security.promises import reads_as_a_promise
 from app.services.outreach_templates import opener, opening_language, reminder
+from app.workflows.brand_policy import Tone
 
 DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 TAMIL = re.compile(r"[\u0B80-\u0BFF]")
@@ -82,3 +83,59 @@ def test_no_message_promises_money_or_free_delivery(language: Language) -> None:
     # R-21 / K4, with the send path's own check: a template that tripped it would
     # hand every case to the desk instead of messaging the customer.
     assert not [text for text in texts if reads_as_a_promise(text)]
+
+
+# ---------- Phase 20: the brand's tone and languages ----------
+
+FRIENDLY_EN = "Hi Asha, this is Dellivery about your Test Brand order. "
+
+
+def test_the_friendly_tone_is_the_wording_we_always_sent() -> None:
+    assert opener(Language.EN, ReasonCode.ADDRESS_ISSUE, name="Asha", brand="Test Brand") == (
+        opener(
+            Language.EN,
+            ReasonCode.ADDRESS_ISSUE,
+            name="Asha",
+            brand="Test Brand",
+            tone=Tone.FRIENDLY,
+        )
+    )
+    assert opener(
+        Language.EN, ReasonCode.ADDRESS_ISSUE, name="Asha", brand="Test Brand"
+    ).startswith(FRIENDLY_EN)
+
+
+@pytest.mark.parametrize("language", list(Language))
+def test_a_formal_tone_changes_only_the_greeting(language: Language) -> None:
+    def both(tone: Tone) -> tuple[str, str]:
+        return (
+            opener(language, ReasonCode.COD_NOT_READY, name="Asha", brand="B", tone=tone),
+            reminder(language, name="Asha", brand="B", tone=tone),
+        )
+
+    friendly, formal = both(Tone.FRIENDLY), both(Tone.FORMAL)
+
+    for friendly_text, formal_text in zip(friendly, formal, strict=True):
+        assert formal_text != friendly_text
+        # Everything after the greeting's comma is the same reviewed text.
+        assert formal_text.split(",", 1)[1] == friendly_text.split(",", 1)[1]
+        assert "Asha" in formal_text and "STOP" in formal_text
+        assert not reads_as_a_promise(formal_text)
+        assert bool(DEVANAGARI.search(formal_text)) is (language is Language.HI)
+        assert bool(TAMIL.search(formal_text)) is (language is Language.TA)
+
+
+def test_braces_in_a_name_stay_text_in_the_formal_greeting() -> None:
+    text = opener(
+        Language.EN, ReasonCode.ADDRESS_ISSUE, name="{brand}", brand="B", tone=Tone.FORMAL
+    )
+
+    assert text.startswith("Dear {brand},")
+
+
+def test_the_opener_uses_a_language_the_brand_offers() -> None:
+    offered = frozenset({Language.EN, Language.HI})
+
+    assert opening_language(None, "Chennai", offered=offered) is Language.EN  # Tamil city
+    assert opening_language(Language.HI, "Chennai", offered=offered) is Language.HI
+    assert opening_language(Language.TA, "Pune", offered=frozenset({Language.HI})) is Language.HI

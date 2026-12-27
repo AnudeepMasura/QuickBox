@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 
-export function DeskNavLink({ href, children }: { href: "/desk" | "/metrics"; children: ReactNode }) {
+export function DeskNavLink({ href, children }: { href: "/desk" | "/metrics" | "/brands"; children: ReactNode }) {
   const pathname = usePathname();
   const current = pathname === href || pathname.startsWith(`${href}/`);
   return (

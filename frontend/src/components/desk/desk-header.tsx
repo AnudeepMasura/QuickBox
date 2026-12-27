@@ -17,7 +17,12 @@ async function UserArea() {
     <>
       <nav aria-label="Desk pages" className="flex items-center gap-1">
         <DeskNavLink href="/desk">Conversations</DeskNavLink>
-        {user.role === "ops_head" ? <DeskNavLink href="/metrics">Numbers</DeskNavLink> : null}
+        {user.role === "ops_head" ? (
+          <>
+            <DeskNavLink href="/metrics">Numbers</DeskNavLink>
+            <DeskNavLink href="/brands">Brand policies</DeskNavLink>
+          </>
+        ) : null}
       </nav>
       <div className="ml-auto flex items-center gap-3">
         <p className="hidden text-sm leading-tight sm:block">

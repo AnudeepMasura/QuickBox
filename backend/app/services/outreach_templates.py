@@ -10,7 +10,7 @@ The Hindi, Hinglish and Tamil wording should get a native speaker's review
 before real customers see it.
 """
 
-from app.models.enums import Language, ReasonCode
+from app.models.enums import Language, ReasonCode, Tone
 
 # docs/02-pilot-data.md "Language by city": each pilot city has exactly one
 # non-null preferred_language, so a missing one defaults from the city (A9).
@@ -29,20 +29,45 @@ CITY_LANGUAGES: dict[str, Language] = {
 FALLBACK_LANGUAGE = Language.EN
 
 
-def opening_language(preferred: Language | None, city: str) -> Language:
-    """The language of our first message. The customer's own reply language wins later."""
-    if preferred is not None:
+def opening_language(
+    preferred: Language | None, city: str, *, offered: frozenset[Language] = frozenset(Language)
+) -> Language:
+    """The language of our first message. The customer's own reply language wins later.
+
+    `offered`: the brand's languages (Phase 20). Outside them, the first one it offers,
+    in the enum's order (English first).
+    """
+    if preferred is None:
+        preferred = CITY_LANGUAGES.get(city.strip().casefold(), FALLBACK_LANGUAGE)
+    if preferred in offered:
         return preferred
-    return CITY_LANGUAGES.get(city.strip().casefold(), FALLBACK_LANGUAGE)
+    return next((language for language in Language if language in offered), FALLBACK_LANGUAGE)
+
+
+# The brand's tone (Phase 20) changes only how we greet; the rest is one reviewed text.
+_SALUTATION: dict[Tone, dict[Language, str]] = {
+    Tone.FRIENDLY: {
+        Language.EN: "Hi {name}",
+        Language.HI: "नमस्ते {name}",
+        Language.HINGLISH: "Namaste {name}",
+        Language.TA: "வணக்கம் {name}",
+    },
+    Tone.FORMAL: {
+        Language.EN: "Dear {name}",
+        Language.HI: "नमस्ते {name} जी",
+        Language.HINGLISH: "Namaste {name} ji",
+        Language.TA: "வணக்கம் {name} அவர்களே",
+    },
+}
 
 
 _GREETING: dict[Language, str] = {
-    Language.EN: "Hi {name}, this is Dellivery about your {brand} order.",
-    Language.HI: "नमस्ते {name}, हम Dellivery से आपके {brand} ऑर्डर के बारे में बात कर रहे हैं।",
+    Language.EN: "{salutation}, this is Dellivery about your {brand} order.",
+    Language.HI: "{salutation}, हम Dellivery से आपके {brand} ऑर्डर के बारे में बात कर रहे हैं।",
     Language.HINGLISH: (
-        "Namaste {name}, hum Dellivery se aapke {brand} order ke baare mein baat kar rahe hain."
+        "{salutation}, hum Dellivery se aapke {brand} order ke baare mein baat kar rahe hain."
     ),
-    Language.TA: ("வணக்கம் {name}, உங்கள் {brand} ஆர்டர் பற்றி Dellivery-இலிருந்து தொடர்பு கொள்கிறோம்."),
+    Language.TA: "{salutation}, உங்கள் {brand} ஆர்டர் பற்றி Dellivery-இலிருந்து தொடர்பு கொள்கிறோம்.",
 }
 
 _WHAT_HAPPENED: dict[Language, dict[ReasonCode, str]] = {
@@ -108,31 +133,37 @@ _ASK: dict[Language, str] = {
 
 _REMINDER: dict[Language, str] = {
     Language.EN: (
-        "Hi {name}, a reminder about your {brand} delivery. "
+        "{salutation}, a reminder about your {brand} delivery. "
         "Reply here so we can arrange it. Reply STOP to stop messages."
     ),
     Language.HI: (
-        "नमस्ते {name}, आपके {brand} ऑर्डर की डिलीवरी के बारे में याद दिला रहे हैं। "
+        "{salutation}, आपके {brand} ऑर्डर की डिलीवरी के बारे में याद दिला रहे हैं। "
         "यहाँ जवाब दें ताकि हम इसे आगे बढ़ा सकें। मैसेज बंद करने के लिए STOP लिखें।"
     ),
     Language.HINGLISH: (
-        "Namaste {name}, aapke {brand} order ki delivery ke baare mein yaad dila rahe hain. "
+        "{salutation}, aapke {brand} order ki delivery ke baare mein yaad dila rahe hain. "
         "Yahan reply karein taaki hum ise aage badha sakein. "
         "Messages band karne ke liye STOP likhein."
     ),
     Language.TA: (
-        "வணக்கம் {name}, உங்கள் {brand} ஆர்டர் டெலிவரி பற்றி நினைவூட்டுகிறோம். "
+        "{salutation}, உங்கள் {brand} ஆர்டர் டெலிவரி பற்றி நினைவூட்டுகிறோம். "
         "நாங்கள் ஏற்பாடு செய்ய இங்கே பதில் அளியுங்கள். "
         "செய்திகளை நிறுத்த STOP என்று அனுப்புங்கள்."
     ),
 }
 
 
-def opener(language: Language, reason: ReasonCode, *, name: str, brand: str) -> str:
+def opener(
+    language: Language, reason: ReasonCode, *, name: str, brand: str, tone: Tone = Tone.FRIENDLY
+) -> str:
     # format() never re-parses the values, so braces in a name stay text.
-    greeting = _GREETING[language].format(name=name, brand=brand)
+    greeting = _GREETING[language].format(salutation=_salutation(language, tone, name), brand=brand)
     return f"{greeting} {_WHAT_HAPPENED[language][reason]} {_ASK[language]}"
 
 
-def reminder(language: Language, *, name: str, brand: str) -> str:
-    return _REMINDER[language].format(name=name, brand=brand)
+def reminder(language: Language, *, name: str, brand: str, tone: Tone = Tone.FRIENDLY) -> str:
+    return _REMINDER[language].format(salutation=_salutation(language, tone, name), brand=brand)
+
+
+def _salutation(language: Language, tone: Tone, name: str) -> str:
+    return _SALUTATION[tone][language].format(name=name)

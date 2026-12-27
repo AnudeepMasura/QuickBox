@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import DEPLOYED_ENVIRONMENTS, Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory
 from app.integrations.tms.schemas import PAYMENT_MODE_COD
-from app.models import CaseEvent, Conversation, Message, NdrCase, TmsAction
+from app.models import BrandPolicyRecord, CaseEvent, Conversation, Message, NdrCase, TmsAction
 from app.models.enums import Language, ReasonCode
 from app.models.suppression import Suppression
 from app.repositories.cases import CaseRepository
@@ -105,6 +105,10 @@ async def remove_demo(sessions: async_sessionmaker[AsyncSession]) -> int:
         await session.execute(delete(CaseEvent).where(CaseEvent.case_id.in_(demo)))
         # A demo opt-out names a demo phone hash only: no real customer's STOP goes.
         await session.execute(delete(Suppression).where(Suppression.source_case_id.in_(demo)))
+        # A policy set for the synthetic brand during a demo goes too (Phase 20).
+        await session.execute(
+            delete(BrandPolicyRecord).where(BrandPolicyRecord.brand == DEMO_BRAND)
+        )
         removed = await session.execute(
             delete(NdrCase)
             .where(NdrCase.tms_ndr_id.startswith(DEMO_NDR_PREFIX))

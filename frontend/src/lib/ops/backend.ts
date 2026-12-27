@@ -13,11 +13,15 @@ import { NO_FILTERS, type DeskQuery } from "@/lib/ops/search";
 import { isSessionToken } from "@/lib/ops/session";
 import {
   isBrandList,
+  isBrandPolicy,
+  isBrandPolicyList,
   isConversationDetail,
   isConversationId,
   isConversationPage,
   isOpsMetrics,
   isOpsUser,
+  type BrandPolicy,
+  type BrandPolicyChange,
   type ConversationDetail,
   type ConversationPage,
   type OpsMetrics,
@@ -37,6 +41,7 @@ export const ME_PATH = "/api/v1/auth/me";
 export const CONVERSATIONS_PATH = "/api/v1/ops/conversations";
 export const METRICS_PATH = "/api/v1/ops/metrics";
 export const BRANDS_PATH = "/api/v1/ops/brands";
+export const BRAND_POLICIES_PATH = "/api/v1/ops/brand-policies";
 
 // Same limits as the backend's LoginRequest, in code points like Python's len().
 export const MAX_USERNAME_LENGTH = 64;
@@ -81,6 +86,19 @@ export type MetricsOutcome =
   | { kind: "ok"; metrics: OpsMetrics }
   | Unauthorized
   | { kind: "forbidden" }
+  | Unavailable;
+
+export type BrandPoliciesOutcome =
+  | { kind: "ok"; brands: BrandPolicy[] }
+  | Unauthorized
+  | { kind: "forbidden" }
+  | Unavailable;
+export type SavePolicyOutcome =
+  | { kind: "ok"; policy: BrandPolicy }
+  | Unauthorized
+  | { kind: "forbidden" }
+  | { kind: "not_found" }
+  | { kind: "invalid" }
   | Unavailable;
 
 const HTTP_OK = 200;
@@ -266,6 +284,45 @@ export async function listBrands(client: ApiClient, token: string | undefined): 
   const response = await reach(() => client.get(BRANDS_PATH, bearer(token)));
   if (response?.status === HTTP_OK && isBrandList(response.body)) return response.body.brands;
   return [];
+}
+
+export async function listBrandPolicies(
+  client: ApiClient,
+  token: string | undefined,
+): Promise<BrandPoliciesOutcome> {
+  if (!isSessionToken(token)) return { kind: "unauthorized" };
+  const response = await reach(() => client.get(BRAND_POLICIES_PATH, bearer(token)));
+  if (response === null) return { kind: "unavailable" };
+  if (response.status === HTTP_UNAUTHORIZED) return { kind: "unauthorized" };
+  if (response.status === HTTP_FORBIDDEN) return { kind: "forbidden" };
+  if (response.status === HTTP_OK && isBrandPolicyList(response.body)) {
+    return { kind: "ok", brands: response.body.brands };
+  }
+  return { kind: "unavailable" };
+}
+
+export async function saveBrandPolicy(
+  client: ApiClient,
+  token: string | undefined,
+  change: BrandPolicyChange,
+): Promise<SavePolicyOutcome> {
+  if (!isSessionToken(token)) return { kind: "unauthorized" };
+  const response = await reach(() => client.put(BRAND_POLICIES_PATH, change, bearer(token)));
+  if (response === null) return { kind: "unavailable" };
+  switch (response.status) {
+    case HTTP_OK:
+      return isBrandPolicy(response.body) ? { kind: "ok", policy: response.body } : { kind: "unavailable" };
+    case HTTP_UNAUTHORIZED:
+      return { kind: "unauthorized" };
+    case HTTP_FORBIDDEN:
+      return { kind: "forbidden" };
+    case HTTP_NOT_FOUND:
+      return { kind: "not_found" };
+    case HTTP_UNPROCESSABLE:
+      return { kind: "invalid" };
+    default:
+      return { kind: "unavailable" };
+  }
 }
 
 function errorCode(body: unknown): unknown {

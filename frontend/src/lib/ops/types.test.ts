@@ -2,13 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import {
   isBrandList,
+  isBrandPolicy,
+  isBrandPolicyList,
   isConversationDetail,
   isConversationId,
   isConversationPage,
   isOpsMetrics,
   isOpsUser,
 } from "@/lib/ops/types";
-import { DETAIL, METRICS, PAGE, SUMMARY } from "@/lib/ops/fixtures";
+import { BRAND_POLICY, DEFAULT_BRAND_POLICY, DETAIL, METRICS, PAGE, SUMMARY } from "@/lib/ops/fixtures";
 
 describe("isOpsUser", () => {
   it("accepts a username and a known role", () => {
@@ -132,5 +134,31 @@ describe("isBrandList", () => {
 
   it.each([null, {}, { brands: "Alpha" }, { brands: [1] }])("refuses %j", (value) => {
     expect(isBrandList(value)).toBe(false);
+  });
+});
+
+describe("isBrandPolicyList", () => {
+  it("accepts the brands with their policies", () => {
+    expect(isBrandPolicyList({ brands: [BRAND_POLICY, DEFAULT_BRAND_POLICY] })).toBe(true);
+    expect(isBrandPolicyList({ brands: [] })).toBe(true);
+  });
+
+  it.each([
+    ["no list", {}],
+    ["an unknown tone", { brands: [{ ...BRAND_POLICY, tone: "sarcastic" }] }],
+    ["STOP as a brand action", { brands: [{ ...BRAND_POLICY, allowed_actions: ["opt_out"] }] }],
+    ["no language", { brands: [{ ...BRAND_POLICY, languages: [] }] }],
+    ["an unknown language", { brands: [{ ...BRAND_POLICY, languages: ["fr"] }] }],
+    ["a later hand-off than global", { brands: [{ ...BRAND_POLICY, hand_off_after_unclear: 3 }] }],
+    ["no hand-off at all", { brands: [{ ...BRAND_POLICY, hand_off_after_unclear: 0 }] }],
+    ["a bad time", { brands: [{ ...BRAND_POLICY, updated_at: "yesterday" }] }],
+    ["a missing flag", { brands: [{ ...BRAND_POLICY, configured: undefined }] }],
+  ])("refuses %s", (_name, value) => {
+    expect(isBrandPolicyList(value)).toBe(false);
+  });
+
+  it("checks a single saved policy the same way", () => {
+    expect(isBrandPolicy(BRAND_POLICY)).toBe(true);
+    expect(isBrandPolicy({ ...BRAND_POLICY, brand: "" })).toBe(false);
   });
 });

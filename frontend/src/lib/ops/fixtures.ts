@@ -96,3 +96,24 @@ export const METRICS = {
   median_minutes_to_resolve: 95,
   median_minutes_to_first_contact: 12,
 };
+
+/** A brand's policy as GET /api/v1/ops/brand-policies lists it: synthetic. */
+export const BRAND_POLICY = {
+  brand: "Test Brand",
+  tone: "formal",
+  allowed_actions: ["reattempt", "rto"],
+  languages: ["en", "hi"],
+  hand_off_after_unclear: 1,
+  configured: true,
+  updated_at: "2026-12-26T10:00:00Z",
+};
+
+export const DEFAULT_BRAND_POLICY = {
+  brand: "Other Brand",
+  tone: "friendly",
+  allowed_actions: ["address_update", "prepaid_switch", "reattempt", "rto"],
+  languages: ["en", "hi", "hinglish", "ta"],
+  hand_off_after_unclear: 2,
+  configured: false,
+  updated_at: null,
+};

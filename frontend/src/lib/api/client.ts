@@ -40,6 +40,7 @@ export interface RequestOptions {
 export interface ApiClient {
   get(path: string, options?: RequestOptions): Promise<ApiResponse>;
   post(path: string, body: unknown, options?: RequestOptions): Promise<ApiResponse>;
+  put(path: string, body: unknown, options?: RequestOptions): Promise<ApiResponse>;
 }
 
 export interface ApiClientOptions {
@@ -57,7 +58,7 @@ export function createApiClient({
   const root = baseUrl.replace(/\/+$/, "");
 
   async function send(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT",
     path: string,
     body: unknown,
     options: RequestOptions = {},
@@ -105,5 +106,6 @@ export function createApiClient({
   return {
     get: (path, options) => send("GET", path, undefined, options),
     post: (path, body, options) => send("POST", path, body, options),
+    put: (path, body, options) => send("PUT", path, body, options),
   };
 }

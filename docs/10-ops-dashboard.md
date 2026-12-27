@@ -14,6 +14,7 @@ shipment. If it's more than ten rupees I need a story for finance."
 | `/desk` | desk, ops head | The list: tabs, search by AWB, filters, older pages. Refreshes every 10 s. |
 | `/desk/<conversation id>` | desk, ops head | The list beside the conversation: case slip with the case history, thread with desk notes, actions. Refreshes every 4 s. On a narrow screen only the conversation shows, with a link back. |
 | `/metrics` | ops head | The numbers. A desk user sees "Only the ops head sees these numbers." Refreshes every 60 s. |
+| `/brands` | ops head | Brand policies (Phase 20): per brand, the tone, what the bot may do on its own, its languages and when it hands off. A desk user sees "Only the ops head sets brand policies." |
 
 The pages live in the `src/app/(desk)` route group, with their own fonts and no
 customer branding. Signed out, every desk page except `/login` sends you to `/login`.
@@ -184,6 +185,30 @@ envelope `{"error": {"code", "message", "request_id"}}`.
 | `POST /conversations/{id}/messages` | `{text}`: the customer chat's rules (1,000 characters, no NUL). `204`. |
 | `POST /conversations/{id}/close` | `204`. |
 | `GET /metrics` | The figures above; money as strings (`"8.75"`), `null` when unknown. `403` for a desk user. |
+| `GET /brand-policies` | `{brands[]}`: every brand with a case or a saved policy, by name, each `{brand, tone, allowed_actions[], languages[], hand_off_after_unclear, configured, updated_at}` (lists sorted; `configured: false` and `updated_at: null` where the default applies). `403` for a desk user. |
+| `PUT /brand-policies` | The whole policy, every field named (`extra` fields refused): `{brand, tone, allowed_actions[], languages[], hand_off_after_unclear}`. `200` with the saved entry; `404 unknown_brand` when no case and no saved policy has that exact name (a typo would apply to nobody); `422` outside the limits (an unknown or STOP action, no language, a hand-off later than 2, a name with control characters). `403` for a desk user. |
+
+## Brand policies (Phase 20)
+
+A brand can only **narrow** what the bot does. Its policy (`app/workflows/brand_policy.py`,
+table `brand_policies`, one row per configured brand) has four settings:
+
+| Setting | Default | Effect |
+|---|---|---|
+| Tone | friendly | Only the greeting of the opener and the reminder: "Hi Asha" or "Dear Asha" ("नमस्ते Asha जी", "Namaste Asha ji", "வணக்கம் Asha அவர்களே"). Every other text is the one reviewed reply. |
+| Allowed actions | all four | Re-attempt, address change, prepaid switch, return (RTO). A request for an action left out goes to the desk (`brand_policy` on the timeline), with no read-back and no write. |
+| Languages | all four | The opener uses the customer's language if offered, else the first offered one (English first). A customer who writes in another language goes to the desk. |
+| Hand off after | 2 unclear messages | 1 or 2. Never more than the global 2. |
+
+Global safety is not a setting, so no brand can switch it off: STOP is always honoured (the
+opt-out is no brand action, and the database refuses it in `allowed_actions`); every write is
+read back and confirmed; nothing is promised; abuse ends politely; no phone number or address
+reaches the LLM. These run before the brand check in `decide`.
+
+The policy is read again for every customer message, every opener and every reminder, and
+checked again when a "yes" confirms a read-back: a read-back sent before the ops head took an
+action away confirms nothing. Who saved a policy and when is on the row (`updated_by`,
+`updated_at`). The table holds no customer data, so retention does not touch it.
 
 ## How the pages reach the API
 

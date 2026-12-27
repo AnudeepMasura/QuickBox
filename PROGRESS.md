@@ -25,6 +25,7 @@ verified. Never record a result that was not observed.
 | 17 | Case timeline and ops metrics (final audit, 3 of 8) | **Done**: an append-only timeline per shipment (18 event kinds, closed values only, written in the same transaction as the change) on the conversation screen; funnel numbers that name their denominators (contacted, closed, rescued as a share of contacted and of NDRs, handed to a person, returns confirmed, median time to first contact and to close against the 30 min and 2 h targets; deliveries marked not available); list filters by brand, failure reason, language and status. Found and fixed on the way: demo data removal broken by the new table, a timeline shape the desk refused (caught by the browser tests). See below |
 | 18 | Conversation workflows and safety (final audit, 4 of 8) | **Done**: the 13 client rules audited against code and tests (matrix in docs/07); abuse aimed at us now settled by the rules (pack 4/20 → 20/20, held-out 61 → 62/62; caveat: rule written after seeing the failures), the brand's own name excluded; the landmark now required before the pincode check; a refusal repeated at the RTO read-back marks the RTO ("if they insist"); 14 address formats that reached the LLM now withheld (village/post, c/o, "deliver to <place>", my office, moving house in HI/TA); names in another script redacted; tests for injection, change of mind, Tamil PII. One known timing test still fails, on the Phase 17 code too. See below |
 | 19 | Real Gemini verification (final audit, 5 of 8) | **Done except the live run, blocked on a key** (none configured; nothing simulated). Every replay now prints LLM calls, failed calls, tokens and the INR cost (or why it is missing); a second held-out set of 45 conversations, committed before its first run and fingerprinted: first run rules only **37/45**, oracle 42/45; it found a wrong-day booking when a message names two days, a "Yes, return it" not taken and two opt-out wordings only an LLM caught, all fixed test-first (40/45, 43/45 after, not held-out any more); pack 300/300 and v1 62/62 unchanged. Volume and cost of a live run disclosed in docs/11. See below |
+| 20 | Brand policies (final audit, 6 of 8) | **Done**: per-brand tone, allowed actions, languages and hand-off, stored (`brand_policies`, DB CHECKs), served (`GET`/`PUT /api/v1/ops/brand-policies`, ops head only) and set on a new `/brands` page; a brand only narrows the bot, global safety (STOP, read-back, no promise, PII) is not a setting; checked again at every message, opener, reminder and yes. Pincode check and Hindi/Tamil script replies verified (already tested). Voice: not built (no provider or credentials). Found and fixed: `updated_at` never moved on an upsert. See below |
 
 ---
 
@@ -2588,3 +2589,48 @@ most in every conversation; idempotent retries are covered by
 
 - Live Gemini runs: blocked on a key and on the user's approval (above).
 - Not pushed (the user's approval is needed for a push).
+
+## Phase 20: Brand policies (final audit, 6 of 8)
+
+**Date:** 2026-12-27. **Status: done** (voice not built: no provider, credentials or approval).
+
+### What changed
+
+- **Policy model** (`app/workflows/brand_policy.py`): tone (friendly or formal), allowed
+  actions (re-attempt, address, prepaid switch, RTO), languages (at least one), hand-off after
+  1 or 2 unclear messages. Default = the old behaviour. The opt-out is no brand action.
+- **Pure policy** (`decide(..., brand=)`): STOP, abuse, then the brand's language check; an
+  action the brand leaves out goes to the desk (`EscalationReason.BRAND_POLICY`) with no
+  read-back and no write; a "yes" and an RTO insistence are checked against the policy again.
+- **Wiring**: `ConversationService` reads the policy for every message; outreach uses its tone
+  and an offered language; the reminder uses its tone. Tone changes only the greeting.
+- **Storage**: table `brand_policies` (migration `0010`), CHECKs refuse STOP or unknown
+  actions, no or unknown languages, a hand-off later than 2, an unknown tone. No customer
+  data, so retention is unchanged. Demo removal also resets the demo brand's policy.
+- **API**: `GET` and `PUT /api/v1/ops/brand-policies`, ops head only; the PUT names every
+  field (unknown ones refused), `404 unknown_brand` for a name no case has (a typo would apply
+  to nobody), `updated_by` records who saved it.
+- **Frontend**: `/brands` (ops head; nav link "Brand policies"), one form per brand, the four
+  always-on rules shown above them; `ESCALATION_REASONS` and the timeline label know
+  `brand_policy`; the API client gained `put`.
+- **Bug found and fixed (test first)**: `ON CONFLICT DO UPDATE` skips a column's `onupdate`,
+  so `updated_at` never moved after the first save. The upsert now sets it.
+- **Bonus checks**: pincode check before any address write (8 integration tests) and replies
+  in each language's own script (`test_each_language_is_written_in_its_own_script`): present.
+  **Voice: not implemented**; nothing simulated.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Backend suite | **2267 passed, 4 skipped, 1 failed**: `test_two_evaluators_at_once_each_use_only_their_own_tenant`, then 35/35 in its file on 3 reruns. Diagnosed this time: every assertion passed; the error is raised afterwards by the event loop, `ConnectionResetError` (WinError 10054) from Windows' asyncio proactor `shutdown()` on a socket the other end (WSL's localhost relay to Postgres/Redis) already reset. An environment flake in teardown, not a product bug; left visible, not suppressed. |
+| New tests | 7 conversation, 2 outreach, 1 reminder, 3 repository, 7 DB-constraint (exact names), 17 API, 1 demo-data; frontend 45 new unit tests |
+| Frontend | Vitest **446 passed**; `typecheck` and `lint` clean |
+| `evals.rules` | unchanged, every check 100 % |
+| Replays, rules only | pack **300/300** (writes 224/224), v1 **62/62**, v2 **40/45**: unchanged |
+| Not run | `npm run build` and the browser tests (`npm run e2e`, a new brands test added): the build was stopped at the user's request to save time. Run both before deploying. |
+
+### Open
+
+- Voice: needs a provider, credentials and approval.
+- Not pushed.

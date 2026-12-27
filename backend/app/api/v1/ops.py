@@ -1,9 +1,10 @@
 """The ops dashboard (Phase 9). HTTP only: logic is in DeskService and OpsMetricsService.
 
 Every route needs a signed-in ops user (tests/test_route_guards.py); the numbers
-need the ops head. After a desk action, ConversationService handles any customer
-message that arrived meanwhile: that message's own handling found the conversation
-lock taken by the desk and left it (docs/10-ops-dashboard.md).
+and the brand policies (Phase 20) need the ops head. After a desk action,
+ConversationService handles any customer message that arrived meanwhile: that
+message's own handling found the conversation lock taken by the desk and left it
+(docs/10-ops-dashboard.md).
 """
 
 import uuid
@@ -14,10 +15,16 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 
 from app.api.auth import CurrentOpsUser, require_role
-from app.api.deps import ConversationServiceDep, DeskServiceDep, OpsMetricsServiceDep
+from app.api.deps import (
+    BrandPolicyServiceDep,
+    ConversationServiceDep,
+    DeskServiceDep,
+    OpsMetricsServiceDep,
+)
 from app.core.errors import CodedHTTPException
 from app.models.case import BRAND_MAX_LENGTH, TMS_ID_MAX_LENGTH
 from app.models.enums import CaseStatus, Language, OpsRole, ReasonCode
+from app.schemas.brand_policies import BrandPolicyIn, BrandPolicyList, BrandPolicyOut
 from app.schemas.ops import (
     MAX_CURSOR_LENGTH,
     BrandList,
@@ -30,6 +37,7 @@ from app.schemas.ops import (
     OpsMetrics,
     PageCursor,
 )
+from app.services.brand_policies import UnknownBrandError
 from app.services.conversation import ConversationService
 from app.services.customer_chat import answer_in_background
 from app.services.desk import (
@@ -40,6 +48,7 @@ from app.services.desk import (
     CustomerOptedOutError,
     NotYourConversationError,
 )
+from app.services.ops_auth import OpsIdentity
 
 MAX_PAGE_SIZE = 100
 # AWBs and cursors are plain tokens; anything else is a typo or a probe.
@@ -142,6 +151,26 @@ async def close(
 @router.get("/metrics", dependencies=[Depends(require_role(OpsRole.OPS_HEAD))])
 async def metrics(service: OpsMetricsServiceDep) -> OpsMetrics:
     return await service.snapshot()
+
+
+OpsHead = Annotated[OpsIdentity, Depends(require_role(OpsRole.OPS_HEAD))]
+
+
+@router.get("/brand-policies", dependencies=[Depends(require_role(OpsRole.OPS_HEAD))])
+async def list_brand_policies(service: BrandPolicyServiceDep) -> BrandPolicyList:
+    return BrandPolicyList(brands=await service.listing())
+
+
+@router.put("/brand-policies")
+async def set_brand_policy(
+    change: BrandPolicyIn, user: OpsHead, service: BrandPolicyServiceDep
+) -> BrandPolicyOut:
+    try:
+        return await service.save(change, author_id=user.id)
+    except UnknownBrandError:
+        raise CodedHTTPException(
+            status.HTTP_404_NOT_FOUND, "unknown_brand", "No case has this brand."
+        ) from None
 
 
 def _handle_waiting_messages(

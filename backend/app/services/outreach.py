@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import NdrCase
 from app.models.enums import CaseEventKind, CaseOutcome, CaseStatus
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.case_events import CaseEventRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
@@ -95,7 +96,8 @@ class OutreachService:
             if await SuppressionRepository(session).is_suppressed(case.customer_phone_hash):
                 await CaseRepository(session).close(case.id, CaseOutcome.SUPPRESSED)
                 return _Contact.SUPPRESSED
-            language = opening_language(case.preferred_language, case.city)
+            brand = await BrandPolicyRepository(session).policy_for(case.brand)
+            language = opening_language(case.preferred_language, case.city, offered=brand.languages)
             conversation = await ConversationRepository(session).open(case.id, language=language)
             # Before the send: a blocked opener hands the case to the desk, and that sticks.
             case.status = CaseStatus.IN_PROGRESS
@@ -103,7 +105,13 @@ class OutreachService:
                 session,
                 conversation,
                 case,
-                opener(language, case.reason_code, name=case.customer_name, brand=case.brand),
+                opener(
+                    language,
+                    case.reason_code,
+                    name=case.customer_name,
+                    brand=case.brand,
+                    tone=brand.tone,
+                ),
             )
             if sent is not None:
                 await CaseEventRepository(session).add(case.id, CaseEventKind.CONTACTED)

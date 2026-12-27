@@ -34,6 +34,11 @@ from app.integrations.tms.schemas import (
 )
 from app.models.enums import CaseOutcome, ConversationStage, EscalationReason, TmsActionType
 from app.nlu.address import AddressParse
+from app.workflows.brand_policy import (
+    DEFAULT_BRAND_POLICY,
+    MAX_UNCLEAR_BEFORE_HAND_OFF,
+    BrandPolicy,
+)
 from app.workflows.replies import Reply
 from app.workflows.state import ConversationState, Draft
 
@@ -67,6 +72,23 @@ MAX_PINCODE_CHECKS = 3
 
 # Internal notes for the desk (sender "system"); never shown to the customer.
 NOTE_UNCLEAR = "The bot did not understand two messages in a row: handed to the ops desk."
+NOTE_UNCLEAR_AT_ONCE = (
+    "The bot did not understand a message, and the brand's policy hands off at once: "
+    "handed to the ops desk."
+)
+NOTE_ACTION_NOT_ALLOWED = (
+    "The brand's policy does not let the bot {action} on its own: handed to the ops desk."
+)
+NOTE_LANGUAGE_NOT_OFFERED = (
+    "The brand's policy does not offer the customer's language ({language}) for the bot: "
+    "handed to the ops desk."
+)
+_ACTION_WORDS: dict[TmsActionType, str] = {
+    TmsActionType.REATTEMPT: "book a re-attempt",
+    TmsActionType.ADDRESS_UPDATE: "change the address",
+    TmsActionType.PAYMENT_MODE: "switch to prepaid",
+    TmsActionType.RTO: "mark a return (RTO)",
+}
 NOTE_ASKED_FOR_A_PERSON = "The customer asked for a person: handed to the ops desk."
 NOTE_WRITE_REFUSED = "The TMS did not accept the change ({code}): handed to the ops desk."
 NOTE_WRITE_STUCK = (
@@ -149,8 +171,15 @@ def abandon_write(state: ConversationState) -> Decision:
 
 
 def decide(
-    state: ConversationState, understanding: Understanding, *, now: datetime, message_id: int
+    state: ConversationState,
+    understanding: Understanding,
+    *,
+    now: datetime,
+    message_id: int,
+    brand: BrandPolicy = DEFAULT_BRAND_POLICY,
 ) -> Decision:
+    """`brand`: the case's brand policy (Phase 20). It only narrows what the bot does;
+    STOP, abuse and the no-promise reply come first, whatever it says."""
     intent = understanding.intent
     if understanding.language is not None and intent not in _LANGUAGE_NEUTRAL:
         state = _with(state, language=understanding.language)
@@ -170,6 +199,9 @@ def decide(
             replies=(Reply.ENDED_POLITELY,),
             close=CaseOutcome.ENDED_POLITELY,
         )
+    if state.language not in brand.languages:
+        note = NOTE_LANGUAGE_NOT_OFFERED.format(language=state.language.value)
+        return _hand_off(state, note, EscalationReason.BRAND_POLICY)
     if intent is Intent.WANTS_HUMAN:
         return _hand_off(state, NOTE_ASKED_FOR_A_PERSON, EscalationReason.ASKED_FOR_A_PERSON)
     if intent is Intent.ASKS_DISCOUNT_OR_REFUND:
@@ -181,17 +213,20 @@ def decide(
         if not _answers_the_read_back(state.draft, message_id):
             # Typed before our read-back reached the customer: show it again.
             return Decision(state, replies=_pending_question(state))
-        return _submit(state, now=now, message_id=message_id)
+        return _submit_if_allowed(state, brand, now=now, message_id=message_id)
     if intent is Intent.DENY and stage is Stage.CONFIRMING:
         return _ask_again(state)
     if intent is Intent.PAY_ONLINE:
-        return _read_back(state, Draft(action=TmsActionType.PAYMENT_MODE))
+        return _read_back_if_allowed(state, Draft(action=TmsActionType.PAYMENT_MODE), brand)
     if intent is Intent.RETURN_ORDER:
         if _insists_on_the_return(state, understanding, message_id):
-            return _submit(state, now=now, message_id=message_id)
-        return _read_back(state, Draft(action=TmsActionType.RTO))
+            return _submit_if_allowed(state, brand, now=now, message_id=message_id)
+        return _read_back_if_allowed(state, Draft(action=TmsActionType.RTO), brand)
+    limit = brand.hand_off_after_unclear
     if intent is Intent.ADDRESS_CHANGE:
-        return _address(state, understanding.address, previous=unclear_count)
+        if not brand.allows(TmsActionType.ADDRESS_UPDATE):
+            return _not_allowed(state, TmsActionType.ADDRESS_UPDATE)
+        return _address(state, understanding.address, previous=unclear_count, limit=limit)
     names_a_time = any(
         value is not None
         for value in (understanding.day_offset, understanding.weekday, understanding.slot)
@@ -201,8 +236,10 @@ def decide(
     if intent is Intent.RESCHEDULE or (
         intent is Intent.UNCLEAR and names_a_time and action in (None, TmsActionType.REATTEMPT)
     ):
+        if not brand.allows(TmsActionType.REATTEMPT):
+            return _not_allowed(state, TmsActionType.REATTEMPT)
         return _schedule(state, understanding, today=ist_today(now))
-    return _unclear(state, previous=unclear_count)
+    return _unclear(state, previous=unclear_count, limit=limit)
 
 
 def opt_out(state: ConversationState, *, now: datetime, message_id: int) -> Decision:
@@ -337,6 +374,28 @@ def _insists_on_the_return(
     )
 
 
+def _submit_if_allowed(
+    state: ConversationState, brand: BrandPolicy, *, now: datetime, message_id: int
+) -> Decision:
+    """Checked again at the write: the brand's policy may have changed since the read-back."""
+    action = _required_action(state.draft)
+    if not brand.allows(action):
+        return _not_allowed(state, action)
+    return _submit(state, now=now, message_id=message_id)
+
+
+def _read_back_if_allowed(state: ConversationState, draft: Draft, brand: BrandPolicy) -> Decision:
+    action = _required_action(draft)
+    if not brand.allows(action):
+        return _not_allowed(state, action)
+    return _read_back(state, draft)
+
+
+def _not_allowed(state: ConversationState, action: TmsActionType) -> Decision:
+    note = NOTE_ACTION_NOT_ALLOWED.format(action=_ACTION_WORDS[action])
+    return _hand_off(state, note, EscalationReason.BRAND_POLICY)
+
+
 def _submit(state: ConversationState, *, now: datetime, message_id: int) -> Decision:
     draft = _changed(state.draft, intent_id=intent_id_for(message_id), submitted_at=now)
     return Decision(_with(state, stage=Stage.SUBMITTING, draft=draft), write=write_request(draft))
@@ -401,13 +460,15 @@ def _named_date(understanding: Understanding, *, today: date) -> date | None:
     return None
 
 
-def _address(state: ConversationState, parse: AddressParse | None, *, previous: int) -> Decision:
+def _address(
+    state: ConversationState, parse: AddressParse | None, *, previous: int, limit: int
+) -> Decision:
     current = state.draft
     if parse is None:
         if state.stage is Stage.COLLECTING_ADDRESS:
             # We already asked for it: count the miss, so a second one in a row
             # goes to the desk instead of asking forever. The parts we have stay.
-            return _unclear(state, previous=previous)
+            return _unclear(state, previous=previous, limit=limit)
         # An address sign the parser could not read into parts: ask for it whole.
         draft = Draft(action=TmsActionType.ADDRESS_UPDATE)
         return Decision(
@@ -445,9 +506,11 @@ def _address(state: ConversationState, parse: AddressParse | None, *, previous: 
     return Decision(counted, check_pincode=draft.pincode)
 
 
-def _unclear(state: ConversationState, *, previous: int) -> Decision:
-    if previous >= 1:
-        return _hand_off(state, NOTE_UNCLEAR, EscalationReason.NOT_UNDERSTOOD)
+def _unclear(state: ConversationState, *, previous: int, limit: int) -> Decision:
+    """`limit`: misses in a row before a person takes over (the brand's, never above 2)."""
+    if previous + 1 >= limit:
+        note = NOTE_UNCLEAR if limit == MAX_UNCLEAR_BEFORE_HAND_OFF else NOTE_UNCLEAR_AT_ONCE
+        return _hand_off(state, note, EscalationReason.NOT_UNDERSTOOD)
     return Decision(
         _with(state, unclear_count=previous + 1),
         replies=(Reply.CLARIFY, *_pending_question(state)),

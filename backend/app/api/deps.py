@@ -14,6 +14,7 @@ from app.core.config import Settings
 from app.core.database import ping_database
 from app.core.redis_client import ping_redis
 from app.security.chat_links import ChatLinkSigner
+from app.services.brand_policies import BrandPolicyService
 from app.services.chat_rate_limit import ChatRateLimit
 from app.services.conversation import ConversationService
 from app.services.customer_chat import CustomerChatService
@@ -89,6 +90,10 @@ def get_ops_metrics_service(request: Request) -> OpsMetricsService:
     return OpsMetricsService(state.db_sessions, prices=LlmPrices.from_settings(state.settings))
 
 
+def get_brand_policy_service(request: Request) -> BrandPolicyService:
+    return BrandPolicyService(request.app.state.db_sessions)
+
+
 def get_conversation_service(request: Request) -> ConversationService | None:
     """None when this process has no TMS key: messages then wait for the worker."""
     conversations: ConversationService | None = request.app.state.conversations
@@ -102,6 +107,7 @@ CustomerChatServiceDep = Annotated[CustomerChatService, Depends(get_customer_cha
 ConversationServiceDep = Annotated[ConversationService | None, Depends(get_conversation_service)]
 DeskServiceDep = Annotated[DeskService, Depends(get_desk_service)]
 OpsMetricsServiceDep = Annotated[OpsMetricsService, Depends(get_ops_metrics_service)]
+BrandPolicyServiceDep = Annotated[BrandPolicyService, Depends(get_brand_policy_service)]
 
 
 def get_evaluator_service(

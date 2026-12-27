@@ -50,6 +50,7 @@ from app.models.enums import (
     TmsActionType,
 )
 from app.nlu.opt_out import is_opt_out
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.case_events import CaseEventRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
@@ -66,6 +67,7 @@ from app.services.tms_writes import (
     CaseNotFoundError,
     TmsWriteService,
 )
+from app.workflows.brand_policy import BrandPolicy
 from app.workflows.policy import (
     Decision,
     PincodeResult,
@@ -121,6 +123,9 @@ class _Snapshot:
     bot_answers: bool
     suppressed: bool
     context: MessageContext
+    # Read for every message (Phase 20): a read-back sent before a change confirms nothing
+    # the brand no longer allows.
+    brand_policy: BrandPolicy
     # Whose TMS key a pincode check uses (Phase 15): the feed's, or the evaluator's own.
     is_evaluation: bool = False
     eval_tenant_id: uuid.UUID | None = None
@@ -255,7 +260,13 @@ class ConversationService:
         else:
             understanding = await self._agent.understand(body, context=snapshot.context)
             usage = understanding.usage
-            decision = decide(snapshot.state, understanding, now=now, message_id=message_id)
+            decision = decide(
+                snapshot.state,
+                understanding,
+                now=now,
+                message_id=message_id,
+                brand=snapshot.brand_policy,
+            )
             # Before the pincode check: the parts the customer gave, even a pincode it refuses.
             turn = _Turn(
                 understanding=understanding,
@@ -367,6 +378,7 @@ class ConversationService:
                 case.customer_phone_hash
             )
             state = _state_of(conversation)
+            brand_policy = await BrandPolicyRepository(session).policy_for(case.brand)
             return _Snapshot(
                 state=state,
                 case_id=case.id,
@@ -382,6 +394,7 @@ class ConversationService:
                     llm_allowed=conversation.llm_calls < self._llm_call_limit,
                     brand=case.brand,
                 ),
+                brand_policy=brand_policy,
                 is_evaluation=case.is_evaluation,
                 eval_tenant_id=case.eval_tenant_id,
             )

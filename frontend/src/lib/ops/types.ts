@@ -115,6 +115,7 @@ export const ESCALATION_REASONS = [
   "write_stuck",
   "promise_blocked",
   "bot_failed",
+  "brand_policy",
 ] as const;
 export type EscalationReason = (typeof ESCALATION_REASONS)[number];
 
@@ -220,6 +221,36 @@ export interface OpsMetrics {
 
 export interface BrandList {
   brands: string[];
+}
+
+/** What a brand may let the bot do on its own (backend/app/models/enums.py BrandAction). STOP is never one. */
+export const BRAND_ACTIONS = ["address_update", "prepaid_switch", "reattempt", "rto"] as const;
+export type BrandAction = (typeof BRAND_ACTIONS)[number];
+
+export const TONES = ["friendly", "formal"] as const;
+export type Tone = (typeof TONES)[number];
+
+/** Same limits as the backend: a brand name's column, and the global hand-off after two misses. */
+export const BRAND_MAX_LENGTH = 100;
+export const MAX_UNCLEAR_BEFORE_HAND_OFF = 2;
+
+/** A whole policy, as the ops head sends it (PUT replaces, never merges). Lists sorted. */
+export interface BrandPolicyChange {
+  brand: string;
+  tone: Tone;
+  allowed_actions: BrandAction[];
+  languages: ChatLanguage[];
+  hand_off_after_unclear: number;
+}
+
+export interface BrandPolicy extends BrandPolicyChange {
+  /** False: nothing saved for the brand, the default applies. */
+  configured: boolean;
+  updated_at: string | null;
+}
+
+export interface BrandPolicyList {
+  brands: BrandPolicy[];
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -416,4 +447,32 @@ export function isOpsMetrics(value: unknown): value is OpsMetrics {
 
 export function isBrandList(value: unknown): value is BrandList {
   return isRecord(value) && Array.isArray(value.brands) && value.brands.every(isString);
+}
+
+export function isHandOffLimit(value: unknown): value is number {
+  return isCount(value) && value >= 1 && value <= MAX_UNCLEAR_BEFORE_HAND_OFF;
+}
+
+export function isBrandName(value: unknown): value is string {
+  return isString(value) && value.length > 0 && [...value].length <= BRAND_MAX_LENGTH;
+}
+
+export function isBrandPolicy(value: unknown): value is BrandPolicy {
+  return (
+    isRecord(value) &&
+    isBrandName(value.brand) &&
+    isOneOf(TONES, value.tone) &&
+    Array.isArray(value.allowed_actions) &&
+    value.allowed_actions.every(oneOf(BRAND_ACTIONS)) &&
+    Array.isArray(value.languages) &&
+    value.languages.length > 0 &&
+    value.languages.every(oneOf(CHAT_LANGUAGES)) &&
+    isHandOffLimit(value.hand_off_after_unclear) &&
+    isBoolean(value.configured) &&
+    isNullable(isIsoTime, value.updated_at)
+  );
+}
+
+export function isBrandPolicyList(value: unknown): value is BrandPolicyList {
+  return isRecord(value) && Array.isArray(value.brands) && value.brands.every(isBrandPolicy);
 }

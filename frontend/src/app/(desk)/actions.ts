@@ -12,15 +12,17 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { readServerConfig } from "@/lib/config";
+import { policyChangeFromForm } from "@/lib/ops/brand-policies";
 import {
   closeCase,
+  saveBrandPolicy,
   sendReply,
   signIn,
   signOut,
   takeOver,
   type ActionOutcome,
 } from "@/lib/ops/backend";
-import { actionResult, signInMessage } from "@/lib/ops/display";
+import { actionResult, BRAND_POLICY_SAVED, brandPolicyMessage, signInMessage } from "@/lib/ops/display";
 import { opsClient, sessionToken, SIGN_IN_PATH } from "@/lib/ops/server";
 import { DESK_SESSION_COOKIE, sessionCookieOptions } from "@/lib/ops/session";
 
@@ -77,4 +79,25 @@ export async function closeCaseAction(conversationId: unknown): Promise<DeskActi
 
 export async function sendReplyAction(conversationId: unknown, text: unknown): Promise<DeskActionState> {
   return finish(await sendReply(opsClient(), await sessionToken(), asText(conversationId), asText(text)));
+}
+
+export interface BrandPolicyFormState {
+  message: string | null;
+  saved: boolean;
+}
+
+/** Ops head only: the backend refuses anyone else (403), whatever the browser sends. */
+export async function saveBrandPolicyAction(
+  _previous: BrandPolicyFormState,
+  form: FormData,
+): Promise<BrandPolicyFormState> {
+  const parsed = policyChangeFromForm(form);
+  if (parsed.kind !== "ok") return { message: brandPolicyMessage(parsed.kind), saved: false };
+  const outcome = await saveBrandPolicy(opsClient(), await sessionToken(), parsed.change);
+  if (outcome.kind === "unauthorized") redirect(SIGN_IN_PATH);
+  if (outcome.kind === "ok") {
+    refresh();
+    return { message: BRAND_POLICY_SAVED, saved: true };
+  }
+  return { message: brandPolicyMessage(outcome.kind), saved: false };
 }

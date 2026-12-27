@@ -29,7 +29,7 @@ async function neverPosts(): Promise<ApiResponse> {
 }
 
 function clientReturning(response: Omit<ApiResponse, "headers">): ApiClient {
-  return { get: async () => ({ ...response, headers: new Headers() }), post: neverPosts };
+  return { get: async () => ({ ...response, headers: new Headers() }), post: neverPosts, put: neverPosts };
 }
 
 function clientThrowing(error: unknown): ApiClient {
@@ -38,6 +38,7 @@ function clientThrowing(error: unknown): ApiClient {
       throw error;
     },
     post: neverPosts,
+    put: neverPosts,
   };
 }
 

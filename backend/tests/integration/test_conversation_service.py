@@ -25,8 +25,8 @@ from app.integrations.llm.base import OutputT
 from app.integrations.tms.idempotency import derive_idempotency_key
 from app.integrations.tms.schemas import TmsWriteRequest
 from app.models import Conversation, Message, NdrCase, TmsAction
-from app.models.enums import CaseEventKind as Event
 from app.models.enums import (
+    BrandAction,
     CaseOutcome,
     CaseStatus,
     ConversationHandler,
@@ -36,6 +36,8 @@ from app.models.enums import (
     TmsActionStatus,
     TmsActionType,
 )
+from app.models.enums import CaseEventKind as Event
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
@@ -48,7 +50,13 @@ from app.services.conversation import (
 )
 from app.services.outreach import OutreachService
 from app.services.tms_writes import ActionStateConflictError, TmsWriteService, WriteOutcome
-from app.workflows.policy import MAX_PINCODE_CHECKS, NOTE_UNCLEAR, SUBMIT_GIVE_UP_AFTER
+from app.workflows.brand_policy import BrandPolicy
+from app.workflows.policy import (
+    MAX_PINCODE_CHECKS,
+    NOTE_UNCLEAR,
+    NOTE_UNCLEAR_AT_ONCE,
+    SUBMIT_GIVE_UP_AFTER,
+)
 from tests import tms_payloads as fake
 from tests.factories import make_new_case
 from tests.llm_fakes import FAKE_USAGE, FakeLlm
@@ -1244,3 +1252,87 @@ async def test_the_timeline_holds_no_customer_data(world: World) -> None:
     stored = json.dumps(await timeline(world.sessions, world.case_id))
     for private in (case.customer_name, case.awb, case.city, "Rose Villa", "City Mall", "799034"):
         assert private not in stored
+
+
+# ---------- brand policies (Phase 20) ----------
+
+
+async def the_brand_sets(world: World, policy: BrandPolicy) -> None:
+    case = await world.case()
+    async with world.sessions.begin() as session:
+        await BrandPolicyRepository(session).save(case.brand, policy, author_id=None)
+
+
+async def assert_handed_off_for_the_brand(world: World) -> None:
+    case = await world.case()
+    conversation = await world.conversation()
+    assert (case.status, conversation.handler) == (
+        CaseStatus.HANDED_OFF,
+        ConversationHandler.DESK,
+    )
+    events = await timeline(world.sessions, world.case_id)
+    assert events[-1] == (Event.ESCALATED, {"reason": "brand_policy"})
+
+
+async def test_a_reschedule_the_brand_does_not_allow_goes_to_the_desk(world: World) -> None:
+    await the_brand_sets(
+        world, BrandPolicy(allowed_actions=frozenset(BrandAction) - {BrandAction.REATTEMPT})
+    )
+
+    await world.say("Please come tomorrow evening")
+
+    assert world.tms.calls() == []
+    await assert_handed_off_for_the_brand(world)
+
+
+async def test_a_return_the_brand_does_not_allow_goes_to_the_desk(world: World) -> None:
+    await the_brand_sets(world, BrandPolicy(allowed_actions=frozenset({BrandAction.REATTEMPT})))
+
+    await world.say("I never ordered this")
+
+    assert world.tms.calls() == []
+    await assert_handed_off_for_the_brand(world)
+
+
+async def test_a_yes_after_the_brand_changed_its_policy_writes_nothing(world: World) -> None:
+    # The policy is read again for every message, so a read-back sent before the change
+    # cannot be confirmed into a write the brand no longer allows.
+    await world.say("Please come tomorrow evening")
+    await the_brand_sets(world, BrandPolicy(allowed_actions=frozenset({BrandAction.RTO})))
+
+    await world.say("Yes, correct")
+
+    assert world.tms.calls() == []
+    await assert_handed_off_for_the_brand(world)
+
+
+async def test_a_language_the_brand_does_not_offer_goes_to_the_desk(world: World) -> None:
+    await the_brand_sets(world, BrandPolicy(languages=frozenset({Language.EN, Language.HI})))
+
+    await world.say("நாளை மாலை அனுப்புங்கள்")
+
+    assert world.tms.calls() == []
+    await assert_handed_off_for_the_brand(world)
+
+
+async def test_a_brand_that_hands_off_sooner_needs_one_unclear_message(world: World) -> None:
+    await the_brand_sets(world, BrandPolicy(hand_off_after_unclear=1))
+    world.llm_answers({"intent": "unclear"})
+
+    await world.say("hello?")
+
+    assert (await world.case()).status is CaseStatus.HANDED_OFF
+    assert await world.messages(MessageSender.SYSTEM) == [NOTE_UNCLEAR_AT_ONCE]
+
+
+async def test_stop_is_honoured_whatever_the_brand_allows(world: World) -> None:
+    await the_brand_sets(
+        world, BrandPolicy(allowed_actions=frozenset(), languages=frozenset({Language.TA}))
+    )
+    world.answers(ok(fake.shipment_state(opted_out=True)))
+
+    await world.say("STOP")
+
+    assert world.tms.calls() == [POST_OPT_OUT]
+    assert await world.suppressed()
+    assert (await world.case()).outcome is CaseOutcome.OPTED_OUT

@@ -42,6 +42,7 @@ rescueflow-ai/
 │   │   │                    bot_messages (the one send path), ops_auth + login_throttle,
 │   │   │                    customer_chat + chat_rate_limit (the customer chat),
 │   │   │                    desk (ops desk actions), ops_metrics (the ops head's numbers),
+│   │   │                    brand_policies (the ops head's brand settings),
 │   │   │                    retention (removes personal data of long-closed cases),
 │   │   │                    evaluator (the evaluator API's way in: composes the others),
 │   │   │                    eval_tenants (evaluator TMS keys, sealed; client_for_case)
@@ -52,7 +53,8 @@ rescueflow-ai/
 │   │   ├── nlu/             deterministic rules: language, STOP, yes/no, day/slot, address,
 │   │   │                    requests.py (pay online / return / abuse, precision first)
 │   │   ├── agents/          LangGraph: understanding (rules → redact → LLM), prompts
-│   │   ├── workflows/       state, pure policy, replies (docs/07-conversation-workflows.md)
+│   │   ├── workflows/       state, pure policy, replies, brand_policy (what a brand allows)
+│   │   │                    (docs/07-conversation-workflows.md)
 │   │   ├── security/        pii.py (phone HMAC), redaction.py (before any LLM call),
 │   │   │                    promises.py (K4 check), passwords.py (argon2id),
 │   │   │                    chat_links.py (signed customer chat links),
@@ -68,7 +70,7 @@ rescueflow-ai/
 │   ├── migrations/          Alembic (env.py + versions/); alembic.ini in backend/
 │   └── tests/               pytest (unit) + tests/integration (live Postgres/Redis)
 ├── frontend/                Next.js app: src/app/(ops) internal status page, src/app/(desk)
-│                            the ops desk (/login, /desk, /metrics; lib/ops), src/app/chat the
+│                            the ops desk (/login, /desk, /metrics, /brands; lib/ops), src/app/chat the
 │                            customer chat, src/app/api/chat its route handlers; e2e/ the
 │                            Playwright browser tests (playwright.config.ts)
 ├── data/                    local-only datasets (raw/ is git-ignored)
@@ -226,6 +228,16 @@ bash scripts/check-sensitive-files.sh
   words, tested). **Every bot message is stored only by `send_bot_message()`**
   (`app/services/bot_messages.py`: opt-out list + promise check; `tests/test_promises.py`
   fails on any other path). A `Decision` that writes carries no reply, except STOP.
+- **Brand policies** (Phase 20, docs/10-ops-dashboard.md): a brand only **narrows** the bot
+  (tone of the greeting, which actions it may take on its own, its languages, a sooner
+  hand-off). Global safety is never a brand setting: STOP, abuse and the language check run
+  before the brand's actions in `decide`, the opt-out is no `BrandAction` (the DB refuses it),
+  and the read-back, the no-promise check and the PII rules apply to every brand. The policy
+  is read for every message, opener and reminder (`BrandPolicyRepository.policy_for`), and a
+  "yes" is checked against it again before the write. `decide` takes it as an argument: keep
+  the policy pure. A new brand setting needs a DB CHECK, a `decide` unit test, an API limit
+  and a form field; anything held out goes to the desk (`EscalationReason.BRAND_POLICY`,
+  also in the frontend's `ESCALATION_REASONS`).
 - **Ops auth:** every route depends on `current_ops_user` (or `Depends(require_role(...))`)
   unless it is on the public, chat-link or evaluator list in `tests/test_route_guards.py`. Session
   tokens are opaque and stored only as SHA-256; passwords are argon2id (`app/security/passwords.py`),

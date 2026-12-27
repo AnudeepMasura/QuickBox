@@ -11,13 +11,15 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.cli.demo_data import DEMO_CASES, DEMO_NDR_PREFIX, create_demo, remove_demo
+from app.cli.demo_data import DEMO_BRAND, DEMO_CASES, DEMO_NDR_PREFIX, create_demo, remove_demo
 from app.models import CaseEvent, Conversation, Message, NdrCase, TmsAction
 from app.models.enums import CaseStatus, MessageSender, TmsActionStatus, TmsActionType
 from app.models.suppression import Suppression
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
+from app.workflows.brand_policy import DEFAULT_BRAND_POLICY, BrandPolicy, Tone
 from tests.factories import TEST_PII_KEY, make_new_case
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -122,3 +124,22 @@ async def test_remove_takes_the_demo_cases_with_everything_on_them_and_nothing_e
     assert await count(db_sessions, NdrCase, NdrCase.id == other) == 1
     assert await count(db_sessions, CaseEvent, CaseEvent.case_id != other) == 0
     assert await count(db_sessions, CaseEvent, CaseEvent.case_id == other) == events_of_other > 0
+
+
+async def test_remove_also_resets_the_demo_brand_s_policy(db_sessions: Sessions) -> None:
+    # Phase 20: a policy set during a demo (or a browser test) goes with the demo; a real
+    # brand's policy stays.
+    formal = BrandPolicy(tone=Tone.FORMAL)
+    await create_demo(db_sessions, pii_hash_key=TEST_PII_KEY, now=NOW)
+    async with db_sessions.begin() as session:
+        repository = BrandPolicyRepository(session)
+        await repository.save(DEMO_BRAND, formal, author_id=None)
+        await repository.save("Real Test Brand", formal, author_id=None)
+
+    await remove_demo(db_sessions)
+
+    async with db_sessions() as session:
+        repository = BrandPolicyRepository(session)
+        assert await repository.policy_for(DEMO_BRAND) == DEFAULT_BRAND_POLICY
+        assert not await repository.knows(DEMO_BRAND)
+        assert await repository.policy_for("Real Test Brand") == formal

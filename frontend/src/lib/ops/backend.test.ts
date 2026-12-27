@@ -6,7 +6,9 @@ import {
   getConversationDetail,
   getMe,
   getMetrics,
+  listBrandPolicies,
   listBrands,
+  saveBrandPolicy,
   listConversations,
   sendReply,
   SIGN_IN_TIMEOUT_MS,
@@ -14,7 +16,8 @@ import {
   signOut,
   takeOver,
 } from "@/lib/ops/backend";
-import { DETAIL, METRICS, PAGE } from "@/lib/ops/fixtures";
+import { BRAND_POLICY, DEFAULT_BRAND_POLICY, DETAIL, METRICS, PAGE } from "@/lib/ops/fixtures";
+import type { BrandPolicyChange } from "@/lib/ops/types";
 
 // Synthetic, same shape as secrets.token_urlsafe(32).
 const TOKEN = "q3Zt0Yb8M1x4Rk2Vw9Ls7Pn6Hd5Jc0Ga3Fe1Ui8Oy4T";
@@ -48,6 +51,10 @@ function fakeClient(answer: Partial<ApiResponse> | Error): { client: ApiClient; 
       },
       post: async (path, body, options) => {
         calls.push({ method: "POST", path, body, options });
+        return respond();
+      },
+      put: async (path, body, options) => {
+        calls.push({ method: "PUT", path, body, options });
         return respond();
       },
     },
@@ -367,6 +374,74 @@ describe("listBrands", () => {
     const { client, calls } = fakeClient({ status: 200, body: { brands: [] } });
 
     expect(await listBrands(client, undefined)).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("listBrandPolicies", () => {
+  it("returns every brand's checked policy", async () => {
+    const body = { brands: [BRAND_POLICY, DEFAULT_BRAND_POLICY] };
+    const { client, calls } = fakeClient({ status: 200, body });
+
+    expect(await listBrandPolicies(client, TOKEN)).toEqual({ kind: "ok", brands: body.brands });
+    expect(calls).toEqual([{ method: "GET", path: "/api/v1/ops/brand-policies", options: BEARER }]);
+  });
+
+  it.each([
+    [{ status: 401, body: errorBody("unauthorized") }, "unauthorized"],
+    [{ status: 403, body: errorBody("forbidden") }, "forbidden"],
+    [{ status: 200, body: { brands: [{ ...BRAND_POLICY, tone: "rude" }] } }, "unavailable"],
+    [new ApiError("network", "down"), "unavailable"],
+  ])("maps %j to %s", async (answer, kind) => {
+    const { client } = fakeClient(answer);
+
+    expect(await listBrandPolicies(client, TOKEN)).toEqual({ kind });
+  });
+
+  it("asks nothing without a session", async () => {
+    const { client, calls } = fakeClient({ status: 200, body: { brands: [] } });
+
+    expect(await listBrandPolicies(client, undefined)).toEqual({ kind: "unauthorized" });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("saveBrandPolicy", () => {
+  const change: BrandPolicyChange = {
+    brand: "Test Brand",
+    tone: "formal",
+    allowed_actions: ["reattempt", "rto"],
+    languages: ["en", "hi"],
+    hand_off_after_unclear: 1,
+  };
+
+  it("puts the whole policy and returns the saved one", async () => {
+    const { client, calls } = fakeClient({ status: 200, body: BRAND_POLICY });
+
+    expect(await saveBrandPolicy(client, TOKEN, change)).toEqual({ kind: "ok", policy: BRAND_POLICY });
+    expect(calls).toEqual([
+      { method: "PUT", path: "/api/v1/ops/brand-policies", body: change, options: BEARER },
+    ]);
+  });
+
+  it.each([
+    [{ status: 401, body: errorBody("unauthorized") }, "unauthorized"],
+    [{ status: 403, body: errorBody("forbidden") }, "forbidden"],
+    [{ status: 404, body: errorBody("unknown_brand") }, "not_found"],
+    [{ status: 422, body: errorBody("validation_error") }, "invalid"],
+    [{ status: 200, body: { brand: "Test Brand" } }, "unavailable"],
+    [{ status: 500, body: errorBody("x") }, "unavailable"],
+    [new ApiError("timeout", "slow"), "unavailable"],
+  ])("maps %j to %s", async (answer, kind) => {
+    const { client } = fakeClient(answer);
+
+    expect(await saveBrandPolicy(client, TOKEN, change)).toEqual({ kind });
+  });
+
+  it("sends nothing without a session", async () => {
+    const { client, calls } = fakeClient({ status: 200, body: BRAND_POLICY });
+
+    expect(await saveBrandPolicy(client, "not a token", change)).toEqual({ kind: "unauthorized" });
     expect(calls).toEqual([]);
   });
 });

@@ -6,6 +6,7 @@ import type { ActionOutcome, DeskConflict, SignInOutcome } from "@/lib/ops/backe
 import { MAX_PASSWORD_LENGTH } from "@/lib/ops/backend";
 import { MAX_CHAT_MESSAGE_CHARS } from "@/lib/chat/types";
 import type {
+  BrandAction,
   CaseOutcome,
   CaseStatus,
   ConversationSummary,
@@ -19,6 +20,7 @@ import type {
   TimelineDetail,
   TimelineEvent,
   TmsAction,
+  Tone,
 } from "@/lib/ops/types";
 
 // Ritu's line in the kickoff: above ten rupees per rescue, finance asks questions.
@@ -272,6 +274,7 @@ const ESCALATION_LABELS: Record<EscalationReason, string> = {
   write_stuck: "The TMS update did not go through",
   promise_blocked: "A reply was held back: it read like a promise",
   bot_failed: "The bot failed to answer",
+  brand_policy: "The brand's policy leaves this to a person",
 };
 
 // Codes our write service records (backend/app/services/tms_writes.py); anything else is shown as is.
@@ -377,4 +380,42 @@ export function timelineText({ kind, actor, detail }: TimelineEvent): TimelineTe
     default:
       return unhandledKind(kind);
   }
+}
+
+/** What the bot may do by itself for a brand, in the settings' words. */
+export const BRAND_ACTION_LABELS: Record<BrandAction, string> = {
+  reattempt: "Book a new delivery day",
+  address_update: "Change the address",
+  prepaid_switch: "Switch cash on delivery to prepaid",
+  rto: "Return the parcel to the seller",
+};
+
+export const TONE_LABELS: Record<Tone, { name: string; example: string }> = {
+  friendly: { name: "Friendly", example: "Hi Asha, this is Dellivery about your order." },
+  formal: { name: "Formal", example: "Dear Asha, this is Dellivery about your order." },
+};
+
+export const BRAND_POLICY_SAVED = "Saved. The bot follows it from the next message.";
+
+export type BrandPolicyProblem = "no_language" | "invalid" | "forbidden" | "not_found" | "unavailable";
+
+export function brandPolicyMessage(problem: BrandPolicyProblem): string {
+  switch (problem) {
+    case "no_language":
+      return "Keep at least one language: the bot must be able to answer.";
+    case "invalid":
+      return "These settings cannot be saved. Reload the page and try again.";
+    case "forbidden":
+      return "Only the ops head can change brand policies.";
+    case "not_found":
+      return "No case has this brand any more. Reload the page.";
+    case "unavailable":
+      return "Not saved: RescueFlow is not answering. Try again in a moment.";
+    default:
+      return unhandledProblem(problem);
+  }
+}
+
+function unhandledProblem(problem: never): never {
+  throw new Error(`Unhandled brand policy problem: ${String(problem)}`);
 }

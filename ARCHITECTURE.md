@@ -102,6 +102,7 @@ erDiagram
     ops_users |o--o{ conversations : "holds (desk)"
     eval_tenants |o--o{ ndr_cases : "evaluator's cases"
     ndr_cases ||--o{ case_events : "timeline"
+    ops_users |o--o{ brand_policies : "last changed"
 
     ndr_cases {
         uuid id PK
@@ -154,6 +155,13 @@ erDiagram
         string kind "ndr_received ... resolved"
         jsonb detail "closed values only, never PII"
     }
+    brand_policies {
+        string brand UK "matches ndr_cases.brand"
+        string tone "friendly|formal"
+        string_array allowed_actions "never opt_out"
+        string_array languages "at least one"
+        int hand_off_after_unclear "1 or 2"
+    }
 ```
 
 The rules that matter most are database constraints, not only Python: one case per NDR,
@@ -172,6 +180,7 @@ idempotency key. Full schema and every constraint: [`docs/05-data-model.md`](doc
 | **Postgres advisory locks**, own connection pool | Redis locks | One conversation answered at a time, one write flow per case, across processes; Postgres drops the lock if the holder dies. A separate pool avoids a deadlock under load (load-tested). |
 | **Phone as HMAC only, no stored address** | Encrypted columns | Nothing to leak. Closed cases lose names and message text after a retention period. |
 | **Web chat** | WhatsApp | No WhatsApp Business API in scope. The chat is built like one (mobile, signed links), so a channel can be swapped in behind the same services. |
+| **Brand policies only narrow the bot** | Per-brand prompts or rules | A brand picks its tone, its actions, its languages and a sooner hand-off; anything held out goes to the desk. STOP, the read-back, the no-promise check and the PII rules are global, so no brand setting can weaken safety (DB CHECKs refuse a policy that tries). |
 | **Polling the feed** | A webhook | The sandbox offers a feed. Ingestion is idempotent, so a webhook can be added later. |
 | **One send path** for bot messages | Sends from each feature | Every bot message checks the opt-out list and a "no promises" rule in one place, and a test fails on any other path. |
 | **Evaluator calls use the evaluator's own TMS key, stored sealed** | One shared key, or the key sent with every message | The contract sends the key only on start; every later read and write must use the same tenant. Sealed with AES-256-GCM, never the feed's key (fail closed). Off by default, refused in production. |

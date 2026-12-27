@@ -132,3 +132,31 @@ class EscalationReason(StrEnum):
     WRITE_STUCK = "write_stuck"
     PROMISE_BLOCKED = "promise_blocked"
     BOT_FAILED = "bot_failed"
+    # Phase 20: the brand's policy leaves the action or the language to a person.
+    BRAND_POLICY = "brand_policy"
+
+
+# ---------- brand policies (Phase 20, app/workflows/brand_policy.py) ----------
+
+
+class BrandAction(StrEnum):
+    """What a brand may let the bot write on its own. Never the opt-out (R-20)."""
+
+    REATTEMPT = "reattempt"
+    ADDRESS_UPDATE = "address_update"
+    PREPAID_SWITCH = "prepaid_switch"
+    RTO = "rto"
+
+
+class Tone(StrEnum):
+    """How the opener and the reminder greet the customer. Every other reply keeps one
+    reviewed wording: a second set per tone would double the promise and native-speaker
+    review (docs/07)."""
+
+    FRIENDLY = "friendly"
+    FORMAL = "formal"
+
+
+# The global limit (docs/07, rule 11): a second message not understood goes to a person.
+# A brand may hand off sooner, never later.
+MAX_UNCLEAR_BEFORE_HAND_OFF = 2

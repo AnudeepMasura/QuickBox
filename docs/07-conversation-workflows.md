@@ -46,6 +46,8 @@ and a second unclear message end the bot's part from any stage.
 2. `done` → no reply. `submitting` → "we are confirming this".
 3. **Abuse** → one polite closing line with the ops contact, case closed
    `ended_politely`, no write (R-22).
+   **Brand language** (Phase 20) → a customer writing in a language the brand does not offer
+   goes to the desk (`brand_policy`). After STOP and abuse, so neither depends on a brand.
 4. **Asks for a person** → the desk (R-34).
 5. **Discount / refund** → no promise, only the real options; back to `open`, so a later
    "yes" cannot confirm an earlier read-back (R-21).
@@ -79,7 +81,14 @@ and a second unclear message end the bot's part from any stage.
 10. **Day / slot** (also a bare "evening" while we collect a re-attempt) → resolve the day,
     check the window (today to +3 days IST, never Sunday), ask for what is missing, then read back.
 11. Anything else is **unclear**: say so and repeat the pending question. The second
-    unclear message in a row goes to the desk (R-34). An address we cannot read, while we
+    unclear message in a row goes to the desk (R-34), or the first, for a brand that hands
+    off sooner (Phase 20).
+
+**Brand policy** (Phase 20, docs/10-ops-dashboard.md): a request for an action the brand does
+not allow (steps 8 to 10, and an insistence on the return) goes to the desk instead of a
+read-back, and a "yes" (step 7) is checked against the policy again before anything is sent.
+`decide` takes the policy as an argument, so it stays pure and every case is a unit test
+(`tests/test_brand_policy.py`). An address we cannot read, while we
     already collect one, counts as unclear too, so the bot never asks forever.
 
 ## Writes: exactly once, even after a crash

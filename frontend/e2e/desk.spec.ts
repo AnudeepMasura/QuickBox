@@ -24,7 +24,7 @@ test("a wrong password is refused with a message, the right one opens the desk",
 });
 
 test("someone not signed in is sent to the sign-in page", async ({ page }) => {
-  for (const path of ["/", "/desk", "/metrics"]) {
+  for (const path of ["/", "/desk", "/metrics", "/brands"]) {
     await page.goto(path);
     await expect(page, `${path} without a session`).toHaveURL(/\/login$/);
   }
@@ -68,5 +68,28 @@ test("the ops head sees the numbers, a desk user does not", async ({ page }) => 
   await signIn(page, DESK_USER, env("E2E_DESK_PASSWORD"));
   await page.goto("/metrics");
   await expect(page.getByText("Only the ops head sees these numbers.")).toBeVisible();
+  expect(problems).toEqual([]);
+});
+
+test("the ops head changes a brand's tone, a desk user cannot", async ({ page }) => {
+  const problems = watchForErrors(page);
+  await signIn(page, HEAD_USER, env("E2E_HEAD_PASSWORD"));
+  await page.getByRole("link", { name: "Brand policies" }).click();
+  await expect(page.getByRole("heading", { name: "Brand policies" })).toBeVisible();
+  // The synthetic demo brand: removing the demo data resets its policy.
+  const demo = page.getByRole("region", { name: "Demo Brand" });
+  await expect(demo.getByText("Nothing saved: the bot does everything it can")).toBeVisible();
+
+  await demo.getByRole("radio", { name: /^Formal/ }).check();
+  await demo.getByRole("button", { name: "Save Demo Brand" }).click();
+  await expect(demo.getByText("Saved. The bot follows it from the next message.")).toBeVisible();
+  await expect(demo.getByText(/^Saved \d+ \w+, \d\d:\d\d India time$/)).toBeVisible();
+  await expect(demo.getByRole("radio", { name: /^Formal/ })).toBeChecked();
+  await page.getByRole("button", { name: "Sign out" }).click();
+
+  await signIn(page, DESK_USER, env("E2E_DESK_PASSWORD"));
+  await expect(page.getByRole("link", { name: "Brand policies" })).toHaveCount(0);
+  await page.goto("/brands");
+  await expect(page.getByText("Only the ops head sets brand policies.")).toBeVisible();
   expect(problems).toEqual([]);
 });

@@ -40,6 +40,10 @@ function fakeClient(answer: Partial<ApiResponse> | Error): { client: ApiClient; 
         calls.push({ method: "POST", path, body, options });
         return respond();
       },
+      put: async (path, body, options) => {
+        calls.push({ method: "PUT", path, body, options });
+        return respond();
+      },
     },
   };
 }

@@ -123,6 +123,25 @@ describe("createApiClient", () => {
     expect(response.status).toBe(201);
   });
 
+  it("puts a JSON body", async () => {
+    let method = "";
+    let body = "";
+    const client = createApiClient({
+      baseUrl: BASE_URL,
+      fetchImpl: async (_input, init) => {
+        method = init?.method ?? "";
+        body = String(init?.body);
+        return jsonResponse({ ok: true });
+      },
+    });
+
+    const response = await client.put("/policies", { tone: "formal" });
+
+    expect(method).toBe("PUT");
+    expect(JSON.parse(body)).toEqual({ tone: "formal" });
+    expect(response.status).toBe(200);
+  });
+
   it("treats an empty body as no body, not as broken JSON", async () => {
     const client = createApiClient({
       baseUrl: BASE_URL,

@@ -15,16 +15,24 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.api.auth import current_ops_user
-from app.api.deps import get_conversation_service, get_desk_service, get_ops_metrics_service
+from app.api.deps import (
+    get_brand_policy_service,
+    get_conversation_service,
+    get_desk_service,
+    get_ops_metrics_service,
+)
 from app.core.config import Settings
 from app.core.locks import LockNamespace, advisory_lock
 from app.main import create_app
 from app.models import Suppression
 from app.models.enums import CaseOutcome, CaseStatus, Language, MessageSender, OpsRole
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.conversations import ConversationRepository
 from app.schemas.chat import MAX_CHAT_MESSAGE_CHARS
+from app.services.brand_policies import BrandPolicyService
 from app.services.ops_auth import OpsIdentity
 from app.services.ops_metrics import LlmPrices, OpsMetricsService
+from app.workflows.brand_policy import BrandAction, BrandPolicy, Tone
 from tests.integration.test_desk import DeskWorld
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -73,6 +81,9 @@ class ApiWorld:
             world.sessions, prices=PRICES
         )
         app.dependency_overrides[get_conversation_service] = lambda: world.conversations
+        app.dependency_overrides[get_brand_policy_service] = lambda: BrandPolicyService(
+            world.sessions
+        )
         app.dependency_overrides[current_ops_user] = lambda: self.signed_in
         # ASGITransport runs background tasks before the response returns.
         self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
@@ -305,3 +316,127 @@ async def test_a_reply_follows_the_chat_message_rules(
     for detail in response.json()["error"]["details"]:
         assert set(detail) == {"loc", "msg", "type"}  # the rejected text is not echoed
     assert await api.world.messages(conversation_id, MessageSender.DESK) == []
+
+
+# ---------- brand policies (Phase 20) ----------
+
+POLICY_KEYS = {
+    "brand",
+    "tone",
+    "allowed_actions",
+    "languages",
+    "hand_off_after_unclear",
+    "configured",
+    "updated_at",
+}
+
+
+def strict_policy(brand: str) -> dict[str, object]:
+    return {
+        "brand": brand,
+        "tone": "formal",
+        "allowed_actions": ["reattempt"],
+        "languages": ["hi", "en"],
+        "hand_off_after_unclear": 1,
+    }
+
+
+async def test_brand_policies_are_for_the_ops_head(api: ApiWorld) -> None:
+    await api.world.conversation(brand="Policy Brand")
+    api.sign_in_as(OpsRole.DESK)
+
+    read = await api.http.get(f"{API}/brand-policies")
+    written = await api.http.put(f"{API}/brand-policies", json=strict_policy("Policy Brand"))
+
+    assert [(r.status_code, _code(r)) for r in (read, written)] == [(403, "forbidden")] * 2
+    async with api.world.sessions() as session:
+        assert not (await BrandPolicyRepository(session).listing())[0].configured
+
+
+async def test_every_brand_is_listed_with_its_policy(api: ApiWorld) -> None:
+    await api.world.conversation(brand="Policy Brand")
+    api.sign_in_as(OpsRole.OPS_HEAD)
+
+    response = await api.http.get(f"{API}/brand-policies")
+
+    assert response.status_code == 200
+    (entry,) = response.json()["brands"]
+    assert entry == {
+        "brand": "Policy Brand",
+        "tone": "friendly",
+        "allowed_actions": ["address_update", "prepaid_switch", "reattempt", "rto"],
+        "languages": ["en", "hi", "hinglish", "ta"],
+        "hand_off_after_unclear": 2,
+        "configured": False,
+        "updated_at": None,
+    }
+
+
+async def test_the_ops_head_sets_a_brand_s_policy(api: ApiWorld) -> None:
+    await api.world.conversation(brand="Policy Brand")
+    api.sign_in_as(OpsRole.OPS_HEAD)
+
+    response = await api.http.put(f"{API}/brand-policies", json=strict_policy("Policy Brand"))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == POLICY_KEYS
+    assert (body["allowed_actions"], body["languages"]) == (["reattempt"], ["en", "hi"])
+    assert body["configured"] is True and body["updated_at"] is not None
+    async with api.world.sessions() as session:
+        assert await BrandPolicyRepository(session).policy_for("Policy Brand") == BrandPolicy(
+            tone=Tone.FORMAL,
+            allowed_actions=frozenset({BrandAction.REATTEMPT}),
+            languages=frozenset({Language.EN, Language.HI}),
+            hand_off_after_unclear=1,
+        )
+
+
+async def test_a_policy_for_a_brand_we_never_saw_is_refused(api: ApiWorld) -> None:
+    # A typo would otherwise be saved and silently apply to nobody.
+    await api.world.conversation(brand="Policy Brand")
+    api.sign_in_as(OpsRole.OPS_HEAD)
+
+    response = await api.http.put(f"{API}/brand-policies", json=strict_policy("policy brand"))
+
+    assert (response.status_code, _code(response)) == (404, "unknown_brand")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"allowed_actions": ["opt_out"]},  # STOP is no brand setting
+        {"allowed_actions": ["refund"]},
+        {"languages": []},
+        {"languages": ["fr"]},
+        {"hand_off_after_unclear": 0},
+        {"hand_off_after_unclear": 3},
+        {"tone": "sarcastic"},
+        {"brand": ""},
+        {"brand": "B" * 101},
+        {"brand": "Policy\x00Brand"},
+        {"never_promise": False},  # unknown fields are refused, not ignored
+    ],
+)
+async def test_a_policy_outside_the_limits_is_refused(
+    api: ApiWorld, change: dict[str, object]
+) -> None:
+    await api.world.conversation(brand="Policy Brand")
+    api.sign_in_as(OpsRole.OPS_HEAD)
+
+    response = await api.http.put(
+        f"{API}/brand-policies", json=strict_policy("Policy Brand") | change
+    )
+
+    assert (response.status_code, _code(response)) == (422, "validation_error")
+
+
+async def test_a_policy_must_name_every_setting(api: ApiWorld) -> None:
+    await api.world.conversation(brand="Policy Brand")
+    api.sign_in_as(OpsRole.OPS_HEAD)
+
+    response = await api.http.put(
+        f"{API}/brand-policies", json={"brand": "Policy Brand", "tone": "formal"}
+    )
+
+    assert (response.status_code, _code(response)) == (422, "validation_error")

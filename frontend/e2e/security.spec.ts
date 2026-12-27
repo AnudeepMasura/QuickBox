@@ -27,5 +27,7 @@ test("the ops head's numbers carry the security headers and break nothing under 
   await signIn(page, HEAD_USER, env("E2E_HEAD_PASSWORD"));
   expectSecurityHeaders(await page.goto("/metrics"));
   await expect(page.getByRole("heading", { name: "Numbers" })).toBeVisible();
+  expectSecurityHeaders(await page.goto("/brands"));
+  await expect(page.getByRole("heading", { name: "Brand policies" })).toBeVisible();
   expect(problems).toEqual([]);
 });

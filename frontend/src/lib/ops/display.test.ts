@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   actionResult,
+  brandPolicyMessage,
   chatLinkFor,
   conflictMessage,
   costRulerPosition,
@@ -223,6 +224,11 @@ describe("timelineText", () => {
       "The TMS answer does not show the change: check it in the TMS",
     ],
     [event("escalated", { reason: "no_reply" }), "Handed to the desk", "No reply after the reminder"],
+    [
+      event("escalated", { reason: "brand_policy" }),
+      "Handed to the desk",
+      "The brand's policy leaves this to a person",
+    ],
     [event("taken_over", {}, "asha"), "Taken over by asha", null],
     [event("opted_out"), "Customer said STOP", "Never messaged again"],
     [event("resolved", { outcome: "closed_by_desk" }, "asha"), "Closed by the desk", "Case closed by asha"],
@@ -237,5 +243,17 @@ describe("timelineText", () => {
     [event("tms_write_failed", { action: "rto", error_code: "SOMETHING_NEW" }), "TMS update not done: return to seller", "Refused (SOMETHING_NEW)"],
   ])("describes %j", (value, title, detail) => {
     expect(timelineText(value)).toEqual({ title, detail });
+  });
+});
+
+describe("brandPolicyMessage", () => {
+  it.each([
+    ["no_language", "Keep at least one language: the bot must be able to answer."],
+    ["invalid", "These settings cannot be saved. Reload the page and try again."],
+    ["forbidden", "Only the ops head can change brand policies."],
+    ["not_found", "No case has this brand any more. Reload the page."],
+    ["unavailable", "Not saved: RescueFlow is not answering. Try again in a moment."],
+  ] as const)("explains %s", (problem, message) => {
+    expect(brandPolicyMessage(problem)).toBe(message);
   });
 });

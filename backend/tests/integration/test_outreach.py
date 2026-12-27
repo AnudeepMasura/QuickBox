@@ -17,12 +17,15 @@ from app.models.enums import (
     Language,
     MessageSender,
     ReasonCode,
+    Tone,
 )
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.suppressions import SuppressionRepository
 from app.services.bot_messages import NOTE_PROMISE_BLOCKED
 from app.services.outreach import OutreachResult, OutreachService
 from app.services.outreach_templates import opener
+from app.workflows.brand_policy import BrandPolicy
 from tests.factories import FIXED_ATTEMPT_TIME, make_new_case
 from tests.timeline import kinds, timeline
 
@@ -164,3 +167,47 @@ async def test_contact_suppression_and_a_blocked_opener_are_on_the_timeline(
         (Event.NDR_RECEIVED, {}),
         (Event.ESCALATED, {"reason": "promise_blocked"}),
     ]
+
+
+# ---------- brand policies (Phase 20) ----------
+
+
+async def the_brand_sets(sessions: Sessions, brand: str, policy: BrandPolicy) -> None:
+    async with sessions.begin() as session:
+        await BrandPolicyRepository(session).save(brand, policy, author_id=None)
+
+
+async def test_a_formal_brand_s_customers_are_greeted_formally(db_sessions: Sessions) -> None:
+    await the_brand_sets(db_sessions, "Formal Brand", BrandPolicy(tone=Tone.FORMAL))
+    case = await add_case(
+        db_sessions,
+        brand="Formal Brand",
+        customer_name="Test Customer",
+        preferred_language=Language.EN,
+    )
+
+    await OutreachService(db_sessions).open_conversations()
+
+    conversation = (await conversations(db_sessions))[case.id]
+    ((_, body),) = await messages(db_sessions, conversation.id)
+    assert body == opener(
+        Language.EN,
+        case.reason_code,
+        name="Test Customer",
+        brand="Formal Brand",
+        tone=Tone.FORMAL,
+    )
+    assert body.startswith("Dear Test Customer,")
+
+
+async def test_the_opener_is_in_a_language_the_brand_offers(db_sessions: Sessions) -> None:
+    await the_brand_sets(
+        db_sessions,
+        "North Brand",
+        BrandPolicy(languages=frozenset({Language.HI, Language.HINGLISH})),
+    )
+    case = await add_case(db_sessions, brand="North Brand", preferred_language=Language.TA)
+
+    await OutreachService(db_sessions).open_conversations()
+
+    assert (await conversations(db_sessions))[case.id].language is Language.HI

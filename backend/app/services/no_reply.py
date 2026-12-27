@@ -32,6 +32,7 @@ from app.models.enums import (
     Language,
     MessageSender,
 )
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.case_events import CaseEventRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
@@ -181,11 +182,12 @@ class NoReplyService:
                 await CaseRepository(session).close(case.id, CaseOutcome.SUPPRESSED)
                 return "suppressed"
             language: Language = conversation.language or FALLBACK_LANGUAGE
+            tone = (await BrandPolicyRepository(session).policy_for(case.brand)).tone
             sent = await send_bot_message(
                 session,
                 conversation,
                 case,
-                reminder(language, name=case.customer_name, brand=case.brand),
+                reminder(language, name=case.customer_name, brand=case.brand, tone=tone),
             )
             if sent is None:
                 return "handed_off"  # blocked (K4): the send path gave it to the desk

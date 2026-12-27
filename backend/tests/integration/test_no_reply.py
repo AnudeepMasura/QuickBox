@@ -16,7 +16,9 @@ from app.models.enums import (
     ConversationStage,
     Language,
     MessageSender,
+    Tone,
 )
+from app.repositories.brand_policies import BrandPolicyRepository
 from app.repositories.cases import CaseRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.suppressions import SuppressionRepository
@@ -24,6 +26,7 @@ from app.services.bot_messages import NOTE_PROMISE_BLOCKED
 from app.services.no_reply import HAND_OFF_NOTE, NoReplyResult, NoReplyService
 from app.services.outreach import OutreachService
 from app.services.outreach_templates import reminder
+from app.workflows.brand_policy import BrandPolicy
 from tests.factories import make_new_case
 from tests.timeline import timeline
 
@@ -305,3 +308,21 @@ async def test_the_reminder_and_the_hand_off_are_on_the_timeline(world: World) -
         (Event.REMINDER_SENT, {}),
         (Event.ESCALATED, {"reason": "no_reply"}),
     ]
+
+
+async def test_a_formal_brand_s_reminder_is_formal(db_sessions: Sessions) -> None:
+    # Phase 20: the brand's tone reaches the reminder too, not only the opener.
+    async with db_sessions.begin() as session:
+        await BrandPolicyRepository(session).save(
+            "B", BrandPolicy(tone=Tone.FORMAL), author_id=None
+        )
+    world = World(db_sessions)
+    await world.contact_a_customer()
+
+    await world.sweep_after(REMIND_AFTER + MARGIN)
+
+    _, _, messages = await world.state()
+    assert messages[1] == (
+        MessageSender.BOT,
+        reminder(Language.HI, name="Asha", brand="B", tone=Tone.FORMAL),
+    )
