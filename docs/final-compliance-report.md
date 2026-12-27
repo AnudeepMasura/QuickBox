@@ -26,7 +26,7 @@ machine, never more. Commands and raw counts: [PROGRESS.md](../PROGRESS.md).
 | Automated tests | Done | `backend/tests`, `frontend/src/**/*.test.ts`, `frontend/e2e` | Full suites | Backend **2267 passed, 4 skipped, 1 flake**; Vitest **446 passed** | Flake explained below |
 | Database migrations | Done | `backend/migrations/versions` (0001 to 0010) | `integration/test_migrations.py`, `alembic check` | Up/down tested; models and migrations agree | — |
 | Deployment | **Blocked** | `docs/12-deployment.md` (plan, section 10) | — | Nothing deployed | Needs the owner's Railway/Vercel accounts and approval; Docker images never built |
-| Public GitHub repository | Partly | https://github.com/AnudeepMasura/QuickBox | — | Pushed up to `6e4aec4` | Phases 15 to 22 are local commits, not pushed (needs approval) |
+| Public GitHub repository | Done | https://github.com/AnudeepMasura/QuickBox | `check-sensitive-files.sh` before the push | Phases 0 to 22 pushed to `main` on 2026-12-27 (with the owner's approval) | — |
 | Documentation | Done | `README.md`, `ARCHITECTURE.md`, `docs/01` to `docs/13`, this report | Review | — | — |
 | No secrets or customer data | Done | `.gitignore`, `scripts/check-sensitive-files.sh` | Guard on every commit; leak scan (pack values) and secret scan of each phase diff | 0 sensitive files tracked; 0 leaks | — |
 

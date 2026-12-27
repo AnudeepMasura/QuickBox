@@ -2643,8 +2643,8 @@ most in every conversation; idempotent retries are covered by
 no URL is claimed.
 
 - **Frontend URL / backend evaluator URL:** none yet. **Repository:**
-  https://github.com/AnudeepMasura/QuickBox (last pushed `6e4aec4`; Phases 15 to 21 are local
-  commits, not pushed: a push needs the owner's approval).
+  https://github.com/AnudeepMasura/QuickBox (Phases 0 to 22 pushed to `main` on 2026-12-27,
+  with the owner's approval).
 - **Plan written** (docs/12-deployment.md, section 10): Railway for the API, worker, Postgres
   and Redis (the databases on the private network only), Vercel for the frontend, the
   evaluator as its own `APP_ENV=staging` environment with its own database.
@@ -2670,4 +2670,4 @@ test results, the 10-step demo, answers for the judges).
 | Not run | Docker (not installed), live deployment smoke (not deployed), live Gemini (no key) |
 
 **Remaining before "complete":** deploy (owner's Railway/Vercel accounts, approval), the live
-Gemini runs (key, approval), a push to GitHub (approval). Voice: not built.
+Gemini runs (key, approval). Pushed to GitHub on 2026-12-27. Voice: not built.
