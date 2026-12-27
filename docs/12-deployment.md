@@ -59,7 +59,11 @@ refuses to start without it). Neither reaches the browser.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `GEMINI_API_KEY` + `LLM_MODEL` | none | Without a key the agent runs on rules alone (pilot pack: 284/300 vs 300/300 with the oracle LLM, [11-evaluation-harness.md](11-evaluation-harness.md)). A key needs a model name. |
+| `LLM_PROVIDER` | `gemini` | Select `gemini` or `groq` for API and worker processes. Without the selected provider's key the agent runs on rules alone. |
+| `GEMINI_API_KEY` | none | Gemini key. Set `LLM_MODEL` when using Gemini with a key. Use a billing-enabled Google project and review its data handling terms. |
+| `GROQ_API_KEY` | none | Groq key. `LLM_PROVIDER=groq` defaults to `openai/gpt-oss-120b`. Override with `LLM_MODEL` using a model supporting strict structured outputs. |
+| `LLM_MODEL` | provider dependent | Required for keyed Gemini; optional for Groq. Set the model ID for the selected provider. |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | 10 / 2 | Per-request timeout and maximum attempts for transient failures. |
 | `LLM_INR_PER_MILLION_INPUT_TOKENS` / `…_OUTPUT_TOKENS` | none | Set both or neither. Without them the metrics page shows the cost as unknown, never ₹0. |
 | `PERSONAL_DATA_RETENTION_DAYS` | 90 | **Needs a decision by Dellivery.** Closed cases lose personal data after this many days. |
 | `CHAT_LINK_TTL_DAYS` | 7 | Max 30. |
@@ -73,6 +77,18 @@ refuses to start without it). Neither reaches the browser.
 
 Turning on LangSmith/LangChain tracing (`LANGSMITH_TRACING` and the like) makes the API
 refuse to start: tracing would send customer messages to a third party.
+
+For Groq, set `LLM_PROVIDER=groq` and put `GROQ_API_KEY` in the platform secret store.
+Set the same configuration for the API and worker. Only redacted messages reach the
+provider; messages that may contain addresses are withheld. Review Groq's data
+handling terms before enabling it. The selected provider is used for unresolved
+messages only. Failures leave the message unclear for the rule-based workflow.
+When switching from Gemini, clear `LLM_MODEL` to use the Groq default or replace
+it with a Groq model ID.
+Set token prices for the selected model if cost reporting is needed. See
+[Groq structured outputs](https://console.groq.com/docs/structured-outputs) for
+supported strict-mode models. Live smoke tests and `--llm groq` evaluation send
+messages to Groq and incur charges. Run them only with approval.
 
 ## 3. First deploy
 

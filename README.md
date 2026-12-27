@@ -196,9 +196,10 @@ Documented in [`.env.example`](.env.example) (root) and
 | `TMS_MAX_ATTEMPTS` / `TMS_TIMEOUT_SECONDS` / `TMS_MAX_WAIT_SECONDS` | no (`3` / `10` / `15`) | Retries per call, per-request timeout, longest wait for a rate-limit slot |
 | `NDR_POLL_INTERVAL_SECONDS` / `NDR_FULL_SCAN_INTERVAL_MINUTES` | no (`60` / `30`) | Worker: tail poll interval, full-feed reconciliation interval |
 | `NO_REPLY_REMINDER_AFTER_MINUTES` / `NO_REPLY_HAND_OFF_AFTER_MINUTES` | no (`30` / `30`) | Worker: the one reminder, then the ops desk (R-04; Q2 defaults) |
-| `LLM_PROVIDER` | no (`gemini`) | LLM provider behind the abstraction |
+| `LLM_PROVIDER` | no (`gemini`) | Select `gemini` or `groq` |
 | `GEMINI_API_KEY` | no | Gemini API key; without it the agent runs on its rules alone. Use a billing-enabled project (unpaid-tier prompts may be used by Google) |
-| `LLM_MODEL` | with a key | Gemini model id, e.g. `gemini-3.8-flash`; no default |
+| `GROQ_API_KEY` | no | Groq API key when `LLM_PROVIDER=groq` |
+| `LLM_MODEL` | with a Gemini key | Selected provider's model ID. Groq defaults to `openai/gpt-oss-120b` |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | no (10 / 2) | Per-call timeout and attempts (transient errors only) |
 | `LLM_MAX_CALLS_PER_CONVERSATION` | no (`8`) | LLM calls one conversation may use (K8); past it the rules decide alone |
 | `LLM_INR_PER_MILLION_INPUT_TOKENS` / `LLM_INR_PER_MILLION_OUTPUT_TOKENS` | no (unset) | LLM prices in rupees per million tokens, for cost per rescued shipment. Both or neither. Unset, the ops head sees the cost as unknown, not ₹0 |
@@ -339,10 +340,10 @@ The rules the assistant worked under are in [CLAUDE.md](CLAUDE.md): never invent
 endpoint, never report a result that was not observed, test first, no customer data in
 Git, logs or prompts, and stop after every phase for approval.
 
-**Inside RescueFlow.** Deterministic rules handle most messages. An LLM (Gemini Flash,
-optional) sees only redacted text, never a phone number or an address; it picks from a
+**Inside RescueFlow.** Deterministic rules handle most messages. An optional LLM
+(Gemini or Groq) sees redacted text; messages with address signals are withheld. It picks from a
 fixed schema and never decides a TMS write. Prompts are versioned in
-`backend/app/agents/prompts.py`. Gemini has not run live: no key was available.
+`backend/app/agents/prompts.py`. Live provider tests require explicit opt-in.
 
 ## Data and security
 

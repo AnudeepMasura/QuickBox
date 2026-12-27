@@ -24,6 +24,7 @@ PLACEHOLDER_MARKER = "change-me"
 DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
 # DOC: "30 requests per minute per key (429 + Retry-After)".
 TMS_DOCUMENTED_REQUESTS_PER_MINUTE = 30
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 
 # A stolen token stays useful until it expires: never longer than a week.
 MAX_OPS_SESSION_HOURS = 24 * 7
@@ -83,9 +84,10 @@ class Settings(BaseSettings):
     ops_contact: str = Field(default="the Dellivery support team", min_length=1, max_length=200)
 
     # LLM (Phase 5). Without a key the agent runs on its rules alone.
-    llm_provider: Literal["gemini"] = "gemini"
+    llm_provider: Literal["gemini", "groq"] = "gemini"
     gemini_api_key: SecretStr | None = None
-    # Required with a key. No default: model ids are renamed every few months.
+    groq_api_key: SecretStr | None = None
+    # Gemini requires an explicit model. Groq defaults to DEFAULT_GROQ_MODEL.
     llm_model: str | None = None
     # A customer is waiting in the chat: fail fast and retry once.
     llm_timeout_seconds: float = Field(default=10.0, gt=0)
@@ -162,9 +164,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _llm_key_needs_a_model(self) -> "Settings":
-        if self.gemini_api_key is not None and not self.llm_model:
+        if self.llm_provider == "gemini" and self.gemini_api_key is not None and not self.llm_model:
             raise ValueError("LLM_MODEL is required when GEMINI_API_KEY is set")
         return self
+
+    @property
+    def effective_llm_model(self) -> str | None:
+        return self.llm_model or (DEFAULT_GROQ_MODEL if self.llm_provider == "groq" else None)
 
     @model_validator(mode="after")
     def _llm_prices_come_in_pairs(self) -> "Settings":

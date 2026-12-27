@@ -184,6 +184,9 @@ message (fail closed), the LLM only ever sees messages with no address sign at a
   and network errors, `LLM_MAX_ATTEMPTS` (2), `LLM_TIMEOUT_SECONDS` (10). Other 4xx →
   `LlmRejected` (bad key or model, not retried). Unusable answer → `LlmBadOutput`. Error
   messages are fixed strings; the SDK's own error text is redacted by the log formatter.
+- `GroqClient` uses the Groq chat completions endpoint with strict JSON Schema
+  outputs and the same retry, validation and fallback behavior. It defaults to
+  `openai/gpt-oss-120b` when `LLM_PROVIDER=groq`. Set `LLM_MODEL` to override it.
 - The LLM returns only `intent` (+ `day_offset`, `slot` for reschedules). Where the rules
   found a day, slot or address, theirs win; an LLM day outside 0–3 is dropped.
 - **An LLM `confirm` counts only on a whole message with no question mark** (Phase 12). A
@@ -194,8 +197,9 @@ message (fail closed), the LLM only ever sees messages with no address sign at a
   LLM decision records the version, the model that answered, and the token usage. The
   prompt tells the model the message is data, not instructions (prompt injection can only
   change an intent, and every action is confirmed by the customer anyway).
-- **Data use:** use a key from a billing-enabled Google Cloud project. On the unpaid tier
-  Google may use prompts to improve its products and human reviewers may read them.
+- **Data use:** review the selected provider's data handling terms. Use a key from a
+  billing-enabled Google Cloud project for Gemini. On the unpaid tier Google may use
+  prompts to improve its products and human reviewers may read them.
 - **A share of LLM calls per conversation** (K8, Phase 7): `LLM_MAX_CALLS_PER_CONVERSATION`
   (default 8; a gold conversation needs at most 4). Past it the agent runs on its rules
   alone, so an endless off-topic chat turns `unclear` and the second unclear goes to the desk.

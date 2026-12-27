@@ -1,7 +1,7 @@
-"""Smoke test against the REAL Gemini API. Opt-in: uv run pytest --run-llm-live -m llm_live
+"""Smoke test against the configured LLM. Opt-in: uv run pytest --run-llm-live -m llm_live
 
 Three synthetic messages (no customer data), three billed calls. Proves what the
-fakes cannot: that Gemini accepts our JSON schema and answers in it.
+fakes cannot: that the provider accepts our JSON schema and answers in it.
 """
 
 from collections.abc import AsyncIterator
@@ -21,7 +21,7 @@ async def live_agent(live_settings: Settings) -> AsyncIterator[UnderstandingAgen
     async with httpx2.AsyncClient() as http:
         llm = build_llm_client(live_settings, http=http)
         if llm is None:
-            pytest.skip("GEMINI_API_KEY / LLM_MODEL not configured")
+            pytest.skip("Selected LLM provider key or model not configured")
         yield UnderstandingAgent(llm)
 
 
@@ -34,7 +34,7 @@ async def live_agent(live_settings: Settings) -> AsyncIterator[UnderstandingAgen
         ("Discount do toh le lunga", Intent.ASKS_DISCOUNT_OR_REFUND),
     ],
 )
-async def test_gemini_classifies_in_our_schema(
+async def test_provider_classifies_in_our_schema(
     live_agent: UnderstandingAgent, message: str, intent: Intent
 ) -> None:
     understanding = await live_agent.understand(message)

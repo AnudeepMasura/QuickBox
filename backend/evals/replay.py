@@ -17,6 +17,7 @@ LLM modes:
             score of understanding
     gemini  the configured model: needs GEMINI_API_KEY, is billed, and sends the
             redacted customer messages to Google
+    groq    the configured Groq model: billed, sends redacted messages to Groq
 
 Prints counts and failing conversation ids only, never a message or a gold value:
 the pack is customer-shaped data and terminals get pasted around.
@@ -87,12 +88,14 @@ class LlmMode(StrEnum):
     NONE = "none"
     ORACLE = "oracle"
     GEMINI = "gemini"
+    GROQ = "groq"
 
 
 _MODE_LABEL = {
     LlmMode.NONE: "rules only, no LLM",
     LlmMode.ORACLE: "oracle: answers come from the gold labels, an upper bound, not a model",
     LlmMode.GEMINI: "the configured Gemini model",
+    LlmMode.GROQ: "the configured Groq model",
 }
 
 
@@ -141,10 +144,12 @@ async def _pipeline(
     async with httpx2.AsyncClient() as llm_http, aclosing(tms.client()) as client:
         oracle = OracleLlm() if mode is LlmMode.ORACLE else None
         inner: LlmClient | None = oracle
-        if mode is LlmMode.GEMINI:
+        if mode in (LlmMode.GEMINI, LlmMode.GROQ):
+            if settings.llm_provider != mode.value:
+                raise SystemExit(f"--llm {mode.value} requires LLM_PROVIDER={mode.value}")
             inner = build_llm_client(settings, http=llm_http)
             if inner is None:
-                raise SystemExit("--llm gemini needs GEMINI_API_KEY and LLM_MODEL in .env")
+                raise SystemExit(f"--llm {mode.value} needs the selected provider's key and model")
         recorder = RecordingLlm(inner) if inner is not None else None
         clock = _fixed(REFERENCE_NOW)
         yield _Pipeline(

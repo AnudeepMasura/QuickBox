@@ -1,4 +1,4 @@
-"""LLM providers behind one contract (`LlmClient`). Only Gemini today (LLM_PROVIDER)."""
+"""LLM providers behind one contract (`LlmClient`), selected by LLM_PROVIDER."""
 
 from app.integrations.llm.base import (
     LlmBadOutput,

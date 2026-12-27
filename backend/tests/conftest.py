@@ -40,6 +40,7 @@ SETTINGS_ENV_VARS = (
     "NO_REPLY_HAND_OFF_AFTER_MINUTES",
     "LLM_PROVIDER",
     "GEMINI_API_KEY",
+    "GROQ_API_KEY",
     "LLM_MODEL",
     "LLM_TIMEOUT_SECONDS",
     "LLM_MAX_ATTEMPTS",
@@ -71,7 +72,7 @@ SETTINGS_ENV_VARS = (
 # marker -> (opt-in flag, why it is opt-in)
 _LIVE_MARKERS = {
     "tms_live": ("--run-tms-live", "calls the real TMS sandbox"),
-    "llm_live": ("--run-llm-live", "calls the real Gemini API (billed)"),
+    "llm_live": ("--run-llm-live", "calls the configured real LLM API (billed)"),
 }
 
 
@@ -86,7 +87,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--run-llm-live",
         action="store_true",
         default=False,
-        help="also run tests that call the real Gemini API (a few billed requests)",
+        help="also run tests that call the configured real LLM API (a few billed requests)",
     )
 
 

@@ -5,6 +5,7 @@ import httpx2
 from app.core.config import Settings
 from app.integrations.llm.base import LlmClient
 from app.integrations.llm.gemini import GeminiClient
+from app.integrations.llm.groq import GroqClient
 
 
 def build_llm_client(settings: Settings, *, http: httpx2.AsyncClient) -> LlmClient | None:
@@ -12,12 +13,14 @@ def build_llm_client(settings: Settings, *, http: httpx2.AsyncClient) -> LlmClie
 
     `http` belongs to the caller, who closes it on shutdown.
     """
-    # Settings guarantees a model whenever there is a key; both checks narrow the types.
-    if settings.gemini_api_key is None or not settings.llm_model:
+    model = settings.effective_llm_model
+    key = settings.groq_api_key if settings.llm_provider == "groq" else settings.gemini_api_key
+    if key is None or not model:
         return None
-    return GeminiClient(
-        api_key=settings.gemini_api_key,
-        model=settings.llm_model,
+    client = GroqClient if settings.llm_provider == "groq" else GeminiClient
+    return client(
+        api_key=key,
+        model=model,
         http=http,
         timeout_seconds=settings.llm_timeout_seconds,
         max_attempts=settings.llm_max_attempts,

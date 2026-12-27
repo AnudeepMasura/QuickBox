@@ -32,7 +32,7 @@ addopts = "-ra --strict-markers"
 markers = [
     "integration: needs a live PostgreSQL and Redis (deselect with -m 'not integration')",
     "tms_live: calls the real TMS sandbox over the internet (opt-in: --run-tms-live)",
-    "llm_live: calls the real Gemini API, billed (opt-in: --run-llm-live)",
+    "llm_live: calls the configured real LLM API, billed (opt-in: --run-llm-live)",
 ]
 
 [tool.ruff]
