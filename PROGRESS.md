@@ -27,6 +27,7 @@ verified. Never record a result that was not observed.
 | 19 | Real Gemini verification (final audit, 5 of 8) | **Done except the live run, blocked on a key** (none configured; nothing simulated). Every replay now prints LLM calls, failed calls, tokens and the INR cost (or why it is missing); a second held-out set of 45 conversations, committed before its first run and fingerprinted: first run rules only **37/45**, oracle 42/45; it found a wrong-day booking when a message names two days, a "Yes, return it" not taken and two opt-out wordings only an LLM caught, all fixed test-first (40/45, 43/45 after, not held-out any more); pack 300/300 and v1 62/62 unchanged. Volume and cost of a live run disclosed in docs/11. See below |
 | 20 | Brand policies (final audit, 6 of 8) | **Done**: per-brand tone, allowed actions, languages and hand-off, stored (`brand_policies`, DB CHECKs), served (`GET`/`PUT /api/v1/ops/brand-policies`, ops head only) and set on a new `/brands` page; a brand only narrows the bot, global safety (STOP, read-back, no promise, PII) is not a setting; checked again at every message, opener, reminder and yes. Pincode check and Hindi/Tamil script replies verified (already tested). Voice: not built (no provider or credentials). Found and fixed: `updated_at` never moved on an upsert. See below |
 | 21 | Production readiness and deployment (final audit, 7 of 8) | **Blocked on accounts and approval** (nothing deployed, no URL to report). Done: the Railway + Vercel plan in docs/12 section 10 (private Postgres/Redis, the asyncpg URL trap, the evaluator as a separate staging environment), readiness re-checked (eval endpoints off by default and refused in production, strong keys required, Docker ports on 127.0.0.1). Docker images never built (no Docker here, by the owner's choice). See below |
+| 22 | Final completion audit (final audit, 8 of 8) | **Audit done, project not complete**: docs/final-compliance-report.md (requirement table, tests, 10-step demo, judge answers). All suites re-run: backend 2267 passed (1 explained teardown flake), Vitest 446, build OK, browser tests 10/10, replays unchanged. Blocked: deploy, live Gemini, push (accounts/key/approval); voice not built. See below |
 
 ---
 
@@ -2629,7 +2630,7 @@ most in every conversation; idempotent retries are covered by
 | Frontend | Vitest **446 passed**; `typecheck` and `lint` clean |
 | `evals.rules` | unchanged, every check 100 % |
 | Replays, rules only | pack **300/300** (writes 224/224), v1 **62/62**, v2 **40/45**: unchanged |
-| Not run | `npm run build` and the browser tests (`npm run e2e`, a new brands test added): the build was stopped at the user's request to save time. Run both before deploying. |
+| Build, browser tests | run in Phase 22: build passed, `npm run e2e` 10/10 (the new brands test included) |
 
 ### Open
 
@@ -2653,3 +2654,20 @@ no URL is claimed.
 - **Blocked:** the owner's Railway and Vercel accounts, approval of any paid plan, then the
   first deploy and a live smoke test. Docker images: reviewed only, never built (no Docker on
   this machine, the owner's choice); the platform's first build is their first build.
+
+## Phase 22: Final completion audit (final audit, 8 of 8)
+
+**Date:** 2026-12-27. **Status: audit done; the project is not complete.** Report, item by
+item: [docs/final-compliance-report.md](docs/final-compliance-report.md) (requirements table,
+test results, the 10-step demo, answers for the judges).
+
+| Check | Result |
+|---|---|
+| Backend suite | 2267 passed, 4 skipped, 1 environment flake in teardown (Phase 20 entry; 35/35 on reruns) |
+| Replays, rules / oracle | pack 300/300 / 300/300 (35 calls); v1 62/62 / 62/62 (8); v2 40/45 / 43/45: same as Phase 19 |
+| Frontend | Vitest 446 passed; typecheck, lint clean; `npm run build` passed; `npm run e2e` **10/10** |
+| Hygiene | `check-sensitive-files.sh` OK; leak scan 0 hits; secret scan: only the project name in diff hunk headers |
+| Not run | Docker (not installed), live deployment smoke (not deployed), live Gemini (no key) |
+
+**Remaining before "complete":** deploy (owner's Railway/Vercel accounts, approval), the live
+Gemini runs (key, approval), a push to GitHub (approval). Voice: not built.
