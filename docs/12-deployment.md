@@ -176,3 +176,35 @@ The browser tests use it (section 9).
    GitHub. Run both once Docker is available, then sign in and send a chat message
    through the containers.
 5. `bash scripts/check-sensitive-files.sh` before every commit.
+
+## 10. Hosting plan: Railway (API) + Vercel (frontend) — chosen, not deployed
+
+The hosting the project owner picked (Phase 21). **Nothing is deployed yet**: it needs their
+Railway and Vercel accounts and their approval for any paid plan. The images below have
+never been built (no Docker on the build machine), so the first platform build is also
+their first real build.
+
+**Railway, one project, private network**
+
+| Service | Source | Start | Public? |
+|---|---|---|---|
+| Postgres 16 | Railway database | managed | **No**: private network only |
+| Redis 7 | Railway database | managed | **No**: private network only |
+| `backend` | `backend/Dockerfile` | the image's API command; run `alembic upgrade head` once before it (a pre-deploy command or a one-off run) | Yes, https: Vercel's server calls it |
+| `worker` | same image | `python -m app.workers` | No |
+
+Settings: section 2. Two traps: Railway's connection string starts `postgresql://`, and the
+API needs `postgresql+asyncpg://` (same host, user, password, database); `FRONTEND_URL` must
+be the Vercel address, the only CORS origin and the base of every chat link.
+
+**Vercel**: root directory `frontend`, settings `BACKEND_URL` (the Railway API's https
+address) and `APP_ENV=production`. The browser never calls the API: the desk uses Server
+Components and Server Actions, the customer chat its Route Handlers.
+
+**The evaluator URL.** `ENABLE_EVAL_ENDPOINTS` is refused in production. Run the evaluation
+as a second Railway environment with `APP_ENV=staging`, its own Postgres and Redis, and
+`ENABLE_EVAL_ENDPOINTS=true` only while the evaluation runs
+([13-evaluator-api.md](13-evaluator-api.md)).
+
+**After the first deploy**: section 3 steps 6 to 8 (health, the first accounts, sign-in),
+then section 9 against the deployed URLs, then a chat message end to end.

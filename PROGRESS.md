@@ -26,6 +26,7 @@ verified. Never record a result that was not observed.
 | 18 | Conversation workflows and safety (final audit, 4 of 8) | **Done**: the 13 client rules audited against code and tests (matrix in docs/07); abuse aimed at us now settled by the rules (pack 4/20 → 20/20, held-out 61 → 62/62; caveat: rule written after seeing the failures), the brand's own name excluded; the landmark now required before the pincode check; a refusal repeated at the RTO read-back marks the RTO ("if they insist"); 14 address formats that reached the LLM now withheld (village/post, c/o, "deliver to <place>", my office, moving house in HI/TA); names in another script redacted; tests for injection, change of mind, Tamil PII. One known timing test still fails, on the Phase 17 code too. See below |
 | 19 | Real Gemini verification (final audit, 5 of 8) | **Done except the live run, blocked on a key** (none configured; nothing simulated). Every replay now prints LLM calls, failed calls, tokens and the INR cost (or why it is missing); a second held-out set of 45 conversations, committed before its first run and fingerprinted: first run rules only **37/45**, oracle 42/45; it found a wrong-day booking when a message names two days, a "Yes, return it" not taken and two opt-out wordings only an LLM caught, all fixed test-first (40/45, 43/45 after, not held-out any more); pack 300/300 and v1 62/62 unchanged. Volume and cost of a live run disclosed in docs/11. See below |
 | 20 | Brand policies (final audit, 6 of 8) | **Done**: per-brand tone, allowed actions, languages and hand-off, stored (`brand_policies`, DB CHECKs), served (`GET`/`PUT /api/v1/ops/brand-policies`, ops head only) and set on a new `/brands` page; a brand only narrows the bot, global safety (STOP, read-back, no promise, PII) is not a setting; checked again at every message, opener, reminder and yes. Pincode check and Hindi/Tamil script replies verified (already tested). Voice: not built (no provider or credentials). Found and fixed: `updated_at` never moved on an upsert. See below |
+| 21 | Production readiness and deployment (final audit, 7 of 8) | **Blocked on accounts and approval** (nothing deployed, no URL to report). Done: the Railway + Vercel plan in docs/12 section 10 (private Postgres/Redis, the asyncpg URL trap, the evaluator as a separate staging environment), readiness re-checked (eval endpoints off by default and refused in production, strong keys required, Docker ports on 127.0.0.1). Docker images never built (no Docker here, by the owner's choice). See below |
 
 ---
 
@@ -2634,3 +2635,21 @@ most in every conversation; idempotent retries are covered by
 
 - Voice: needs a provider, credentials and approval.
 - Not pushed.
+
+## Phase 21: Production readiness and deployment (final audit, 7 of 8)
+
+**Date:** 2026-12-27. **Status: blocked on accounts and approval.** Nothing was deployed and
+no URL is claimed.
+
+- **Frontend URL / backend evaluator URL:** none yet. **Repository:**
+  https://github.com/AnudeepMasura/QuickBox (last pushed `6e4aec4`; Phases 15 to 21 are local
+  commits, not pushed: a push needs the owner's approval).
+- **Plan written** (docs/12-deployment.md, section 10): Railway for the API, worker, Postgres
+  and Redis (the databases on the private network only), Vercel for the frontend, the
+  evaluator as its own `APP_ENV=staging` environment with its own database.
+- **Re-checked here:** `ENABLE_EVAL_ENDPOINTS=false` in `.env.example` and the default in
+  `Settings`, refused when `APP_ENV=production`; weak `SECRET_KEY`/`PII_HASH_KEY` refused in
+  staging/production; Compose publishes ports on `127.0.0.1` only; no default accounts.
+- **Blocked:** the owner's Railway and Vercel accounts, approval of any paid plan, then the
+  first deploy and a live smoke test. Docker images: reviewed only, never built (no Docker on
+  this machine, the owner's choice); the platform's first build is their first build.
