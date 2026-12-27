@@ -111,6 +111,14 @@ async def create_ops_user(
     sessions: async_sessionmaker[AsyncSession], *, username: str, password: str, role: OpsRole
 ) -> OpsIdentity:
     """Add an ops user (the CLI's job: there are no default accounts)."""
+    async with sessions.begin() as session:
+        return await add_ops_user(session, username=username, password=password, role=role)
+
+
+async def add_ops_user(
+    session: AsyncSession, *, username: str, password: str, role: OpsRole
+) -> OpsIdentity:
+    """Validate, hash and add a user in the caller's transaction."""
     username = normalize_username(username)
     if not _USERNAME.fullmatch(username):
         raise InvalidUsernameError("a username is 3 to 64 of a-z, 0-9, '.', '_' and '-'")
@@ -119,11 +127,10 @@ async def create_ops_user(
         raise WeakPasswordError(problem)
     password_hash = await anyio.to_thread.run_sync(hash_password, password)
     try:
-        async with sessions.begin() as session:
-            user = await OpsUserRepository(session).add(
-                username=username, password_hash=password_hash, role=role
-            )
-            return _identity(user)
+        user = await OpsUserRepository(session).add(
+            username=username, password_hash=password_hash, role=role
+        )
+        return _identity(user)
     except IntegrityError as error:
         if violated_constraint(error) == _USERNAME_TAKEN:
             raise UsernameTakenError(f"the username {username} is taken") from None

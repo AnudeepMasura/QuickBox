@@ -8,7 +8,7 @@ leaked table lets nobody sign in.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, ForeignKey, String, true
+from sqlalchemy import CheckConstraint, ForeignKey, Integer, String, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, CreatedAtMixin, TimestampsMixin, UuidPrimaryKeyMixin, str_enum
@@ -33,6 +33,15 @@ class OpsUser(UuidPrimaryKeyMixin, TimestampsMixin, Base):
     role: Mapped[OpsRole] = mapped_column(str_enum(OpsRole, "ops_role"))
     # Off: every session stops working at once (checked on each request).
     is_active: Mapped[bool] = mapped_column(default=True, server_default=true())
+
+
+class OpsAdminBootstrap(CreatedAtMixin, Base):
+    """Permanent singleton recording that initial admin setup has completed."""
+
+    __tablename__ = "ops_admin_bootstrap"
+    __table_args__ = (CheckConstraint("id = 1", name="singleton"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
 
 
 class OpsSession(UuidPrimaryKeyMixin, CreatedAtMixin, Base):

@@ -112,6 +112,35 @@ messages to Groq and incur charges. Run them only with approval.
 8. Sign in at `https://<frontend>/login` and check the status page (`/`) shows the
    database and Redis as reachable.
 
+### Render first admin
+
+The Render start command `python -m app.render_start` runs migrations, then
+checks for an optional first ops head before starting the API. In the backend
+service's Environment settings, add these two secret variables together.
+
+- `BOOTSTRAP_OPS_ADMIN_USERNAME` accepts 3–64 lowercase letters, digits, dots,
+  underscores or hyphens. Input is trimmed and lowercased.
+- `BOOTSTRAP_OPS_ADMIN_PASSWORD` must be 12–128 characters. Generate a unique
+  password and store it in your password manager.
+
+Start or restart the backend. The startup log reports
+`Ops admin bootstrap: created.` after creation. Sign in through the frontend
+to verify access. **Remove both variables from the Render backend service**
+and save the environment settings. Restart if Render does not do so
+automatically. Keep these secrets out of shared environment groups and Git.
+
+The bootstrap records completion in PostgreSQL in the same transaction as the
+account. Concurrent starts serialize during creation. Later starts report
+`already_complete`, even if the account was deleted. If an ops head already
+exists, including a disabled one, bootstrap records completion and reports
+`existing_admin`. An existing username is never promoted or reset. A conflict,
+partial configuration or invalid credentials for a new account stops startup with a message
+that omits the credentials. Remove both variables to disable bootstrap, or
+correct the configuration before retrying.
+
+Use the existing ops-user CLI for subsequent accounts and password resets
+through a trusted shell. There is no public registration endpoint.
+
 ## 4. Reverse proxy
 
 Put a proxy (nginx, Caddy, a cloud load balancer) in front of the frontend only.

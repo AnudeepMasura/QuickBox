@@ -24,6 +24,7 @@ DOMAIN_TABLES = {
     "suppressions",
     "ops_users",
     "ops_sessions",
+    "ops_admin_bootstrap",
     "eval_tenants",
     "case_events",
     "brand_policies",
